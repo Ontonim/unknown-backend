@@ -1,0 +1,81 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL") // pooled (6543) - runtime
+  directUrl = env("DIRECT_URL") // direct/session (5432) - migrations
+}
+
+enum Role {
+  USER
+  COMPANY
+  MODERATOR
+  ADMIN
+}
+
+enum UserStatus {
+  PENDING_OTP // register korse, mobile verify hoy ni
+  ACTIVE
+  SUSPENDED
+}
+
+enum OtpPurpose {
+  REGISTER
+  RESET_PASSWORD
+}
+
+model User {
+  id               String     @id @default(uuid())
+  publicId         String     @unique // backend generate kora 10 digit ID (user-ke dekhano hoy)
+  username         String     @unique // always lowercase
+  passwordHash     String
+  mobile           String     @unique // normalized (+8801XXXXXXXXX)
+  role             Role       @default(USER)
+  status           UserStatus @default(PENDING_OTP)
+  mobileVerifiedAt DateTime?
+  lastLoginAt      DateTime?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  otpCodes      OtpCode[]
+  refreshTokens RefreshToken[]
+
+  // admin user list: cursor pagination + filter
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([role, status])
+  @@map("users")
+}
+
+model OtpCode {
+  id         String     @id @default(uuid())
+  userId     String
+  purpose    OtpPurpose
+  codeHash   String // plain OTP kokhono DB-te rakha hoy na
+  expiresAt  DateTime
+  attempts   Int        @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, createdAt(sort: Desc)])
+  @@map("otp_codes")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique // sha256 (plain token DB-te nai)
+  userAgent String?
+  ip        String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}

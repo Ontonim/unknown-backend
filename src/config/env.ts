@@ -1,0 +1,50 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+// Khali string ("KEY=") ke undefined dhora hoy
+const optional = z
+  .string()
+  .optional()
+  .transform((v) => (v && v.trim() ? v.trim() : undefined));
+
+const schema = z.object({
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  PORT: z.coerce.number().default(4000),
+
+  SUPABASE_URL: z.string().url(),
+  SUPABASE_PUBLISHABLE_KEY: z.string().min(10),
+  DATABASE_URL: z.string().optional(),
+  DIRECT_URL: z.string().optional(),
+  REDIS_URL: optional,
+
+  CORS_ORIGIN: z.string().default('*'),
+  RATE_LIMIT_POINTS: z.coerce.number().default(2000),
+  RATE_LIMIT_WINDOW_SEC: z.coerce.number().default(1),
+
+  // ---- Auth ----
+  JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET kom pokkhe 32 character hote hobe'),
+  OTP_SECRET: z.string().min(32, 'OTP_SECRET kom pokkhe 32 character hote hobe'),
+  ACCESS_TOKEN_TTL_SEC: z.coerce.number().default(900), // 15 min
+  REFRESH_TOKEN_TTL_DAYS: z.coerce.number().default(30),
+  OTP_TTL_SEC: z.coerce.number().default(300), // 5 min
+  SMS_PROVIDER: z.enum(['console']).default('console'),
+
+  // ---- Cloudinary (image hosting, pore use hobe) ----
+  CLOUDINARY_CLOUD_NAME: optional,
+  CLOUDINARY_API_KEY: optional,
+  CLOUDINARY_API_SECRET: optional,
+});
+
+const parsed = schema.safeParse(process.env);
+if (!parsed.success) {
+  console.error('Invalid environment variables:', parsed.error.flatten().fieldErrors);
+  process.exit(1);
+}
+
+export const env = parsed.data;
+export const dbConfigured = !!env.DATABASE_URL && !/YOUR[-_]PASSWORD|\[REGION\]/.test(env.DATABASE_URL);
+export const cloudinaryConfigured = !!(
+  env.CLOUDINARY_CLOUD_NAME &&
+  env.CLOUDINARY_API_KEY &&
+  env.CLOUDINARY_API_SECRET
+);
