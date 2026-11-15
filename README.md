@@ -76,8 +76,37 @@ Website e dhukbe.  Pore:  POST /api/auth/login  (username + password)
 | POST | `/api/auth/logout` | public (refresh token lage) |
 | GET | `/api/me` | login kora je-kono role |
 | GET | `/api/admin/users` | ADMIN, MODERATOR |
+| GET | `/api/admin/users/:id` | ADMIN, MODERATOR (profile, wallet, company, stats, ledger) |
 | POST | `/api/admin/staff` | ADMIN |
-| PATCH | `/api/admin/users/:id/status` | ADMIN |
+| PATCH | `/api/admin/users/:id/status` | ADMIN (suspend / reactivate) |
+| PATCH | `/api/admin/users/:id` | ADMIN (username, mobile, role, mobileVerified, company info) |
+| POST | `/api/admin/users/:id/reset-password` | ADMIN (user password reset) |
+| POST | `/api/admin/users/:id/adjust-balance` | ADMIN (wallet balance CREDIT, DEBIT, SET) |
+
+### Admin Company & Product Control API list
+
+| Method | Path | Kon role | Biboron |
+|---|---|---|---|
+| GET | `/api/admin/companies` | ADMIN, MODERATOR | Company list + status/search filter |
+| GET | `/api/admin/companies/:id` | ADMIN, MODERATOR | Full company profile, wallet, products stats & ledger |
+| POST | `/api/admin/companies/:id/approve` | ADMIN | Approve company application |
+| POST | `/api/admin/companies/:id/reject` | ADMIN | Reject company application |
+| POST | `/api/admin/companies/:id/suspend` | ADMIN | Suspend company |
+| POST | `/api/admin/companies/:id/reactivate` | ADMIN | Reactivate suspended company |
+| PATCH | `/api/admin/companies/:id` | ADMIN | Company info & owner user account edit/update |
+| POST | `/api/admin/companies/:id/reset-password` | ADMIN | Reset company owner password |
+| POST | `/api/admin/companies/:id/adjust-balance` | ADMIN | Adjust company wallet balance (CREDIT, DEBIT, SET) |
+| PATCH | `/api/admin/products/:id` | ADMIN | Edit/update any product details by admin |
+
+### Admin Investment & Early Settlement API list
+
+| Method | Path | Kon role | Biboron |
+|---|---|---|---|
+| GET | `/api/admin/investments` | ADMIN, MODERATOR | Shob investment-er list + status/product/user filter |
+| GET | `/api/admin/investments/:id` | ADMIN, MODERATOR | Investment detail + early payout preview options |
+| POST | `/api/admin/investments/:id/settle-early` | ADMIN | Early payout (FULL 7 days, ACCRUED elapsed days, PRINCIPAL only, CUSTOM) |
+| PATCH | `/api/admin/investments/:id/reschedule` | ADMIN | Reschedule maturity date / durationDays |
+| POST | `/api/admin/products/:id/settle-investments-early` | ADMIN | Product-er shob active investment bulk early settle |
 
 Shob request/response example `/docs`-e (Scalar) ache, shekhan theke "Test Request" diye test kora jay. Protected API-te Scalar-er **Authentication** section-e `accessToken` boshao.
 
@@ -512,3 +541,32 @@ Rule of thumb: **90%+ read request cache/CDN-e shesh hobe**, DB-te shudhu write 
 | `npm run db:generate` | Prisma client abar generate |
 | `npm run admin:create -- --username=x --mobile=01XXXXXXXXX` | Prothom ADMIN banao (`--password=` na dile random, print hoy) |
 | `npm run loadtest` | Load test |
+
+---
+
+## Wallet, Deposit, Cash Out, Company (Phase 1-3)
+
+Migration: `npm run db:migrate` (0002_wallet_company). Test: `npm test`. Docs: `/docs`.
+
+- Shob taka **poisha (BigInt)**-te DB-te, API-te taka (max 2 decimal).
+- Taka move hoy shudhu `modules/wallet/service.ts` `moveFunds()` diye (wallet + ledger ek transaction-e). Ledger append-only (DB trigger).
+- Deposit: USER/COMPANY `POST /api/deposits` -> ADMIN `POST /api/admin/deposits/:id/approve` -> Available barbe.
+- Cash out: `POST /api/withdrawals` (Available -> Pending lock) -> ADMIN `pay` ba `reject`; user `cancel` korte pare.
+- Company: COMPANY `POST /api/company/apply` -> ADMIN approve/reject/suspend/reactivate.
+- Admin: `GET /api/admin/finance/summary` (`balanced` check), `/finance/users/:id/wallet`, `/finance/audit`.
+- MODERATOR shudhu list dekhte pare; approve/pay/reject shudhu ADMIN.
+
+---
+
+## Product, Invest, Daily accrual, Auto payout (Phase 4-8)
+
+**Flow:** Company deposit -> `POST /api/company/products` -> `submit` (reserve = target-er total profit lock) -> ADMIN `approve` (OPEN) ->
+USER `POST /api/products/:id/invest` (joto khushi, bar bar, onek product-e) -> ADMIN `release` (taka company wallet-e) ->
+COMPANY `fund-repayment` (principal + profit escrow-te) -> maturity-te **auto payout** -> user-er Available -> cash out.
+
+- Protita investment-er alada timer: `maturesAt = invest-er shomoy + durationDays`. Pura payable (1050) durationDays-e bhag (150/din), `GET /api/portfolio/summary` ar `/api/investments` e "ekhon porjonto koto jomeche" dekhay. Eta hold, cash out kora jay na.
+- Auto payout: `src/jobs/settlement.ts`. Server chalu hole sathe sathe catch-up, tarpor protibar `SCHEDULER_INTERVAL_SEC` (30s). Idempotent. Escrow-te taka na thakle payout atke thake, product `atRisk`, taka ashle nijei pay hoy.
+- Demo: ADMIN `POST /api/admin/demo/advance-time {"days":7}` (shomoy egiye auto payout ekhuni). `DEMO_MODE=false` hole bondho.
+- Admin: `/api/admin/products` (review, release, freeze, close, cancel+refund), `/api/admin/finance/summary` (`balanced` escrow shoho), `/api/admin/finance/dashboard`.
+- Test: `npm test` (unit), `npm run e2e` (puro flow, shudhu **local disposable** DB-te: `DATABASE_URL=postgresql://.../testdb`). Demo data: `npm run seed:test && npm run seed:demo`.
+- Migration: `npm run db:migrate` (0002 + 0003).

@@ -8,6 +8,7 @@ import { prisma } from './lib/prisma';
 import { redis, cacheMode } from './lib/cache';
 import { initRealtime, closeRealtime } from './lib/realtime';
 import { createApp } from './app';
+import { startScheduler, stopScheduler } from './jobs/settlement';
 
 const app = createApp();
 const server = http.createServer(app);
@@ -20,6 +21,7 @@ server.requestTimeout = 30_000;
 
 server.listen(env.PORT, () => {
   logger.info(`API ready on http://localhost:${env.PORT}  (cache: ${cacheMode})`);
+  startScheduler(); // maturity auto-payout
 });
 
 let shuttingDown = false;
@@ -27,6 +29,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info(`${signal} received, shutting down gracefully...`);
+  stopScheduler();
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   server.close(async () => {

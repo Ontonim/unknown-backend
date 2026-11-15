@@ -12,6 +12,12 @@ import { docsRouter } from './docs/router';
 import { authRouter } from './modules/auth/routes';
 import { meRouter } from './modules/profile/routes';
 import { adminRouter } from './modules/admin/routes';
+import { walletRouter } from './modules/wallet/routes';
+import { depositsRouter } from './modules/deposits/routes';
+import { withdrawalsRouter } from './modules/withdrawals/routes';
+import { companyRouter } from './modules/company/routes';
+import { productsRouter } from './modules/products/routes';
+import { investmentsRouter, portfolioRouter } from './modules/investments/routes';
 
 export function createApp() {
   const app = express();
@@ -52,6 +58,13 @@ export function createApp() {
   app.use('/api', rateLimit);
   app.use('/api/auth', authRouter);
   app.use('/api/me', meRouter);
+  app.use('/api/wallet', walletRouter);
+  app.use('/api/deposits', depositsRouter);
+  app.use('/api/withdrawals', withdrawalsRouter);
+  app.use('/api/company', companyRouter);
+  app.use('/api/products', productsRouter);
+  app.use('/api/investments', investmentsRouter);
+  app.use('/api/portfolio', portfolioRouter);
   app.use('/api/admin', adminRouter);
 
   app.use(notFound);

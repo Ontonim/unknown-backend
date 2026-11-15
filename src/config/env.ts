@@ -29,6 +29,13 @@ const schema = z.object({
   OTP_TTL_SEC: z.coerce.number().default(300), // 5 min
   SMS_PROVIDER: z.enum(['console']).default('console'),
 
+  // ---- Investment engine ----
+  // Demo mode: admin "advance time" button kaj kore (production-e default off)
+  DEMO_MODE: z.enum(['true', 'false']).optional(),
+  // Maturity auto-payout job
+  SCHEDULER_ENABLED: z.enum(['true', 'false']).default('true'),
+  SCHEDULER_INTERVAL_SEC: z.coerce.number().min(5).default(30),
+
   // ---- Cloudinary (image hosting, pore use hobe) ----
   CLOUDINARY_CLOUD_NAME: optional,
   CLOUDINARY_API_KEY: optional,
@@ -42,6 +49,7 @@ if (!parsed.success) {
 }
 
 export const env = parsed.data;
+export const demoMode = env.DEMO_MODE ? env.DEMO_MODE === 'true' : env.NODE_ENV !== 'production';
 export const dbConfigured = !!env.DATABASE_URL && !/YOUR[-_]PASSWORD|\[REGION\]/.test(env.DATABASE_URL);
 export const cloudinaryConfigured = !!(
   env.CLOUDINARY_CLOUD_NAME &&

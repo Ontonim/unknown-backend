@@ -41,6 +41,12 @@ model User {
 
   otpCodes      OtpCode[]
   refreshTokens RefreshToken[]
+  wallet        Wallet?
+  ledgerEntries LedgerEntry[]
+  deposits      DepositRequest[]
+  withdrawals   WithdrawRequest[]
+  company       CompanyProfile?
+  investments   Investment[]
 
   // admin user list: cursor pagination + filter
   @@index([createdAt(sort: Desc), id(sort: Desc)])
@@ -78,4 +84,264 @@ model RefreshToken {
 
   @@index([userId])
   @@map("refresh_tokens")
+}
+
+/**
+ * =====================================================================
+ * Wallet / Ledger / Deposit / Withdraw / Company  (Phase 1-3)
+ * Shob taka BigInt, POISHA te (100 poisha = 1 taka). Float kokhono na.
+ * =====================================================================
+ */
+
+enum PaymentMethod {
+  BKASH
+  NAGAD
+  ROCKET
+  BANK
+}
+
+enum DepositStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum WithdrawStatus {
+  PENDING
+  PAID
+  REJECTED
+  CANCELLED
+}
+
+enum CompanyStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum LedgerType {
+  DEPOSIT // external -> available   (admin deposit approve korle)
+  WITHDRAW_LOCK // available -> locked    (cash out request dile)
+  WITHDRAW_RELEASE // locked -> available     (cancel ba reject hole)
+  WITHDRAW_PAID // locked -> external      (admin pay korle)
+  INVEST // user available -> product escrow
+  INVEST_PAYOUT // product escrow -> user available (maturity, principal + profit)
+  INVEST_REFUND // product escrow -> user available (product cancel, principal)
+  RESERVE_LOCK // company available -> product escrow (product submit)
+  RESERVE_RETURN // product escrow -> company available (product reject)
+  REPAYMENT_FUND // company available -> product escrow (company repayment joma)
+  FUND_RELEASE // product escrow -> company available (admin release)
+  ESCROW_RETURN // product escrow -> company available (shob payout shesh, baki taka)
+}
+
+/// User/Company-er taka. available = khoroch/cash-out kora jay, locked = cash-out request-e atka.
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  available BigInt   @default(0)
+  locked    BigInt   @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("wallets")
+}
+
+/// Append-only taka-r hisab. Kokhono update/delete hoy na.
+model LedgerEntry {
+  id          String     @id @default(uuid())
+  userId      String // kar wallet-er entry
+  type        LedgerType
+  amount      BigInt // poisha, shobsomoy > 0
+  fromAccount String // "ext" ba "u:<userId>:avail" / "u:<userId>:lock"
+  toAccount   String
+  productId   String? // escrow jodi jorito thake
+  refType     String? // "DepositRequest" / "WithdrawRequest" / "Investment"
+  refId       String?
+  memo        String?
+  createdBy   String? // je admin/user action korse
+  createdAt   DateTime   @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([refType, refId])
+  @@index([type])
+  @@index([productId, createdAt(sort: Desc)])
+  @@map("ledger_entries")
+}
+
+model DepositRequest {
+  id           String        @id @default(uuid())
+  userId       String
+  amount       BigInt
+  method       PaymentMethod
+  trxId        String        @unique // demo transaction id (uppercase), ekbar-i use kora jay
+  senderNumber String?
+  status       DepositStatus @default(PENDING)
+  rejectReason String?
+  note         String? // admin-er note
+  reviewedById String?
+  reviewedAt   DateTime?
+  createdAt    DateTime      @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("deposit_requests")
+}
+
+model WithdrawRequest {
+  id            String         @id @default(uuid())
+  userId        String
+  amount        BigInt
+  method        PaymentMethod
+  accountNumber String // kothay taka pathabe
+  status        WithdrawStatus @default(PENDING)
+  payoutTrxId   String? // admin pay korle
+  rejectReason  String?
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("withdraw_requests")
+}
+
+model CompanyProfile {
+  id             String        @id @default(uuid())
+  userId         String        @unique
+  name           String
+  registrationNo String?       @unique
+  address        String
+  phone          String?
+  description    String?
+  documents      String[]      @default([]) // document/image URL
+  status         CompanyStatus @default(PENDING)
+  rejectReason   String?
+  reviewedById   String?
+  reviewedAt     DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  products Product[]
+
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("company_profiles")
+}
+
+/// Admin/Moderator-er shob important action-er record
+model AuditLog {
+  id        String   @id @default(uuid())
+  actorId   String?
+  action    String // e.g. DEPOSIT_APPROVED
+  entity    String // e.g. DepositRequest
+  entityId  String?
+  meta      Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([entity, entityId])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+/**
+ * =====================================================================
+ * Product / Investment / Escrow  (Phase 4-6)
+ * =====================================================================
+ */
+
+enum ProductStatus {
+  DRAFT
+  PENDING_REVIEW
+  OPEN // invest neya jay
+  FUNDED // target pura
+  CLOSED // notun invest bondho (admin / deadline)
+  REJECTED
+  CANCELLED // admin cancel, shob invest refund
+  SETTLED // shob investment shesh, escrow clear
+}
+
+enum InvestmentStatus {
+  ACTIVE
+  PAID
+  REFUNDED
+}
+
+model Product {
+  id             String        @id @default(uuid())
+  companyId      String
+  title          String
+  description    String
+  images         String[]      @default([])
+  minInvest      BigInt // proti investment-e min
+  maxInvest      BigInt // proti investment-e max
+  targetAmount   BigInt
+  profitBp       Int // 5% = 500 (basis points)
+  durationDays   Int
+  fundingEndsAt  DateTime? // er por notun invest bondho
+  status         ProductStatus @default(DRAFT)
+  frozen         Boolean       @default(false) // admin freeze: invest + auto payout bondho
+  atRisk         Boolean       @default(false) // escrow-te payout-er taka kom
+  rejectReason   String?
+  reviewedById   String?
+  reviewedAt     DateTime?
+  openedAt       DateTime?
+  closedAt       DateTime?
+  raisedAmount   BigInt        @default(0) // shob invest-er jog
+  releasedAmount BigInt        @default(0) // company-ke dewa
+  reserveAmount  BigInt        @default(0) // company-r reserve (submit-e lock)
+  escrow         BigInt        @default(0) // ei product-er escrow-te ekhon koto taka
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  company     CompanyProfile @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  investments Investment[]
+
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([status, fundingEndsAt])
+  @@map("products")
+}
+
+model Investment {
+  id            String           @id @default(uuid())
+  userId        String
+  productId     String
+  amount        BigInt // principal
+  profitAmount  BigInt
+  payableAmount BigInt // amount + profit (maturity-te pabe)
+  profitBp      Int // invest-er somoyer snapshot
+  durationDays  Int
+  status        InvestmentStatus @default(ACTIVE)
+  startedAt     DateTime
+  maturesAt     DateTime
+  paidAt        DateTime?
+  createdAt     DateTime         @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([userId, status, startedAt(sort: Desc)])
+  @@index([status, maturesAt])
+  @@index([productId, status])
+  @@map("investments")
+}
+
+/// Chhoto key-value (demo clock offset)
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+
+  @@map("app_settings")
 }

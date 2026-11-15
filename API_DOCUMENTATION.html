@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Backend API Documentation (সম্পূর্ণ এপিআই রেফারেন্স)</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <style>
+    :root {
+      --primary: #2563eb;
+      --bg: #f8fafc;
+      --card-bg: #ffffff;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --border: #e2e8f0;
+      --table-header: #f1f5f9;
+      --method-get: #0284c7;
+      --method-post: #16a34a;
+      --method-patch: #d97706;
+      --method-delete: #dc2626;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      margin: 0;
+      padding: 2rem;
+    }
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      background: var(--card-bg);
+      padding: 2.5rem;
+      border-radius: 12px;
+      box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+    }
+    .action-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      align-items: center;
+      margin-bottom: 2rem;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      padding: 1rem 1.5rem;
+      border-radius: 8px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.7rem 1.4rem;
+      font-size: 1rem;
+      font-weight: 600;
+      border-radius: 8px;
+      cursor: pointer;
+      border: none;
+      transition: all 0.2s;
+    }
+    .btn-download {
+      background: #16a34a;
+      color: white;
+      box-shadow: 0 2px 4px rgba(22, 163, 74, 0.3);
+    }
+    .btn-download:hover {
+      background: #15803d;
+    }
+    .btn-print {
+      background: #2563eb;
+      color: white;
+    }
+    .btn-print:hover {
+      background: #1d4ed8;
+    }
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    h1 {
+      color: var(--primary);
+      margin-top: 0;
+      font-size: 2rem;
+      border-bottom: 2px solid var(--border);
+      padding-bottom: 0.75rem;
+    }
+    h2 {
+      color: #1e293b;
+      margin-top: 2rem;
+      font-size: 1.4rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.5rem;
+      page-break-after: avoid;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.25rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      font-family: monospace;
+      text-transform: uppercase;
+    }
+    .badge-get { background: #e0f2fe; color: var(--method-get); }
+    .badge-post { background: #dcfce7; color: var(--method-post); }
+    .badge-patch { background: #fef3c7; color: var(--method-patch); }
+    .badge-delete { background: #fee2e2; color: var(--method-delete); }
+    .badge-role { background: #f1f5f9; color: #475569; font-weight: 600; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1rem 0 1.5rem 0;
+      font-size: 0.92rem;
+      page-break-inside: auto;
+    }
+    tr {
+      page-break-inside: avoid;
+      page-break-after: auto;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 0.75rem 1rem;
+      text-align: left;
+    }
+    th {
+      background-color: var(--table-header);
+      font-weight: 600;
+      color: #334155;
+    }
+    tr:nth-child(even) {
+      background-color: #fbfcfd;
+    }
+    code {
+      background: #f1f5f9;
+      padding: 0.2rem 0.4rem;
+      border-radius: 4px;
+      font-family: Consolas, Monaco, monospace;
+      font-size: 0.88em;
+    }
+    .summary-card {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1.25rem;
+      margin-bottom: 2rem;
+    }
+    @media print {
+      body { background: white; padding: 0; }
+      .container { box-shadow: none; padding: 0; max-width: 100%; }
+      .action-bar { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="action-bar" id="action-bar">
+      <button class="btn btn-download" id="download-btn" onclick="startDownload()">
+        📥 সরাসরি PDF ডাউনলোড করুন (Download PDF)
+      </button>
+      <button class="btn btn-print" onclick="window.print()">
+        🖨️ ব্রাউজার প্রিন্ট / Save as PDF (Ctrl + P)
+      </button>
+      <span id="status-msg" style="font-size: 0.9rem; color: #1e40af; font-weight: 500;"></span>
+    </div>
+
+    <div id="pdf-root">
+      <h1>🚀 সম্পূর্ণ ব্যাকএন্ড এপিআই ডকুমেন্টেশন (Backend API Reference)</h1>
+      
+      <div class="summary-card">
+        <p><strong>সর্বমোট এপিআই সংখ্যা:</strong> ৮২টি</p>
+        <p><strong>প্রযুক্তি:</strong> Node.js, Express, TypeScript, Prisma ORM, PostgreSQL (Supabase), Redis Cache, Socket.io</p>
+        <p><strong>লাইভ ব্রাউজার ডকস (Scalar):</strong> <code>http://localhost:4000/docs</code></p>
+        <p><strong>OpenAPI 3.1 Spec JSON:</strong> <code>http://localhost:4000/openapi.json</code></p>
+      </div>
+
+      <h2>১. Health, Monitoring & Docs</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/health</code></td><td><span class="badge badge-role">Public</span></td><td>সার্ভার, Supabase Postgres, Redis ও Socket.io কানেকশন রেডি কিনা চেক করে।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/live</code></td><td><span class="badge badge-role">Public</span></td><td>লাইটওয়েট পিং (Load Balancer চেক করার জন্য)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/openapi.json</code></td><td><span class="badge badge-role">Public</span></td><td>OpenAPI 3.1 স্পেসিফিকেশন JSON রিটার্ন করে।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/docs</code></td><td><span class="badge badge-role">Public</span></td><td>ইন্টারেক্টিভ Scalar API ডকুমেন্টেশন ইউজার ইন্টারফেস।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>২. Authentication & Security</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/register</code></td><td><span class="badge badge-role">Public</span></td><td>নতুন অ্যাকাউন্ট তৈরি (ইউজারনেম, পাসওয়ার্ড ও বাংলাদেশি মোবাইল নম্বর)। ওটিপি পাঠানো হয়।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/otp/verify</code></td><td><span class="badge badge-role">Public</span></td><td>৬ সংখ্যার ওটিপি দিয়ে মোবাইল ভেরিফাই ও প্রথম সেশন টোকেন গ্রহণ।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/otp/resend</code></td><td><span class="badge badge-role">Public</span></td><td>ওটিপি না পেলে পুনরায় ওটিপি পাঠানোর রিকোয়েস্ট (রেট লিমিটেড)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/login</code></td><td><span class="badge badge-role">Public</span></td><td>পাসওয়ার্ড দিয়ে লগইন (ব্রুট-ফোর্স প্রটেক্টেড, অ্যাক্সেস ও রিফ্রেশ টোকেন রিটার্ন করে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/refresh</code></td><td><span class="badge badge-role">Public</span></td><td>অ্যাক্সেস টোকেন মেয়াদোত্তীর্ণ হলে নতুন অ্যাক্সেস টোকেন ইস্যু করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/logout</code></td><td><span class="badge badge-role">Public</span></td><td>রিফ্রেশ টোকেন রিভোক করে সেশন বন্ধ করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৩. User Profile</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/me</code></td><td><span class="badge badge-role">Authenticated</span></td><td>বর্তমানে লগইন করা ইউজারের পাবলিক আইডি, ইউজারনেম, মোবাইল ও রোল প্রদর্শন।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৪. Wallet & Ledger</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/wallet</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>বর্তমান ওয়ালেট ব্যালেন্স: available (খরচযোগ্য), pendingCashOut (লকড) ও total।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/wallet/ledger</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>সম্পূর্ণ ডাবল-এন্ট্রি হিসাবের খাতা (প্রতিটি পাই-টু-পাই ক্রেডিট/ডেবিট ট্রানজেকশন)।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৫. Deposits (Cash In)</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/deposits</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>bKash, Nagad, Rocket বা Bank দিয়ে টাকা জমার রিকোয়েস্ট (TrxID সহ)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/deposits</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>ইউজারের পূর্ববর্তী সব ডিপোজিট রিকোয়েস্ট ও সেগুলোর স্ট্যাটাস।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৬. Withdrawals (Cash Out)</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/withdrawals</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>ওয়ালেট থেকে টাকা ক্যাশআউটের আবেদন। টাকা সাথে সাথে লক হয়ে যায়।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/withdrawals</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>ইউজারের ক্যাশআউট আবেদনের তালিকা ও স্ট্যাটাস।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/withdrawals/:id/cancel</code></td><td><span class="badge badge-role">USER, COMPANY</span></td><td>অ্যাডমিন অ্যাপ্রুভ করার পূর্বে ইউজার নিজে আবেদন বাতিল করলে টাকা আবার ওয়ালেটে ফেরত আসে।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৭. Company Profile</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/company/apply</code></td><td><span class="badge badge-role">COMPANY</span></td><td>কোম্পানি হিসেবে প্ল্যাটফর্মে ভেরিফিকেশনের জন্য কাগজপত্র, ট্রেড লাইসেন্স ও ঠিকানা সাবমিট।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/company/me</code></td><td><span class="badge badge-role">COMPANY</span></td><td>নিজের কোম্পানির প্রোফাইল ও বর্তমান স্ট্যাটাস দেখা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৮. Company Products Portal</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/company/products</code></td><td><span class="badge badge-role">COMPANY</span></td><td>নতুন ইনভেস্টমেন্ট পণ্যের ড্রাফট তৈরি (টার্গেট, লাভ %, মেয়াদ ও ছবি)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/company/products</code></td><td><span class="badge badge-role">COMPANY</span></td><td>নিজের কোম্পানির তৈরি করা সব ক্যাম্পেইনের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/company/products/:id</code></td><td><span class="badge badge-role">COMPANY</span></td><td>ক্যাম্পেইনের সম্পূর্ণ ফাইন্যান্সিয়াল স্ট্যাটাস (Escrow, Shortfall, Releasable)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/company/products/:id/investors</code></td><td><span class="badge badge-role">COMPANY</span></td><td>এই পণ্যে কোন কোন সাধারণ ইউজার কত টাকা ইনভেস্ট করেছে তার তালিকা।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/company/products/:id</code></td><td><span class="badge badge-role">COMPANY</span></td><td>ড্রাফট বা রিজেক্টেড পণ্য এডিট ও সংশোধন করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/company/products/:id/submit</code></td><td><span class="badge badge-role">COMPANY</span></td><td>অ্যাডমিনের অনুমোদনের জন্য সাবমিট (কোম্পানি ওয়ালেট থেকে রিজার্ভ লক হয়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/company/products/:id/cancel-submission</code></td><td><span class="badge badge-role">COMPANY</span></td><td>সাবমিশন প্রত্যাহার করে পুনরায় ড্রাফটে নিয়ে আসা ও রিজার্ভ ফেরত পাওয়া।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/company/products/:id/fund-repayment</code></td><td><span class="badge badge-role">COMPANY</span></td><td>ইনভেস্টরদের লাভসহ টাকা ফেরত দেওয়ার জন্য পণ্য এসক্রোতে টাকা জমা দেওয়া।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>৯. Public Marketplace</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/products</code></td><td><span class="badge badge-role">Public</span></td><td>সাধারণ মানুষের জন্য উন্মুক্ত মার্কেটপ্লেস (চলমান ইনভেস্টমেন্ট ক্যাম্পেইনের তালিকা)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/products/:id</code></td><td><span class="badge badge-role">Public</span></td><td>যেকোনো পণ্যের বিস্তারিত বিবরণ ও লাভ-মেয়াদের শর্তাবলী।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/products/:id/invest</code></td><td><span class="badge badge-role">USER</span></td><td>পণ্যটিতে টাকা ইনভেস্ট করা (ওয়ালেট থেকে টাকা এসক্রোতে স্থানান্তরিত হয়)।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১০. User Investments & Portfolio</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের করা সব সক্রিয় ও সম্পন্ন ইনভেস্টমেন্টের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id</code></td><td><span class="badge badge-role">USER</span></td><td>নির্দিষ্ট ইনভেস্টমেন্ট চুক্তির বিস্তারিত বিবরণ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id/schedule</code></td><td><span class="badge badge-role">USER</span></td><td>প্রতিদিন কত লাভ জমছে এবং কোন দিন কত পাওয়া যাবে তার দিনভিত্তিক সিডিউল।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/portfolio/summary</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের সম্পূর্ণ সম্পদ চিত্র (Hold Accrued, Projected Total, Lifetime Return)।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১১. Admin - User Management</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/users</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>সব ইউজারের সার্চ, রোল ও স্ট্যাটাসভিত্তিক তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/stats</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>ক্যাশড পরিসংখ্যান (মোট ইউজার, অ্যাক্টিভ ও রোল সংখ্যা)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/staff</code></td><td><span class="badge badge-role">ADMIN</span></td><td>নতুন Moderator বা Admin তৈরি করার এপিআই।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/admin/users/:id/status</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইউজারকে সাসপেন্ড বা রি-অ্যাক্টিভেট করা (সাসপেন্ড করলে লাইভ সকেট কেটে যায়)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/users/:id</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>ইউজারের সম্পূর্ণ ডাটা, ওয়ালেট, লিঙ্কড কোম্পানি, ডিপোজিট-উইথড্র স্ট্যাটাস ও লেজার।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/admin/users/:id</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইউজারের নাম, মোবাইল, রোল, স্ট্যাটাস, মোবাইল ভেরিফিকেশন ও কোম্পানি তথ্য এডিট।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/users/:id/reset-password</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইউজারের পাসওয়ার্ড রিসেট বা অটো-জেনারেট করা এবং সেশন রিভোক করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/users/:id/adjust-balance</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইউজারের ওয়ালেটে টাকা যোগ (CREDIT), কর্তন (DEBIT) বা নির্দিষ্ট ব্যালেন্স সেট (SET) করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১২. Admin - Deposits Review</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/deposits</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>পেন্ডিং এবং পর্যালোচিত ডিপোজিট রিকোয়েস্টের তালিকা ও সার্চ।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/deposits/:id/approve</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ডিপোজিট অনুমোদন (টাকা সাথে সাথে ইউজারের ওয়ালেটে যুক্ত হয়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/deposits/:id/reject</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ভুল ট্রানজেকশনের ডিপোজিট কারণ দর্শিয়ে বাতিল করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৩. Admin - Withdrawals Review</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/withdrawals</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>সব ক্যাশআউট আবেদনের তালিকা ও ফিল্টার।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/withdrawals/:id/pay</code></td><td><span class="badge badge-role">ADMIN</span></td><td>বিকাশ/নগদে টাকা পাঠিয়ে পেআউট TrxID প্রদান (লকড টাকা সিস্টেম থেকে রিলিজ হয়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/withdrawals/:id/reject</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ক্যাশআউট রিজেক্ট করা (লকড টাকা ইউজারের এভেইলেবল ওয়ালেটে ফেরত যায়)।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৪. Admin - Company Management</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/companies</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>কোম্পানি অ্যাপ্লিকেশন ও নিবন্ধিত কোম্পানির তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/companies/:id</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>কোম্পানির প্রোফাইল, ওয়ালেট, ক্যাম্পেইন পরিসংখ্যান ও রিসেন্ট লেজার।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/approve</code></td><td><span class="badge badge-role">ADMIN</span></td><td>কোম্পানি আবেদন অনুমোদন করা (কোম্পানি পণ্য লিস্টিংয়ের অনুমতি পায়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/reject</code></td><td><span class="badge badge-role">ADMIN</span></td><td>আবেদন রিজেক্ট করা (কোম্পানি কারণ দেখতে পায় ও রি-এপ্লাই করতে পারে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/suspend</code></td><td><span class="badge badge-role">ADMIN</span></td><td>সন্দেহজনক বা প্রতারণামূলক কোম্পানি সাসপেন্ড করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/reactivate</code></td><td><span class="badge badge-role">ADMIN</span></td><td>সাসপেন্ডেড কোম্পানি পুনরায় সচল করা।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/admin/companies/:id</code></td><td><span class="badge badge-role">ADMIN</span></td><td>কোম্পানির সব তথ্য এবং ওনার ইউজারের অ্যাকাউন্ট ডাটা সংশোধন।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/reset-password</code></td><td><span class="badge badge-role">ADMIN</span></td><td>কোম্পানি ওনারের পাসওয়ার্ড রিসেট বা অটো-জেনারেট করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/companies/:id/adjust-balance</code></td><td><span class="badge badge-role">ADMIN</span></td><td>কোম্পানির ওয়ালেট ব্যালেন্সে ক্রেডিট, ডেবিট বা সেট করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৫. Admin - Products Control</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/products</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>সব ক্যাম্পেইনের বিস্তারিত তালিকা, ফিল্টার ও ঝুঁকি পর্যবেক্ষণ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/products/:id</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>পণ্যের সম্পূর্ণ ফাইন্যান্সিয়াল অডিট ডাটা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/products/:id/investors</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>এই পণ্যের সমস্ত ইনভেস্টরদের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/admin/products/:id</code></td><td><span class="badge badge-role">ADMIN</span></td><td>পণ্যের টাইটেল, ডেসক্রিপশন, লাভ %, মেয়াদ ও লিমিট সংশোধন।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/approve</code></td><td><span class="badge badge-role">ADMIN</span></td><td>পণ্য অনুমোদন করা (মার্কেটপ্লেসে ওপেন হয়ে যায়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/reject</code></td><td><span class="badge badge-role">ADMIN</span></td><td>পণ্য রিজেক্ট করা (কোম্পানির জমা দেওয়া রিজার্ভ ওয়ালেটে ফেরত যায়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/freeze</code></td><td><span class="badge badge-role">ADMIN</span></td><td>সাময়িক ফ্রিজ করা (নতুন ইনভেস্ট ও অটো-পেআউট বন্ধ থাকে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/unfreeze</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ফ্রিজ তুলে নিয়ে আবার চালু করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/close</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ফান্ডিং শেষ না হতেই সময়ের পূর্বে ফান্ডিং বন্ধ করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/release</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইনভেস্টরদের তোষাখানা (Escrow) থেকে কাজের জন্য কোম্পানিকে টাকা ছাড় করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/cancel</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ক্যাম্পেইন বাতিল করে ইনভেস্টরদের আসল টাকা রিফান্ড দেওয়া।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/settle-investments-early</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ক্যাম্পেইনের সব ইনভেস্টরদের মেয়াদ শেষের আগেই সম্পূর্ণ বা আনুপাতিক লাভসহ টাকা বুঝিয়ে দেওয়া।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৬. Admin - Investments & Early Settle</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/investments</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>প্ল্যাটফর্মের সব ইউজারের সব ইনভেস্টমেন্ট চুক্তি তালিকা ও সার্চ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/investments/:id</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>ইনভেস্টমেন্ট ডিটেইলস ও আর্লি পেআউট ক্যালকুলেশন প্রিভিউ (FULL, ACCRUED, PRINCIPAL)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/investments/:id/settle-early</code></td><td><span class="badge badge-role">ADMIN</span></td><td>মেয়াদ শেষের আগেই নির্দিষ্ট ইনভেস্টমেন্টের টাকা লাভসহ বা আসল ফেরত দেওয়া।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/admin/investments/:id/reschedule</code></td><td><span class="badge badge-role">ADMIN</span></td><td>মেয়াদ শেষের তারিখ (maturesAt) বা দিন সংখ্যা পরিবর্তন করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৭. Admin - Finance & Audit</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/finance/summary</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>প্ল্যাটফর্মের ব্যালেন্স শিট চেক: ডিপোজিট - উইথড্র == ওয়ালেট ব্যালেন্স + এসক্রো।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/finance/users/:id/wallet</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>যেকোনো নির্দিষ্ট ইউজারের ওয়ালেট ও লেজার হিসাব পর্যবেক্ষণ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/finance/audit</code></td><td><span class="badge badge-role">ADMIN</span></td><td>অডিট লগ (কোন অ্যাডমিন কখন কী পরিবর্তন করেছেন)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/finance/dashboard</code></td><td><span class="badge badge-role">ADMIN, MODERATOR</span></td><td>প্ল্যাটফর্মের আয়-ব্যয়, ঝুঁকিপূর্ণ পণ্য ও শীর্ষ ইনভেস্টমেন্ট ড্যাশবোর্ড।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৮. Admin - Settlement & Demo Clock</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/settlement/run</code></td><td><span class="badge badge-role">ADMIN</span></td><td>মেয়াদোত্তীর্ণ ইনভেস্টমেন্টের অটো-পেআউট ক্রন জব তাৎক্ষণিক রান করা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/demo/clock</code></td><td><span class="badge badge-role">ADMIN</span></td><td>বর্তমান ডেমো বিজনেস ক্লক ও অফসেট দেখা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/demo/advance-time</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ডেমো টাইম ফাস্ট-ফরওয়ার্ড করা (৭ দিন এগিয়ে সাথে সাথে পেআউট টেস্ট করা)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/demo/reset-time</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ডেমো ঘড়ি রিয়েল টাইমে রিসেট করা।</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    function startDownload() {
+      const btn = document.getElementById('download-btn');
+      const msg = document.getElementById('status-msg');
+      const root = document.getElementById('pdf-root');
+
+      btn.disabled = true;
+      msg.textContent = '⏳ PDF তৈরি হচ্ছে, অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করুন...';
+
+      const opt = {
+        margin: [10, 10, 10, 10],
+        filename: 'Backend_API_Documentation.pdf',
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { scale: 2, useCORS: true, letterRendering: true },
+        jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
+        pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
+      };
+
+      if (window.html2pdf) {
+        html2pdf().set(opt).from(root).save().then(() => {
+          btn.disabled = false;
+          msg.textContent = '✅ PDF সফলভাবে ডাউনলোড হয়েছে!';
+          setTimeout(() => { msg.textContent = ''; }, 4000);
+        }).catch((err) => {
+          console.error(err);
+          btn.disabled = false;
+          msg.textContent = 'প্রিন্ট অপশন দিয়ে PDF সেভ করুন (Ctrl + P)';
+          window.print();
+        });
+      } else {
+        btn.disabled = false;
+        msg.textContent = '';
+        window.print();
+      }
+    }
+  </script>
+</body>
+</html>

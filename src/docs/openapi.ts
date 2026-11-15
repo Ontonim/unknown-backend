@@ -2,6 +2,9 @@
  * OpenAPI 3.1 spec. Notun endpoint banale ekhane `paths` e add korlei Scalar UI (/docs) te dekha jabe.
  */
 
+import { moneyPaths, moneySchemas, moneyTags } from './openapi.money';
+import { productPaths, productSchemas, productTags } from './openapi.products';
+
 /* ------------------------------- helpers ------------------------------- */
 
 const json = (schema: unknown, example?: unknown) => ({
@@ -83,6 +86,8 @@ export function buildOpenApi(serverUrl: string) {
       { name: 'Auth', description: 'Register, OTP, login, token' },
       { name: 'Profile', description: 'Login kora user-er nijer data' },
       { name: 'Admin', description: 'ADMIN / MODERATOR-er jonno' },
+      ...moneyTags,
+      ...productTags,
     ],
     paths: {
       /* ------------------------------- Health ------------------------------- */
@@ -336,12 +341,140 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
+      '/api/admin/users/{id}': {
+        get: {
+          tags: ['Admin'],
+          operationId: 'adminGetUserDetails',
+          summary: 'User full details (ADMIN, MODERATOR)',
+          description: 'User profile, wallet balance, company details (thakle), deposit/withdraw/investment statistics ar latest 10 ledger transactions return kore.',
+          security: bearer,
+          parameters: [{ name: 'id', in: 'path', required: true, description: 'User `id` (UUID)', schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'User full details' },
+            '403': err('Permission nai', 'FORBIDDEN', 'You do not have permission to do this'),
+            '404': err('User nai', 'NOT_FOUND', 'User not found'),
+          },
+        },
+        patch: {
+          tags: ['Admin'],
+          operationId: 'adminUpdateUserDetails',
+          summary: 'User profile / company info edit (shudhu ADMIN)',
+          description: 'Username, mobile, role, mobileVerified, status ba company details edit kora jay. Username/mobile/role/status change hole purono login sessions revoke hoy.',
+          security: bearer,
+          parameters: [{ name: 'id', in: 'path', required: true, description: 'User `id` (UUID)', schema: { type: 'string' } }],
+          requestBody: body(
+            {
+              type: 'object',
+              properties: {
+                username: { type: 'string', example: 'rahim_new' },
+                mobile: { type: 'string', example: '01799999999' },
+                role: { type: 'string', enum: ['USER', 'COMPANY', 'MODERATOR', 'ADMIN'] },
+                status: { type: 'string', enum: ['ACTIVE', 'SUSPENDED'] },
+                mobileVerified: { type: 'boolean', example: true },
+                companyName: { type: 'string', example: 'Rahim Agro Ltd' },
+                registrationNo: { type: 'string', example: 'REG-12345' },
+                companyAddress: { type: 'string', example: 'Gulshan 2, Dhaka' },
+                companyPhone: { type: 'string', example: '01711111111' },
+                companyDescription: { type: 'string', example: 'Agro export & dairy' },
+              },
+            },
+            { username: 'rahim_new', mobileVerified: true }
+          ),
+          responses: {
+            '200': { description: 'Updated user & company profile' },
+            '400': err('Invalid input / self-demote', 'INVALID', 'You cannot change your own ADMIN role'),
+            '403': err('Permission nai', 'FORBIDDEN', 'You do not have permission to do this'),
+            '404': err('User nai', 'NOT_FOUND', 'User not found'),
+            '409': err('Username/mobile already ache', 'USERNAME_TAKEN', 'Username already in use'),
+          },
+        },
+      },
+      '/api/admin/users/{id}/reset-password': {
+        post: {
+          tags: ['Admin'],
+          operationId: 'adminResetUserPassword',
+          summary: 'User password reset (shudhu ADMIN)',
+          description: 'User password vule gele admin notun password set kore dite pare, ba empty pathale auto-generated temporary password set hobe. User-er shob active session revoked hobe.',
+          security: bearer,
+          parameters: [{ name: 'id', in: 'path', required: true, description: 'User `id` (UUID)', schema: { type: 'string' } }],
+          requestBody: {
+            required: false,
+            content: json(
+              {
+                type: 'object',
+                properties: {
+                  newPassword: { type: 'string', minLength: 8, example: 'NewPass1234' },
+                },
+              },
+              { newPassword: 'NewPass1234' }
+            ),
+          },
+          responses: {
+            '200': {
+              description: 'Password reset successful',
+              content: json({
+                type: 'object',
+                properties: {
+                  success: { type: 'boolean' },
+                  message: { type: 'string' },
+                  username: { type: 'string' },
+                  newPassword: { type: 'string' },
+                },
+              }, { success: true, message: 'Password reset successfully. The user must log in again with the new password.', username: 'rahim', newPassword: 'Reset@482910' }),
+            },
+            '403': err('Permission nai', 'FORBIDDEN', 'You do not have permission to do this'),
+            '404': err('User nai', 'NOT_FOUND', 'User not found'),
+          },
+        },
+      },
+      '/api/admin/users/{id}/adjust-balance': {
+        post: {
+          tags: ['Admin'],
+          operationId: 'adminAdjustUserBalance',
+          summary: 'User wallet balance adjust / update (shudhu ADMIN)',
+          description: 'User report/problem solve korar jonno wallet available balance CREDIT (jog), DEBIT (kata) ba SET (direct balance set) kora jay. Double-entry ledger entry create hobe.',
+          security: bearer,
+          parameters: [{ name: 'id', in: 'path', required: true, description: 'User `id` (UUID)', schema: { type: 'string' } }],
+          requestBody: body(
+            {
+              type: 'object',
+              required: ['action', 'amount', 'reason'],
+              properties: {
+                action: { type: 'string', enum: ['CREDIT', 'DEBIT', 'SET'], description: 'CREDIT (jog), DEBIT (kata), SET (fixed)' },
+                amount: { type: 'number', minimum: 0, description: 'Amount in Taka (2 decimal max)' },
+                reason: { type: 'string', minLength: 3, description: 'Adjustment reason for audit log' },
+              },
+            },
+            { action: 'CREDIT', amount: 500, reason: 'Manual dispute compensation refund' }
+          ),
+          responses: {
+            '200': {
+              description: 'Balance adjusted successfully',
+              content: json({
+                type: 'object',
+                properties: {
+                  success: { type: 'boolean' },
+                  message: { type: 'string' },
+                  wallet: ref('WalletSummary'),
+                },
+              }),
+            },
+            '400': err('Insufficient funds / invalid amount', 'INSUFFICIENT_FUNDS', 'Insufficient balance'),
+            '403': err('Permission nai', 'FORBIDDEN', 'You do not have permission to do this'),
+            '404': err('User nai', 'NOT_FOUND', 'User not found'),
+          },
+        },
+      },
+      ...moneyPaths,
+      ...productPaths,
     },
     components: {
       securitySchemes: {
         bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT', description: 'Login/OTP verify-er `accessToken`' },
       },
       schemas: {
+        ...moneySchemas,
+        ...productSchemas,
         Error: {
           type: 'object',
           required: ['error'],
