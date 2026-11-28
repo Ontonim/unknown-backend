@@ -4,6 +4,8 @@ Ekta production-ready backend starter. Ekhon shudhu **Health API** ar **Scalar A
 
 ---
 
+> **Vestora website API (`/v1`)**: setup, endpoint list ar test [VESTORA_API.md](VESTORA_API.md)-e.
+
 ## 1. Quick Start
 
 ```bash

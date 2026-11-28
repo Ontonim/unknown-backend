@@ -29,6 +29,18 @@ const schema = z.object({
   OTP_TTL_SEC: z.coerce.number().default(300), // 5 min
   SMS_PROVIDER: z.enum(['console']).default('console'),
 
+  // ---- Vestora API (/v1) ----
+  WEB_ORIGINS: z.string().default('http://localhost:3000'), // comma diye ekadhik; prothom ta email link-e
+  API_PUBLIC_URL: optional, // signed download link-er base (default http://localhost:PORT)
+  COOKIE_SECURE: z.enum(['true', 'false']).default('true'),
+  COOKIE_DOMAIN: optional,
+  FILES_DIR: z.string().default('storage'),
+  FILE_SIGNING_SECRET: optional,
+  TERMS_VERSION: z.string().default('2026-11-28'),
+  TURNSTILE_SECRET_KEY: optional, // dile company application-e captchaToken lagbe
+  // SUDHU demo deploy: SMS/email provider chhara code/link server log-e dekhay. Real launch-e false.
+  DEMO_LOG_CODES: z.enum(['true', 'false']).default('false'),
+
   // ---- Investment engine ----
   // Demo mode: admin "advance time" button kaj kore (production-e default off)
   DEMO_MODE: z.enum(['true', 'false']).optional(),

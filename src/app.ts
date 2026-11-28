@@ -18,6 +18,13 @@ import { withdrawalsRouter } from './modules/withdrawals/routes';
 import { companyRouter } from './modules/company/routes';
 import { productsRouter } from './modules/products/routes';
 import { investmentsRouter, portfolioRouter } from './modules/investments/routes';
+import { v1ErrorHandler, v1Router } from './modules/vestora/router';
+import { v1Cors } from './modules/vestora/core/http';
+
+/** Log-e secret URL jabe na: invite token, signed download link */
+const safeUrl = (url = '') =>
+  url.replace(/(\/company-invitations\/)[^/?]+/, '$1[redacted]').replace(/(\/v1\/files\/[^?]*)\?.*/, '$1?[redacted]');
+const logUrl = (req: object) => safeUrl((req as { originalUrl?: string; url?: string }).originalUrl ?? (req as { url?: string }).url);
 
 export function createApp() {
   const app = express();
@@ -26,22 +33,28 @@ export function createApp() {
   app.set('trust proxy', 1); // Load balancer/Cloudflare er pichone real client IP pete
 
   app.use(helmet());
-  app.use(cors({ origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN.split(',') }));
+  // /v1 er nijer CORS (cookie shoho, shudhu WEB_ORIGINS); baki route-e ager niyom
+  app.use('/v1', v1Cors);
+  const apiCors = cors({ origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN.split(',') });
+  app.use((req, res, next) => (req.path === '/v1' || req.path.startsWith('/v1/') ? next() : apiCors(req, res, next)));
   app.use(compression());
   app.use(express.json({ limit: '100kb' }));
   app.use(
     pinoHttp({
       logger,
+      serializers: {
+        req: (req) => ({ ...req, url: safeUrl(req.url), query: undefined, params: undefined }),
+      },
       // Docs, health ar monitoring request log hobe na
       autoLogging: {
         ignore: (req) => {
           const url = req.url ?? '';
-          return url.startsWith('/docs') || ['/live', '/health', '/openapi.json', '/favicon.ico'].includes(url);
+          return url.startsWith('/docs') || ['/live', '/v1/live', '/health', '/openapi.json', '/openapi.v1.json', '/favicon.ico'].includes(url);
         },
       },
       // Development e ek line: "GET /api/x 200 12ms" (production e puro JSON thake)
-      customSuccessMessage: (req, res, ms) => `${req.method} ${req.url} ${res.statusCode} ${Math.round(ms)}ms`,
-      customErrorMessage: (req, res) => `${req.method} ${req.url} ${res.statusCode} failed`,
+      customSuccessMessage: (req, res, ms) => `${req.method} ${logUrl(req)} ${res.statusCode} ${Math.round(ms)}ms`,
+      customErrorMessage: (req, res) => `${req.method} ${logUrl(req)} ${res.statusCode} failed`,
       customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
     }),
   );
@@ -66,6 +79,10 @@ export function createApp() {
   app.use('/api/investments', investmentsRouter);
   app.use('/api/portfolio', portfolioRouter);
   app.use('/api/admin', adminRouter);
+
+  // Vestora API (spec base URL: .../v1)
+  app.use('/v1', v1Router);
+  app.use('/v1', v1ErrorHandler);
 
   app.use(notFound);
   app.use(errorHandler);

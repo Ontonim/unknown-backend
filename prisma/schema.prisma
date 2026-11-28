@@ -345,3 +345,626 @@ model AppSetting {
 
   @@map("app_settings")
 }
+
+/**
+ * =====================================================================
+ * Vestora API (/v1)
+ * Alada "vestora_*" table: purono /api (wallet/product) er kono table bodlay na.
+ * Taka: BigInt, US cents. Enum value gulo API response-er sathe hubohu same.
+ * =====================================================================
+ */
+
+enum VAccountType {
+  individual
+  institutional
+  company
+}
+
+enum VKycStatus {
+  not_started
+  pending
+  approved
+  rejected
+}
+
+enum VSector {
+  agriculture
+  education
+  energy
+  healthcare
+  logistics
+  manufacturing
+  technology
+  other
+}
+
+enum VRisk {
+  moderate
+  elevated
+  high
+}
+
+enum VOpportunityStatus {
+  open
+  funded
+  closed
+}
+
+enum VInstrument {
+  revenue_share_note
+  equity
+  asset_backed_note
+  project_bond
+  convertible_note
+  profit_share
+}
+
+enum VDiligenceStage {
+  document_verification
+  business_kyb
+  financial_review
+  legal_governance
+  investment_committee
+}
+
+enum VCheckResult {
+  pending
+  passed
+  failed
+}
+
+enum VEventType {
+  milestone
+  update
+}
+
+enum VCommitmentStatus {
+  awaiting_payment
+  in_escrow
+  invested
+  refunded
+}
+
+enum VHoldingStatus {
+  paying
+  on_track
+  report_due
+}
+
+enum VPayoutStatus {
+  pending
+  paid
+  failed
+}
+
+enum VApplicationStatus {
+  received
+  in_review
+  approved
+  declined
+  live
+  funded
+}
+
+enum VTrackerStage {
+  application
+  documents
+  diligence
+  committee
+  live_round
+  funds_released
+}
+
+enum VCompanyDocType {
+  certificate_of_incorporation
+  articles_of_association
+  business_licence
+  audited_accounts
+  bank_statements
+  cap_table
+  business_plan
+}
+
+enum VCompanyDocStatus {
+  missing
+  submitted
+  accepted
+  needs_changes
+}
+
+enum VTokenPurpose {
+  password_reset
+  email_verify
+}
+
+enum VReportStatus {
+  submitted
+  approved
+  changes_requested
+}
+
+enum VPaymentDueStatus {
+  due
+  paid
+  overdue
+}
+
+model VUser {
+  id              String       @id
+  accountType     VAccountType
+  fullName        String
+  entityName      String?
+  email           String       @unique // lowercase
+  emailVerifiedAt DateTime?
+  phone           String       @unique // E.164
+  phoneVerifiedAt DateTime?
+  country         String // ISO 3166-1 alpha-2
+  city            String? // live panel-er jonno (KYC theke ashbe)
+  passwordHash    String
+  kycStatus       VKycStatus   @default(not_started) // company user: founder-er nijer identity check
+  companyId       String?
+  riskAcceptedAt  DateTime?
+  termsAcceptedAt DateTime
+  termsVersion    String
+  lastLoginAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  company     VCompany?     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  sessions    VSession[]
+  authTokens  VAuthToken[]
+  commitments VCommitment[]
+  payouts     VPayout[]
+  bankAccount VBankAccount?
+  kycSessions VKycSession[]
+  statements  VStatement[]
+
+  @@index([accountType, kycStatus])
+  @@index([companyId])
+  @@map("vestora_users")
+}
+
+/// OTP verify na howa porjonto pending registration. Verify hole VUser toiri hoy.
+model VRegistration {
+  id              String       @id
+  accountType     VAccountType
+  fullName        String
+  entityName      String?
+  country         String
+  email           String
+  phone           String
+  passwordHash    String
+  riskAcceptedAt  DateTime?
+  termsAcceptedAt DateTime
+  termsVersion    String
+  invitationId    String? // company invite theke ashle
+  codeHash        String // plain code kokhono rakha hoy na
+  codeSentAt      DateTime
+  codeExpiresAt   DateTime
+  attempts        Int          @default(0)
+  completedAt     DateTime?
+  createdAt       DateTime     @default(now())
+
+  invitation VInvitation? @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+
+  @@index([email])
+  @@index([phone])
+  @@index([invitationId])
+  @@map("vestora_registrations")
+}
+
+/// Proti number-e ghonta-y koyta SMS gelo
+model VOtpSend {
+  id     String   @id @default(uuid())
+  phone  String
+  sentAt DateTime @default(now())
+
+  @@index([phone, sentAt])
+  @@map("vestora_otp_sends")
+}
+
+model VSession {
+  id        String   @id @default(uuid())
+  userId    String
+  tokenHash String   @unique
+  remember  Boolean  @default(false)
+  expiresAt DateTime
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user VUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("vestora_sessions")
+}
+
+/// Email dhore bhul login count (account na thakleo, jate keu bujhte na pare)
+model VLoginAttempt {
+  email       String    @id
+  failedCount Int       @default(0)
+  lockedUntil DateTime?
+  updatedAt   DateTime  @default(now())
+
+  @@map("vestora_login_attempts")
+}
+
+/// Password reset (ekhon) ar email verification (Phase 2)
+model VAuthToken {
+  id        String        @id @default(uuid())
+  userId    String
+  purpose   VTokenPurpose
+  tokenHash String        @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime      @default(now())
+
+  user VUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@map("vestora_auth_tokens")
+}
+
+/// Sequence number (APP-2026-0412)
+model VCounter {
+  key   String @id
+  value Int    @default(0)
+
+  @@map("vestora_counters")
+}
+
+model VOpportunity {
+  id                 String             @id
+  slug               String             @unique
+  name               String
+  initials           String
+  logoUrl            String?
+  sector             VSector
+  city               String
+  country            String
+  summary            String
+  instrument         VInstrument
+  minReturnPercent   Float
+  maxReturnPercent   Float
+  termMonths         Int
+  minInvestmentCents BigInt
+  targetRaiseCents   BigInt
+  risk               VRisk
+  status             VOpportunityStatus @default(open)
+  opensAt            DateTime
+  closesAt           DateTime
+  publishedAt        DateTime? // null = public-e dekhabe na
+  founded            Int
+  employees          Int
+  overview           String
+  highlights         String[]           @default([])
+  risks              String[]           @default([])
+  useOfFunds         Json // [{ label, percent }] jog = 100
+  financials         Json // [{ label, value }] analyst-er lekha display string
+  fundsArriveAs      String             @default("One transfer at close")
+  firstReportDue     DateTime?          @db.Date
+  fundsReleasedAt    DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  quarterlyRevenue VQuarterlyRevenue[]
+  diligence        VDiligenceCheck[]
+  documents        VDocument[]
+  events           VOpportunityEvent[]
+  commitments      VCommitment[]
+  application      VCompanyApplication?
+  reports          VCompanyReport[]
+  paymentsDue      VPaymentDue[]
+
+  @@index([publishedAt])
+  @@index([status, closesAt])
+  @@map("vestora_opportunities")
+}
+
+model VQuarterlyRevenue {
+  id            String  @id @default(uuid())
+  opportunityId String
+  period        String // "2024-Q1"
+  revenueCents  BigInt
+  audited       Boolean @default(false)
+
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@unique([opportunityId, period])
+  @@map("vestora_quarterly_revenue")
+}
+
+model VDiligenceCheck {
+  id            String          @id @default(uuid())
+  applicationId String?
+  opportunityId String?
+  stage         VDiligenceStage
+  result        VCheckResult    @default(pending)
+  completedAt   DateTime?
+  createdAt     DateTime        @default(now())
+
+  application VCompanyApplication? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  opportunity VOpportunity?        @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@index([stage, completedAt])
+  @@index([opportunityId])
+  @@index([applicationId])
+  @@map("vestora_diligence_checks")
+}
+
+/// Data room document
+model VDocument {
+  id            String   @id
+  opportunityId String
+  title         String
+  type          String // "pdf"
+  sizeBytes     Int
+  storageKey    String
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@index([opportunityId, sortOrder])
+  @@map("vestora_documents")
+}
+
+/// Live panel-er milestone / update
+model VOpportunityEvent {
+  id            String     @id
+  opportunityId String
+  type          VEventType
+  text          String
+  at            DateTime   @default(now())
+
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+
+  @@index([at(sort: Desc)])
+  @@map("vestora_opportunity_events")
+}
+
+/// Raised amount, investor count, live panel: shob ei table theke hisab hoy (Phase 2 endpoint eta likhbe)
+model VCommitment {
+  id               String            @id
+  eventId          String            @unique // public live feed-er ID (commitment id baire jay na)
+  userId           String
+  opportunityId    String
+  amountCents      BigInt
+  status           VCommitmentStatus @default(awaiting_payment)
+  paymentReference String            @unique
+  investorCity     String?
+  committedAt      DateTime          @default(now())
+  fundedAt         DateTime? // taka escrow-te pouchano
+  investedAt       DateTime?
+  refundedAt       DateTime?
+  holdingStatus    VHoldingStatus?
+  payCurrency      String? // taka-te nile (open question)
+  payAmountMinor   BigInt?
+  fxRate           Decimal?          @db.Decimal(18, 8)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  user        VUser        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
+  payouts     VPayout[]
+
+  @@index([opportunityId, status])
+  @@index([status, fundedAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("vestora_commitments")
+}
+
+/// Phase 2: fee = sudhu realised profit-er 2.5%
+model VPayout {
+  id             String        @id @default(uuid())
+  commitmentId   String
+  userId         String
+  principalCents BigInt
+  profitCents    BigInt
+  feeCents       BigInt
+  netCents       BigInt
+  status         VPayoutStatus @default(pending)
+  bankReference  String?
+  paidAt         DateTime?
+  createdAt      DateTime      @default(now())
+
+  commitment VCommitment @relation(fields: [commitmentId], references: [id], onDelete: Restrict)
+  user       VUser       @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([commitmentId])
+  @@map("vestora_payouts")
+}
+
+model VBankAccount {
+  id               String   @id @default(uuid())
+  userId           String   @unique
+  accountName      String
+  bankName         String
+  accountNumberEnc String // encrypted rakhte hobe
+  branch           String?
+  routingCode      String?
+  country          String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user VUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("vestora_bank_accounts")
+}
+
+model VKycSession {
+  id          String     @id @default(uuid())
+  userId      String
+  provider    String
+  providerRef String?    @unique
+  hostedUrl   String?
+  status      VKycStatus @default(pending)
+  payload     Json?
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  user VUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("vestora_kyc_sessions")
+}
+
+model VStatement {
+  id          String   @id @default(uuid())
+  userId      String
+  year        Int
+  storageKey  String
+  generatedAt DateTime @default(now())
+
+  user VUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, year])
+  @@map("vestora_statements")
+}
+
+model VCompany {
+  id                 String   @id
+  name               String
+  country            String
+  registrationNumber String
+  website            String?
+  sector             VSector
+  createdAt          DateTime @default(now())
+
+  users        VUser[]
+  applications VCompanyApplication[]
+  documents    VCompanyDocument[]
+  reports      VCompanyReport[]
+  paymentsDue  VPaymentDue[]
+
+  @@unique([country, registrationNumber])
+  @@map("vestora_companies")
+}
+
+model VCompanyApplication {
+  id                 String             @id
+  reference          String             @unique
+  status             VApplicationStatus @default(received)
+  companyName        String
+  country            String
+  registrationNumber String
+  website            String?
+  sector             VSector
+  annualRevenueBand  String
+  raiseBand          String
+  contactFullName    String
+  contactJobTitle    String
+  contactEmail       String
+  contactPhone       String
+  termsAcceptedAt    DateTime
+  termsVersion       String
+  companyId          String?
+  opportunityId      String?            @unique
+  currentStage       VTrackerStage      @default(documents)
+  stageNotes         Json? // { "diligence": "Financial review in progress" }
+  analystName        String?
+  analystEmail       String?
+  declineStage       String?
+  declineReason      String?
+  decidedAt          DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  company     VCompany?         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  opportunity VOpportunity?     @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
+  invitations VInvitation[]
+  diligence   VDiligenceCheck[]
+
+  @@index([country, registrationNumber, createdAt])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([status, decidedAt])
+  @@map("vestora_company_applications")
+}
+
+model VInvitation {
+  id            String    @id
+  tokenHash     String    @unique
+  applicationId String
+  email         String
+  expiresAt     DateTime
+  usedAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  application   VCompanyApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  registrations VRegistration[]
+
+  @@index([applicationId])
+  @@map("vestora_invitations")
+}
+
+model VCompanyDocument {
+  id         String            @id @default(uuid())
+  companyId  String
+  type       VCompanyDocType
+  status     VCompanyDocStatus @default(submitted)
+  storageKey String
+  fileName   String
+  mimeType   String
+  sizeBytes  Int
+  uploadedAt DateTime          @default(now())
+  note       String?
+  reviewedAt DateTime?
+
+  company VCompany @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, type])
+  @@map("vestora_company_documents")
+}
+
+/// Phase 2: quarterly report (analyst review-er por investor dekhbe)
+model VCompanyReport {
+  id            String        @id @default(uuid())
+  companyId     String
+  opportunityId String
+  period        String
+  revenueCents  BigInt
+  cashCents     BigInt
+  useOfFunds    Json
+  notes         String?
+  status        VReportStatus @default(submitted)
+  publishedAt   DateTime?
+  createdAt     DateTime      @default(now())
+
+  company     VCompany     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
+
+  @@unique([opportunityId, period])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@map("vestora_company_reports")
+}
+
+/// Phase 2: company Vestora-ke ja dibe (profit share, repayment)
+model VPaymentDue {
+  id              String            @id @default(uuid())
+  companyId       String
+  opportunityId   String
+  kind            String
+  dueDate         DateTime          @db.Date
+  amountCents     BigInt
+  status          VPaymentDueStatus @default(due)
+  paidAmountCents BigInt?
+  paidAt          DateTime?
+  createdAt       DateTime          @default(now())
+
+  company     VCompany     @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  opportunity VOpportunity @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, dueDate])
+  @@map("vestora_payments_due")
+}
+
+/// /v1/stats: dine ekbar hisab
+model VStatsSnapshot {
+  asOf      String   @id // "2026-11-28"
+  data      Json
+  createdAt DateTime @default(now())
+
+  @@map("vestora_stats_snapshots")
+}

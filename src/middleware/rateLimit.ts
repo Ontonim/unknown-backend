@@ -1,4 +1,4 @@
-import type { Request, RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 import { env } from '../config/env';
 import { redis } from '../lib/cache';
@@ -9,6 +9,8 @@ type LimitOptions = {
   durationSec: number;
   key?: (req: Request) => string;
   message?: string;
+  /** Onno error shape lagle (jemon /v1) */
+  reject?: (res: Response, retryAfterSec: number) => void;
 };
 
 /**
@@ -29,6 +31,7 @@ export function makeLimiter(o: LimitOptions): RequestHandler {
     } catch (rej) {
       const retry = Math.ceil(((rej as { msBeforeNext?: number })?.msBeforeNext ?? 1000) / 1000);
       res.set('Retry-After', String(retry));
+      if (o.reject) return o.reject(res, retry);
       res.status(429).json({
         error: { code: 'RATE_LIMITED', message: o.message ?? 'Too many requests, please slow down' },
       });

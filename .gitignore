@@ -1,4 +1,6 @@
 node_modules
 dist
-.env
+storage/
+TEST_CREDENTIALS.local.md
 *.log
+config.bat
