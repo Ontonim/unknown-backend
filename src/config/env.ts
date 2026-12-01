@@ -18,6 +18,8 @@ const schema = z.object({
   REDIS_URL: optional,
 
   CORS_ORIGIN: z.string().default('*'),
+  // API-r samne koyta proxy (load balancer, website server) X-Forwarded-For jog kore. Rate limit-er IP ekhan theke
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(1),
   RATE_LIMIT_POINTS: z.coerce.number().default(2000),
   RATE_LIMIT_WINDOW_SEC: z.coerce.number().default(1),
 
@@ -28,6 +30,8 @@ const schema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().default(30),
   OTP_TTL_SEC: z.coerce.number().default(300), // 5 min
   SMS_PROVIDER: z.enum(['console']).default('console'),
+  // DEMO: shob SMS code ek-i (6 digit). Sudhu NODE_ENV=development/test-e kaj kore (lib/otp.ts)
+  DEMO_OTP: optional.refine((v) => v === undefined || /^\d{6}$/.test(v), 'DEMO_OTP thik 6 ta digit hote hobe'),
 
   // ---- Vestora API (/v1) ----
   WEB_ORIGINS: z.string().default('http://localhost:3000'), // comma diye ekadhik; prothom ta email link-e
@@ -40,6 +44,10 @@ const schema = z.object({
   TURNSTILE_SECRET_KEY: optional, // dile company application-e captchaToken lagbe
   // SUDHU demo deploy: SMS/email provider chhara code/link server log-e dekhay. Real launch-e false.
   DEMO_LOG_CODES: z.enum(['true', 'false']).default('false'),
+
+  // ---- Crypto wallet ----
+  CRYPTO_PROVIDER: z.enum(['none', 'test']).default('none'), // test = nokol provider, shudhu non-production
+  CRYPTO_WEBHOOK_SECRET: optional,
 
   // ---- Investment engine ----
   // Demo mode: admin "advance time" button kaj kore (production-e default off)

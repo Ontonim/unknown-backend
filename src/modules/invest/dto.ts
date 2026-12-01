@@ -1,0 +1,97 @@
+/** `Investment` object (doc 01): list, detail, invest ar Home shob jaygay ek-i */
+import type { ListedInvestment } from '@prisma/client';
+import { prisma } from '../../lib/prisma';
+import { centsToNumber, CURRENCY } from '../../lib/cents';
+import { payoutOf, type Plan } from '../../lib/payout';
+import { valueAt, type Series } from '../../lib/unitValue';
+import { catalog } from '../browse/catalog';
+import { seriesInclude, seriesOf } from '../browse/series';
+import { iso } from '../vestora/core/format';
+
+export type ProductView = {
+  slug: string;
+  name: string;
+  imageUrl: string | null;
+  companyName: string;
+  series: Series | null;
+};
+
+export const RUNNING = ['active', 'calculating'] as const;
+
+/** Timer shesh holei investor-er kache "calculating" (job cholar opekkha na) */
+export const statusAt = (i: Pick<ListedInvestment, 'status' | 'maturesAt'>, now: Date) =>
+  i.status === 'active' && i.maturesAt <= now ? ('calculating' as const) : i.status;
+
+/** Product-er naam ar series, catalog (cache) theke. List theke lukano product-er investment-o dekhate hoy */
+export async function productViews(ids: string[], now: Date): Promise<Map<string, ProductView>> {
+  const wanted = new Set(ids);
+  const views = new Map<string, ProductView>();
+  if (!wanted.size) return views;
+  for (const p of await catalog()) {
+    if (wanted.has(p.id)) views.set(p.id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: p.series });
+  }
+  const missing = [...wanted].filter((id) => !views.has(id));
+  if (missing.length) {
+    const rows = await prisma.listedProduct.findMany({
+      where: { id: { in: missing } },
+      include: { ...seriesInclude, company: { select: { name: true } } },
+    });
+    for (const p of rows) {
+      views.set(p.id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: seriesOf(p, now.getTime()) });
+    }
+  }
+  return views;
+}
+
+export function toInvestment(i: ListedInvestment, product: ProductView, now: Date) {
+  const status = statusAt(i, now);
+  let startUnitValue = i.startUnitValue;
+  let currentUnitValue = i.startUnitValue;
+  let currentValueCents = i.amountCents;
+
+  if (status === 'paid_out') {
+    currentUnitValue = i.endUnitValue!;
+    currentValueCents = i.payoutCents!;
+  } else if (status !== 'cancelled' && product.series) {
+    // Der-e asha sales row-o hisab-e: shuru ar ekhon ek-i series theke
+    startUnitValue = valueAt(product.series, i.createdAt.getTime());
+    currentUnitValue = valueAt(product.series, Math.min(now.getTime(), i.maturesAt.getTime()));
+    // Fee-r age; low risk-e deya takar niche na
+    const { profitCents } = payoutOf({ amountCents: i.amountCents, plan: i.plan as Plan, startUnitValue, endUnitValue: currentUnitValue, feePercent: 0 });
+    currentValueCents = i.amountCents + profitCents;
+  }
+
+  return {
+    id: i.id,
+    product: { slug: product.slug, name: product.name, imageUrl: product.imageUrl, companyName: product.companyName },
+    plan: i.plan,
+    lockDays: i.lockDays,
+    currency: CURRENCY,
+    amountCents: centsToNumber(i.amountCents),
+    status,
+    autoRenew: i.autoRenew,
+    createdAt: iso(i.createdAt),
+    maturesAt: iso(i.maturesAt),
+    cancellableUntil: iso(i.cancellableUntil),
+    startUnitValue,
+    currentUnitValue,
+    currentValueCents: centsToNumber(currentValueCents),
+    result:
+      status === 'paid_out'
+        ? {
+            payoutCents: centsToNumber(i.payoutCents!),
+            profitCents: centsToNumber(i.profitCents!),
+            transactionFeeCents: centsToNumber(i.transactionFeeCents!),
+            endUnitValue: i.endUnitValue!,
+            paidOutAt: iso(i.paidOutAt!),
+          }
+        : null,
+    renewedFromId: i.renewedFromId,
+    renewedToId: i.renewedToId,
+  };
+}
+
+export async function toInvestments(rows: ListedInvestment[], now: Date) {
+  const views = await productViews(rows.map((r) => r.productId), now);
+  return rows.map((r) => toInvestment(r, views.get(r.productId)!, now));
+}

@@ -167,7 +167,7 @@
       <h1>🚀 সম্পূর্ণ ব্যাকএন্ড এপিআই ডকুমেন্টেশন (Backend API Reference)</h1>
       
       <div class="summary-card">
-        <p><strong>সর্বমোট এপিআই সংখ্যা:</strong> ৮২টি</p>
+        <p><strong>সর্বমোট এপিআই সংখ্যা:</strong> ১২০টি</p>
         <p><strong>প্রযুক্তি:</strong> Node.js, Express, TypeScript, Prisma ORM, PostgreSQL (Supabase), Redis Cache, Socket.io</p>
         <p><strong>লাইভ ব্রাউজার ডকস (Scalar):</strong> <code>http://localhost:4000/docs</code></p>
         <p><strong>OpenAPI 3.1 Spec JSON:</strong> <code>http://localhost:4000/openapi.json</code></p>
@@ -279,9 +279,9 @@
           <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
         </thead>
         <tbody>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/products</code></td><td><span class="badge badge-role">Public</span></td><td>সাধারণ মানুষের জন্য উন্মুক্ত মার্কেটপ্লেস (চলমান ইনভেস্টমেন্ট ক্যাম্পেইনের তালিকা)।</td></tr>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/products/:id</code></td><td><span class="badge badge-role">Public</span></td><td>যেকোনো পণ্যের বিস্তারিত বিবরণ ও লাভ-মেয়াদের শর্তাবলী।</td></tr>
-          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/products/:id/invest</code></td><td><span class="badge badge-role">USER</span></td><td>পণ্যটিতে টাকা ইনভেস্ট করা (ওয়ালেট থেকে টাকা এসক্রোতে স্থানান্তরিত হয়)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/products</code></td><td><span class="badge badge-role">Public</span></td><td>সাধারণ মানুষের জন্য উন্মুক্ত মার্কেটপ্লেস (চলমান ইনভেস্টমেন্ট ক্যাম্পেইনের তালিকা)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/products/:id</code></td><td><span class="badge badge-role">Public</span></td><td>যেকোনো পণ্যের বিস্তারিত বিবরণ ও লাভ-মেয়াদের শর্তাবলী।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/legacy/products/:id/invest</code></td><td><span class="badge badge-role">USER</span></td><td>পণ্যটিতে টাকা ইনভেস্ট করা (ওয়ালেট থেকে টাকা এসক্রোতে স্থানান্তরিত হয়)।</td></tr>
         </tbody>
       </table>
 
@@ -291,10 +291,10 @@
           <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
         </thead>
         <tbody>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের করা সব সক্রিয় ও সম্পন্ন ইনভেস্টমেন্টের তালিকা।</td></tr>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id</code></td><td><span class="badge badge-role">USER</span></td><td>নির্দিষ্ট ইনভেস্টমেন্ট চুক্তির বিস্তারিত বিবরণ।</td></tr>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id/schedule</code></td><td><span class="badge badge-role">USER</span></td><td>প্রতিদিন কত লাভ জমছে এবং কোন দিন কত পাওয়া যাবে তার দিনভিত্তিক সিডিউল।</td></tr>
-          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/portfolio/summary</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের সম্পূর্ণ সম্পদ চিত্র (Hold Accrued, Projected Total, Lifetime Return)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/investments</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের করা সব সক্রিয় ও সম্পন্ন ইনভেস্টমেন্টের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/investments/:id</code></td><td><span class="badge badge-role">USER</span></td><td>নির্দিষ্ট ইনভেস্টমেন্ট চুক্তির বিস্তারিত বিবরণ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/investments/:id/schedule</code></td><td><span class="badge badge-role">USER</span></td><td>প্রতিদিন কত লাভ জমছে এবং কোন দিন কত পাওয়া যাবে তার দিনভিত্তিক সিডিউল।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/legacy/portfolio/summary</code></td><td><span class="badge badge-role">USER</span></td><td>ইউজারের সম্পূর্ণ সম্পদ চিত্র (Hold Accrued, Projected Total, Lifetime Return)।</td></tr>
         </tbody>
       </table>
 
@@ -414,6 +414,71 @@
           <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/demo/clock</code></td><td><span class="badge badge-role">ADMIN</span></td><td>বর্তমান ডেমো বিজনেস ক্লক ও অফসেট দেখা।</td></tr>
           <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/demo/advance-time</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ডেমো টাইম ফাস্ট-ফরওয়ার্ড করা (৭ দিন এগিয়ে সাথে সাথে পেআউট টেস্ট করা)।</td></tr>
           <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/demo/reset-time</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ডেমো ঘড়ি রিয়েল টাইমে রিসেট করা।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>১৯. Investor - Invest ও Portfolio (USD)</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/products/:slug/estimate</code></td><td><span class="badge badge-role">USER</span></td><td>Invest করার আগে ভালো, প্রত্যাশিত ও খারাপ তিনটি ফলাফল (ফি বাদে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/investments</code></td><td><span class="badge badge-role">USER</span></td><td>নতুন ইনভেস্টমেন্ট (Approved KYC ও Idempotency-Key লাগে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/investments/:id/cancel</code></td><td><span class="badge badge-role">USER</span></td><td>১৫ মিনিটের মধ্যে ফি ছাড়া বাতিল, পুরো টাকা ফেরত।</td></tr>
+          <tr><td><span class="badge badge-patch">PATCH</span></td><td><code>/api/investments/:id</code></td><td><span class="badge badge-role">USER</span></td><td>Auto-renew চালু বা বন্ধ করা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/portfolio/summary</code></td><td><span class="badge badge-role">USER</span></td><td>এখন ইনভেস্ট করা টাকা, বর্তমান মূল্য ও সর্বমোট লাভ (USD cents)।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments?status=</code></td><td><span class="badge badge-role">USER</span></td><td>Active, completed বা cancelled তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id</code></td><td><span class="badge badge-role">USER</span></td><td>একটি ইনভেস্টমেন্টের বিস্তারিত।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/investments/:id/events</code></td><td><span class="badge badge-role">USER</span></td><td>ইনভেস্টমেন্টের টাইমলাইন।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/payouts/stuck</code></td><td><span class="badge badge-role">ADMIN</span></td><td>২ ঘণ্টার বেশি আটকে থাকা পেআউট ও কারণ।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/investments/:id/payout</code></td><td><span class="badge badge-role">ADMIN</span></td><td>আটকে থাকা পেআউট হাতে চালানো (dryRun দিয়ে প্রিভিউ)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/investments/:id/cancel</code></td><td><span class="badge badge-role">ADMIN</span></td><td>যেকোনো সময় active ইনভেস্টমেন্ট বাতিল।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/investments/:id/adjust</code></td><td><span class="badge badge-role">ADMIN</span></td><td>পেআউট হওয়া ইনভেস্টমেন্ট সংশোধন (payout_adjustment)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/sales/:period/release</code></td><td><span class="badge badge-role">ADMIN</span></td><td>Flag করা sales period ছেড়ে দেওয়া।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/test/investments/:id/mature</code></td><td><span class="badge badge-role">ADMIN</span></td><td>শুধু টেস্ট: টাইমার এখনই শেষ করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/test/investments/:id/pay-out-now</code></td><td><span class="badge badge-role">ADMIN</span></td><td>শুধু টেস্ট: এখনই পেআউট।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>২০. Investor - Notification ও Account Security</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/notifications</code></td><td><span class="badge badge-role">USER</span></td><td>নোটিফিকেশন তালিকা (নতুন আগে)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/notifications/read</code></td><td><span class="badge badge-role">USER</span></td><td>নোটিফিকেশন পড়া হিসেবে চিহ্নিত করা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/me/notification-settings</code></td><td><span class="badge badge-role">USER</span></td><td>কোন ইমেইল চান তার সেটিং।</td></tr>
+          <tr><td><span class="badge badge-put">PUT</span></td><td><code>/api/me/notification-settings</code></td><td><span class="badge badge-role">USER</span></td><td>ইমেইল সেটিং সংরক্ষণ।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/statements</code></td><td><span class="badge badge-role">USER</span></td><td>মাসিক ও বার্ষিক স্টেটমেন্টের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/statements/:id/download</code></td><td><span class="badge badge-role">USER</span></td><td>৫ মিনিটের সাইন করা PDF লিংক।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/me/devices</code></td><td><span class="badge badge-role">Authenticated</span></td><td>লগইন থাকা ডিভাইসের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-delete">DELETE</span></td><td><code>/api/me/devices/:id</code></td><td><span class="badge badge-role">Authenticated</span></td><td>অন্য ডিভাইস সাইন আউট করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/me/2fa/setup</code></td><td><span class="badge badge-role">Authenticated</span></td><td>টু-স্টেপ চালু করার SMS কোড।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/me/2fa/disable</code></td><td><span class="badge badge-role">Authenticated</span></td><td>টু-স্টেপ বন্ধ করার SMS কোড।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/me/2fa/confirm</code></td><td><span class="badge badge-role">Authenticated</span></td><td>কোড দিয়ে টু-স্টেপ নিশ্চিত করা।</td></tr>
+          <tr><td><span class="badge badge-put">PUT</span></td><td><code>/api/me/password</code></td><td><span class="badge badge-role">Authenticated</span></td><td>পাসওয়ার্ড পরিবর্তন (অন্য সব সেশন বন্ধ হয়)।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/login/2fa</code></td><td><span class="badge badge-role">Public</span></td><td>টু-স্টেপ সাইন-ইনের কোড।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/updates</code></td><td><span class="badge badge-role">ADMIN</span></td><td>কোম্পানির আপডেট পোস্ট ও নোটিফিকেশন পাঠানো।</td></tr>
+        </tbody>
+      </table>
+
+      <h2>২১. Demo mode, পাসওয়ার্ড রিসেট ও Admin মেসেজ</h2>
+      <table>
+        <thead>
+          <tr><th>মেথড</th><th>এন্ডপয়েন্ট</th><th>পারমিশন</th><th>কাজের বিবরণ</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/password/forgot</code></td><td><span class="badge badge-role">Public</span></td><td>মোবাইলে পাসওয়ার্ড রিসেট কোড পাঠানো।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/auth/password/reset</code></td><td><span class="badge badge-role">Public</span></td><td>কোড দিয়ে নতুন পাসওয়ার্ড সেট করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/test/networks/open</code></td><td><span class="badge badge-role">ADMIN</span></td><td>শুধু টেস্ট: সব কয়েন ও নেটওয়ার্ক খোলা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/test/investors/:id/fake-deposit</code></td><td><span class="badge badge-role">ADMIN</span></td><td>শুধু টেস্ট: নকল ডিপোজিট।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/test/withdrawals/:id/complete</code></td><td><span class="badge badge-role">ADMIN</span></td><td>শুধু টেস্ট: অনুমোদিত উইথড্র শেষ করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/campaign/pause</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ক্যাম্পেইন সাময়িক বন্ধ করা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/products/:id/campaign/resume</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ক্যাম্পেইন আবার চালু করা।</td></tr>
+          <tr><td><span class="badge badge-get">GET</span></td><td><code>/api/admin/messages</code></td><td><span class="badge badge-role">ADMIN</span></td><td>পাঠানো মেসেজের তালিকা।</td></tr>
+          <tr><td><span class="badge badge-post">POST</span></td><td><code>/api/admin/messages</code></td><td><span class="badge badge-role">ADMIN</span></td><td>ইনভেস্টরদের মেসেজ পাঠানো।</td></tr>
         </tbody>
       </table>
     </div>

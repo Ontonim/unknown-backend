@@ -20,9 +20,10 @@ export async function computeStats(asOf: string) {
   const items = await catalog();
   const funded = items.filter((i) => i.card.status === 'funded');
 
-  const [raised, verifiedInvestors, lastFunding, checks, declined] = await Promise.all([
+  const [raised, verifiedVestora, verifiedApp, lastFunding, checks, declined] = await Promise.all([
     prisma.vCommitment.aggregate({ where: { status: { in: ['in_escrow', 'invested'] } }, _sum: { amountCents: true } }),
     prisma.vUser.count({ where: { accountType: { not: 'company' }, kycStatus: 'approved' } }),
+    prisma.user.count({ where: { role: 'USER', kycStatus: 'approved' } }), // investor website (/api) account
     prisma.vCommitment.groupBy({
       by: ['opportunityId'],
       where: { status: { in: ['in_escrow', 'invested'] }, opportunityId: { in: funded.map((i) => i.id) } },
@@ -56,7 +57,7 @@ export async function computeStats(asOf: string) {
     asOf,
     raisedTotalCents: Number(raised._sum.amountCents ?? 0),
     companiesFunded: funded.length,
-    verifiedInvestors,
+    verifiedInvestors: verifiedVestora + verifiedApp,
     countries: new Set(items.map((i) => i.card.country)).size,
     medianDaysOpen: median(daysOpen),
     diligence: {

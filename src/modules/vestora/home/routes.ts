@@ -10,10 +10,11 @@ import { dailyStats } from './stats';
 export const homeRouter = Router();
 
 // Server cache-e TTL jitter ache; client-ke exact max-age bola hoy
+export const liveSnapshot = async () => (await cacheGetOrSet('vs:live', 5, () => buildLive())).data;
+
 // 12. GET /live  (frontend 10s por por poll kore; 5s cache)
 homeRouter.get('/live', publicCache(5), async (_req, res) => {
-  const { data } = await cacheGetOrSet('vs:live', 5, () => buildLive());
-  res.json(data);
+  res.json(await liveSnapshot());
 });
 
 // 13. GET /stats  (dine ekbar hisab, 1 ghonta cache)

@@ -1,8 +1,9 @@
-import type { RequestHandler } from 'express';
-import type { Role, UserStatus } from '@prisma/client';
+import type { Request, RequestHandler } from 'express';
+import type { KycStatus, Role, UserStatus } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { cacheDel, cacheGetOrSet } from '../lib/cache';
-import { verifyAccessToken } from '../lib/tokens';
+import { verifyAccessToken, type AccessPayload } from '../lib/tokens';
+import { sessionAlive, touchSession } from '../modules/auth/sessions';
 import { AppError } from './errors';
 
 export type AuthUser = {
@@ -11,6 +12,9 @@ export type AuthUser = {
   username: string;
   role: Role;
   status: UserStatus;
+  kycStatus: KycStatus;
+  /** Ei request-er sign-in session */
+  sessionId?: string;
 };
 
 declare module 'express-serve-static-core' {
@@ -29,39 +33,61 @@ export const invalidateAuthUser = (id: string) => cacheDel(authKey(id));
  * Role/status DB (30s cache) theke ashe, token-er role claim-er upor bharsha kora hoy na,
  * tai suspend ba role change shathe shathe kaj kore.
  */
-export const authenticate: RequestHandler = async (req, _res, next) => {
+async function resolveUser(req: Request): Promise<AuthUser> {
   const header = req.headers.authorization ?? '';
   const token = /^Bearer\s+(.+)$/i.exec(header)?.[1];
-  if (!token) throw new AppError(401, 'UNAUTHORIZED', 'Missing bearer token');
+  if (!token) throw new AppError(401, 'UNAUTHORIZED', 'Please sign in to continue.');
 
-  let sub: string;
+  const ended = () => new AppError(401, 'TOKEN_INVALID', 'Your session has ended. Please sign in again.');
+  let claims: AccessPayload;
   try {
-    sub = verifyAccessToken(token).sub;
+    claims = verifyAccessToken(token);
   } catch {
-    throw new AppError(401, 'TOKEN_INVALID', 'Invalid or expired token');
+    throw ended();
   }
+  const { sub, sid } = claims;
 
   const { data: user } = await cacheGetOrSet<AuthUser | null>(authKey(sub), 30, () =>
     prisma.user.findUnique({
       where: { id: sub },
-      select: { id: true, publicId: true, username: true, role: true, status: true },
+      select: { id: true, publicId: true, username: true, role: true, status: true, kycStatus: true },
     }),
   );
-  if (!user) throw new AppError(401, 'TOKEN_INVALID', 'Account not found');
-  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account is suspended');
-  if (user.status !== 'ACTIVE') throw new AppError(403, 'OTP_REQUIRED', 'Mobile number is not verified');
+  if (!user) throw ended();
+  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
+  if (user.status !== 'ACTIVE') throw new AppError(403, 'OTP_REQUIRED', 'Confirm your phone number first.');
+  // Sign out, password bodol ba device muchle ei token ar chole na. (sid chhara purono token 15 minute-e nijei shesh)
+  if (sid) {
+    if (!(await sessionAlive(sid))) throw ended();
+    await touchSession(sid);
+  }
+  return { ...user, sessionId: sid };
+}
 
-  req.auth = user;
+/** Login lage emon route. Answer kono cache-e thakbe na (doc 09). */
+export const authenticate: RequestHandler = async (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  req.auth = await resolveUser(req);
   next();
 };
+
+/** Public route-e "login thakle ke": token na thakle ba bhul/purono hole null, error na. */
+export async function findUser(req: Request): Promise<AuthUser | null> {
+  try {
+    return await resolveUser(req);
+  } catch (e) {
+    if (e instanceof AppError) return null;
+    throw e; // database down etc.
+  }
+}
 
 /** Route-e role guard: router.get('/x', authenticate, requireRole('ADMIN', 'MODERATOR'), handler) */
 export const requireRole =
   (...roles: Role[]): RequestHandler =>
   (req, _res, next) => {
-    if (!req.auth) throw new AppError(401, 'UNAUTHORIZED', 'Login required');
+    if (!req.auth) throw new AppError(401, 'UNAUTHORIZED', 'Please sign in to continue.');
     if (!roles.includes(req.auth.role)) {
-      throw new AppError(403, 'FORBIDDEN', 'You do not have permission to do this');
+      throw new AppError(403, 'FORBIDDEN', 'You do not have permission to do this.');
     }
     next();
   };

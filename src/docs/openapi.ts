@@ -4,6 +4,8 @@
 
 import { moneyPaths, moneySchemas, moneyTags } from './openapi.money';
 import { productPaths, productSchemas, productTags } from './openapi.products';
+import { investorPaths, investorTags } from './openapi.investor';
+import { marketPaths, marketTags } from './openapi.market';
 
 /* ------------------------------- helpers ------------------------------- */
 
@@ -38,6 +40,11 @@ const sampleUser = {
   role: 'USER',
   status: 'ACTIVE',
   createdAt: '2026-11-12T10:00:00.000Z',
+  kycStatus: 'not_started',
+  twoFactorEnabled: false,
+  accountStatus: 'active',
+  platformNotice: null,
+  actingAs: null,
 };
 
 const sampleSession = {
@@ -72,7 +79,14 @@ export function buildOpenApi(serverUrl: string) {
         '2. `POST /api/auth/otp/verify` -> OTP thik hole account `ACTIVE` ar **sathe sathe login** (token pabe)',
         '3. Pore `POST /api/auth/login` (username + password)',
         '',
-        '> Development mode-e OTP response-e `devOtp` field-e ashe ar server log-eo print hoy. Production-e SMS provider lagbe.',
+        '> Development mode-e OTP response-e `devOtp` field-e ashe (onno shomoy `null`) ar server log-eo print hoy. Production-e SMS provider lagbe.',
+        '',
+        '## Investor website (public page)',
+        '`/api/opportunities`, `/api/opportunities/{slug}`, `/api/opportunities/{slug}/documents/{id}` (Bearer + approved KYC), `/api/live`, `/api/stats`, `/api/platform`, `POST /api/companies/applications`. ' +
+          'Shape upor-er selector-er **Vestora API v1** document-er moto (cookie-r bodole Bearer token). Spec: `docs/backend-docs/10-auth-public.md` (website repo).',
+        '',
+        '## Errors',
+        '`{ error: { code, message, details?, fields?, retryAfterSeconds?, attemptsLeft? } }`. Validation: `422 VALIDATION_FAILED`, `details` = `{ field: [message] }`.',
         '',
         '## Authentication',
         'Login-er por `accessToken` ta **Authorization** header-e dao: `Bearer <accessToken>`. Scalar-e **Authentication** section-e token boshaile "Test Request" shob protected API-te kaj korbe.',
@@ -88,8 +102,13 @@ export function buildOpenApi(serverUrl: string) {
       { name: 'Admin', description: 'ADMIN / MODERATOR-er jonno' },
       ...moneyTags,
       ...productTags,
+      ...investorTags,
+      ...marketTags,
     ],
     paths: {
+      ...investorPaths,
+      ...marketPaths,
+
       /* ------------------------------- Health ------------------------------- */
       '/live': {
         get: {
@@ -162,9 +181,9 @@ export function buildOpenApi(serverUrl: string) {
                 devOtp: '482913',
               }),
             },
-            '400': err('Validation error (password mismatch, bhul mobile etc.)', 'VALIDATION_ERROR', 'Invalid input'),
-            '409': err('Username ba mobile already ache', 'USERNAME_TAKEN', 'Username already taken'),
-            '429': err('Beshi request', 'RATE_LIMITED', 'Too many registrations from this IP'),
+            '422': err('Validation error (password mismatch, bhul mobile etc.)', 'VALIDATION_FAILED', 'Please check the highlighted fields.'),
+            '409': err('Username ba mobile already ache (USERNAME_TAKEN, MOBILE_TAKEN)', 'USERNAME_TAKEN', 'That username is taken. Try another one.'),
+            '429': err('Beshi request (per IP 10/ghonta, per number 5/ghonta)', 'RATE_LIMITED', 'Too many sign-ups. Try again later.'),
           },
         },
       },
@@ -179,9 +198,9 @@ export function buildOpenApi(serverUrl: string) {
           requestBody: body(ref('OtpVerifyRequest'), { mobile: '01712345678', code: '482913' }),
           responses: {
             '200': { description: 'Verified + logged in', content: json(ref('Session'), sampleSession) },
-            '400': err('OTP bhul/expire', 'INVALID_OTP', 'Invalid OTP. 4 attempt(s) left.'),
-            '409': err('Already verified', 'ALREADY_VERIFIED', 'Mobile already verified. Please login.'),
-            '429': err('Beshi bhul attempt', 'OTP_ATTEMPTS', 'Too many wrong attempts. Request a new OTP.'),
+            '404': err('Ei number-e pending registration nai', 'REGISTRATION_NOT_FOUND', 'This sign-up has expired. Start again from the registration form.'),
+            '422': err('Code bhul (INVALID_OTP, `attemptsLeft` shoho) ba meyad shesh (OTP_EXPIRED)', 'INVALID_OTP', "That code isn't right. Check the text message and try again."),
+            '429': err('5 bar bhul, ba beshi request (`retryAfterSeconds` shoho)', 'RATE_LIMITED', 'Too many wrong codes. Ask for a new one.'),
           },
         },
       },
@@ -196,13 +215,13 @@ export function buildOpenApi(serverUrl: string) {
             '200': {
               description: 'Request accepted',
               content: json(ref('MessageResponse'), {
-                message: 'If the number is waiting for verification, a new OTP has been sent.',
+                message: 'If the number is waiting for verification, a new code has been sent.',
                 otpExpiresInSec: 300,
                 resendAfterSec: 60,
                 devOtp: '115820',
               }),
             },
-            '429': err('Cooldown / limit', 'OTP_COOLDOWN', 'Please wait 42s before requesting another OTP'),
+            '429': err('Cooldown / ghonta-r limit (`retryAfterSeconds` shoho)', 'RATE_LIMITED', 'Wait 42 seconds before asking for another code.'),
           },
         },
       },
@@ -219,9 +238,9 @@ export function buildOpenApi(serverUrl: string) {
           requestBody: body(ref('LoginRequest'), { username: 'rahim_uddin', password: 'MyPass1234', role: 'USER' }),
           responses: {
             '200': { description: 'Login successful', content: json(ref('Session'), sampleSession) },
-            '401': err('Username/password (ba role) bhul', 'INVALID_CREDENTIALS', 'Invalid username or password'),
-            '403': err('Mobile verify hoy nai / account suspended', 'OTP_REQUIRED', 'Please verify your mobile number first'),
-            '429': err('Beshi login attempt', 'RATE_LIMITED', 'Too many login attempts. Try again in a minute.'),
+            '401': err('Username/password (ba role) bhul', 'INVALID_CREDENTIALS', "That username and password don't match."),
+            '403': err('Mobile verify hoy nai (OTP_REQUIRED) / ACCOUNT_SUSPENDED', 'OTP_REQUIRED', 'Confirm your phone number first.'),
+            '429': err('Beshi login attempt', 'RATE_LIMITED', 'Too many sign-in attempts. Try again in a minute.'),
           },
         },
       },
@@ -236,7 +255,7 @@ export function buildOpenApi(serverUrl: string) {
           requestBody: body(ref('RefreshRequest'), { refreshToken: 'q3Vn0k...long-random-string' }),
           responses: {
             '200': { description: 'New token pair', content: json(ref('Session'), sampleSession) },
-            '401': err('Token invalid/expired/reused', 'REFRESH_INVALID', 'Invalid or expired refresh token'),
+            '401': err('Token invalid/expired (REFRESH_INVALID) ba abar use (REFRESH_REUSED)', 'REFRESH_INVALID', 'Your session has ended. Please sign in again.'),
           },
         },
       },
@@ -261,8 +280,8 @@ export function buildOpenApi(serverUrl: string) {
           security: bearer,
           responses: {
             '200': { description: 'Current user', content: json(ref('Me'), { ...sampleUser, mobileVerifiedAt: '2026-11-12T10:02:00.000Z', lastLoginAt: '2026-11-12T10:02:00.000Z' }) },
-            '401': err('Token nai/invalid', 'UNAUTHORIZED', 'Missing bearer token'),
-            '403': err('Account suspended', 'ACCOUNT_SUSPENDED', 'Your account is suspended'),
+            '401': err('Token nai/invalid', 'UNAUTHORIZED', 'Please sign in to continue.'),
+            '403': err('Account suspended', 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.'),
           },
         },
       },
@@ -485,7 +504,10 @@ export function buildOpenApi(serverUrl: string) {
               properties: {
                 code: { type: 'string', description: 'Machine-readable code (frontend eta dekhe decision nibe)' },
                 message: { type: 'string' },
-                details: { type: 'object', description: 'Validation error-e field-wise message' },
+                details: { type: 'object', description: 'Validation error-e field-wise message list' },
+                fields: { type: 'object', description: 'Public site route-e field-wise ekta message' },
+                retryAfterSeconds: { type: 'integer' },
+                attemptsLeft: { type: 'integer' },
               },
             },
           },
@@ -502,6 +524,11 @@ export function buildOpenApi(serverUrl: string) {
             role: ref('Role'),
             status: ref('UserStatus'),
             createdAt: { type: 'string', format: 'date-time' },
+            kycStatus: { type: 'string', enum: ['not_started', 'pending', 'approved', 'rejected'] },
+            twoFactorEnabled: { type: 'boolean' },
+            accountStatus: { type: 'string', enum: ['active', 'frozen'] },
+            platformNotice: { type: ['string', 'null'] },
+            actingAs: { type: ['object', 'null'] },
           },
         },
         Me: {
@@ -551,7 +578,7 @@ export function buildOpenApi(serverUrl: string) {
             mobile: { type: 'string', description: 'Masked' },
             otpExpiresInSec: { type: 'integer' },
             resendAfterSec: { type: 'integer' },
-            devOtp: { type: 'string', description: 'SHUDHU development e. Production e thakbe na.' },
+            devOtp: { type: ['string', 'null'], description: 'SHUDHU development e code; onno shomoy null.' },
           },
         },
         OtpVerifyRequest: {
@@ -566,7 +593,7 @@ export function buildOpenApi(serverUrl: string) {
             message: { type: 'string' },
             otpExpiresInSec: { type: 'integer' },
             resendAfterSec: { type: 'integer' },
-            devOtp: { type: 'string' },
+            devOtp: { type: ['string', 'null'] },
           },
         },
         LoginRequest: {

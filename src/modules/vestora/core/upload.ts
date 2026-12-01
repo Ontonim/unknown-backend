@@ -8,15 +8,26 @@ const tooLarge = () =>
     fields: { file: 'Choose a file of 25 MB or less.' },
   });
 
-const BODY_LIMIT = MAX_UPLOAD_BYTES + 64 * 1024; // boundary + field header-er jayga
+export type MultipartLimit = {
+  /** Error kon field-e dekhabe */
+  field: string;
+  maxBodyBytes: number;
+  tooLarge: () => ApiError;
+};
 
-function readBody(req: Request): Promise<Buffer> {
+const DOCUMENT_UPLOAD: MultipartLimit = {
+  field: 'file',
+  maxBodyBytes: MAX_UPLOAD_BYTES + 64 * 1024, // boundary + field header-er jayga
+  tooLarge,
+};
+
+function readBody(req: Request, { field, maxBodyBytes, tooLarge }: MultipartLimit): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     const onData = (chunk: Buffer) => {
       size += chunk.length;
-      if (size > BODY_LIMIT) {
+      if (size > maxBodyBytes) {
         req.off('data', onData);
         req.resume(); // baki data fele dao, tahole client 413 response porte pare
         reject(tooLarge());
@@ -27,24 +38,24 @@ function readBody(req: Request): Promise<Buffer> {
     req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
-    req.on('aborted', () => reject(validationError({ file: 'The upload was interrupted.' })));
+    req.on('aborted', () => reject(validationError({ [field]: 'The upload was interrupted.' })));
   });
 }
 
-export async function readMultipart(req: Request): Promise<FormData> {
+export async function readMultipart(req: Request, limit: MultipartLimit = DOCUMENT_UPLOAD): Promise<FormData> {
   const contentType = req.get('content-type') ?? '';
   if (!contentType.toLowerCase().startsWith('multipart/form-data')) {
-    throw validationError({ file: 'Send the file as multipart/form-data.' });
+    throw validationError({ [limit.field]: 'Send the file as multipart/form-data.' });
   }
-  if (Number(req.get('content-length') ?? 0) > BODY_LIMIT) {
+  if (Number(req.get('content-length') ?? 0) > limit.maxBodyBytes) {
     req.resume();
-    throw tooLarge();
+    throw limit.tooLarge();
   }
-  const body = await readBody(req);
+  const body = await readBody(req, limit);
   try {
     return await new Response(new Uint8Array(body), { headers: { 'content-type': contentType } }).formData();
   } catch {
-    throw validationError({ file: 'The upload could not be read.' });
+    throw validationError({ [limit.field]: 'The upload could not be read.' });
   }
 }
 

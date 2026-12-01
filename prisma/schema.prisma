@@ -26,18 +26,29 @@ enum OtpPurpose {
   RESET_PASSWORD
 }
 
+/// Investor-er identity check. Value gulo API response-er sathe hubohu same (doc 02, 03)
+enum KycStatus {
+  not_started
+  pending
+  approved
+  rejected
+}
+
 model User {
-  id               String     @id @default(uuid())
-  publicId         String     @unique // backend generate kora 10 digit ID (user-ke dekhano hoy)
-  username         String     @unique // always lowercase
+  id               String        @id @default(uuid())
+  publicId         String        @unique // backend generate kora 10 digit ID (user-ke dekhano hoy)
+  username         String        @unique // always lowercase
   passwordHash     String
-  mobile           String     @unique // normalized (+8801XXXXXXXXX)
-  role             Role       @default(USER)
-  status           UserStatus @default(PENDING_OTP)
+  mobile           String        @unique // normalized (+8801XXXXXXXXX)
+  role             Role          @default(USER)
+  status           UserStatus    @default(PENDING_OTP)
+  kycStatus        KycStatus     @default(not_started) // identity check-er EKMATRO status (bodlale invalidateAuthUser)
+  accountStatus    AccountStatus @default(active) // admin freeze (Phase 5-6-e taka-r route eta check korbe)
+  twoFactorEnabled Boolean       @default(false) // Phase 8
   mobileVerifiedAt DateTime?
   lastLoginAt      DateTime?
-  createdAt        DateTime   @default(now())
-  updatedAt        DateTime   @updatedAt
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
 
   otpCodes      OtpCode[]
   refreshTokens RefreshToken[]
@@ -47,6 +58,21 @@ model User {
   withdrawals   WithdrawRequest[]
   company       CompanyProfile?
   investments   Investment[]
+
+  idempotencyKeys      IdempotencyKey[]
+  investorWallet       InvestorWallet?
+  notifications        Notification[]
+  kycCheck             KycCheck?
+  watchlist            WatchlistItem[]
+  questions            ListingQuestion[]
+  walletTxns           WalletTransaction[]
+  depositAddresses     DepositAddress[]
+  withdrawalAddresses  WithdrawalAddress[]
+  withdrawalQuotes     WithdrawalQuote[]
+  cryptoWithdrawals    CryptoWithdrawal[]
+  listedInvestments    ListedInvestment[]
+  securityCodes        SecurityCode[]
+  notificationSettings NotificationSettings?
 
   // admin user list: cursor pagination + filter
   @@index([createdAt(sort: Desc), id(sort: Desc)])
@@ -71,19 +97,664 @@ model OtpCode {
 }
 
 model RefreshToken {
+  id           String    @id @default(uuid())
+  userId       String
+  sessionId    String    @default(uuid()) // sign-in theke logout porjonto ek-i; rotate holeo bodlay na (device list, access token)
+  tokenHash    String    @unique // sha256 (plain token DB-te nai)
+  userAgent    String?
+  ip           String?
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  rotatedAt    DateTime? // notun token diye bodlano. Emon token abar ashle "churi"; sign out kora token ashle shudhu 401
+  lastActiveAt DateTime  @default(now()) // shesh request ba refresh (minute-e sorbochcho ekbar lekha hoy)
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([sessionId])
+  @@map("refresh_tokens")
+}
+
+/// SMS code (doc 08): two-step sign-in chalu/bondho ar sign-in challenge. Plain code kokhono rakha hoy na.
+model SecurityCode {
   id        String    @id @default(uuid())
   userId    String
-  tokenHash String    @unique // sha256 (plain token DB-te nai)
-  userAgent String?
-  ip        String?
+  purpose   String // "login" | "tfa_enable" | "tfa_disable"
+  codeHash  String
+  attempts  Int       @default(0)
   expiresAt DateTime
-  revokedAt DateTime?
+  usedAt    DateTime? // thik code diye shesh
+  voidedAt  DateTime? // notun code ba password bodol hoye batil
   createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
-  @@map("refresh_tokens")
+  @@index([userId, purpose, createdAt(sort: Desc)])
+  @@map("security_codes")
+}
+
+/// Kon email investor chay (endpoint 53). Row na thakle shob on. Security email-er switch nai.
+model NotificationSettings {
+  userId         String   @id
+  investments    Boolean  @default(true)
+  wallet         Boolean  @default(true)
+  watchlist      Boolean  @default(true)
+  companyUpdates Boolean  @default(true)
+  updatedAt      DateTime @default(now()) @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_settings")
+}
+
+/// "frozen" = admin account hold-e rekheche (doc 02)
+enum AccountStatus {
+  active
+  frozen
+}
+
+/**
+ * =====================================================================
+ * Investor API (docs/backend-docs): USD cents
+ * =====================================================================
+ */
+
+/// Investor-er USD balance (doc 02, endpoint 16). Purono BDT `Wallet` theke puro alada: duto kokhono mishbe na.
+/// Row na thakle shob 0. Phase 5-7 eta bodlabe. DB-te check constraint: kono ongsho 0-r niche jay na.
+model InvestorWallet {
+  userId                 String   @id
+  availableCents         BigInt   @default(0)
+  lockedLowRiskCents     BigInt   @default(0)
+  inHighRiskCents        BigInt   @default(0)
+  pendingCents           BigInt   @default(0)
+  unwithdrawnProfitCents BigInt   @default(0) // niyom: doc 02-er sheshe
+  updatedAt              DateTime @default(now()) @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("investor_wallets")
+}
+
+/// Investor notification (doc 08). Toiri: modules/notifications/service.ts notify()
+model Notification {
+  id        String    @id @default(uuid())
+  userId    String
+  type      String // doc 08-er enum
+  title     String
+  body      String    @default("")
+  linkKind  String    @default("none")
+  linkId    String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  dedupeKey String? // "ekbar-i" pathanor jonno (jemon closing_soon:<productId>)
+  emailedAt DateTime? // email job eta dekheche (pathiyeche ba switch off bole bad diyeche)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([emailedAt, createdAt])
+  @@index([userId, readAt])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@map("notifications")
+}
+
+enum KycDocumentType {
+  passport
+  national_id
+  driving_licence
+}
+
+enum KycStep {
+  personal
+  address
+  document
+  selfie
+}
+
+/// Identity check-er tothyo (doc 03). Status `User.kycStatus`-e. Photo private storage-e, kokhono investor-ke ferot jay na.
+model KycCheck {
+  userId             String           @id
+  fullName           String?
+  dateOfBirth        DateTime?        @db.Date
+  nationality        String?
+  line1              String?
+  line2              String?
+  city               String?
+  postcode           String?
+  country            String?
+  documentType       KycDocumentType?
+  documentFrontKey   String?
+  documentBackKey    String?
+  documentUploadedAt DateTime?
+  selfieKey          String?
+  selfieUploadedAt   DateTime?
+  rejectionReason    String?
+  redoStep           KycStep?
+  returnProductSlug  String?
+  submittedAt        DateTime?
+  reviewedAt         DateTime?
+  reviewedById       String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([submittedAt, userId])
+  @@map("kyc_checks")
+}
+
+/**
+ * ---- Browse (doc 04): investor website-er company, product, campaign ----
+ * Purono BDT `Product` / `CompanyProfile` theke puro alada.
+ */
+enum CampaignStatus {
+  scheduled
+  live
+  paused
+  fully_funded
+  closed
+  completed
+}
+
+enum UnitValueType {
+  profit_based
+  revenue_based
+  manual
+}
+
+model ListedCompany {
+  id             String   @id @default(uuid())
+  slug           String   @unique
+  name           String
+  logoUrl        String?
+  verified       Boolean  @default(false)
+  category       String
+  countries      String[] @default([]) // ISO 3166-1 alpha-2
+  foundedYear    Int?
+  employees      Int?
+  about          String   @default("")
+  salesChannels  String[] @default([])
+  valuationCents BigInt?
+  createdAt      DateTime @default(now())
+
+  products  ListedProduct[]
+  documents ListedDocument[]
+
+  @@map("listed_companies")
+}
+
+model ListedProduct {
+  id                   String    @id @default(uuid())
+  slug                 String    @unique
+  companyId            String
+  name                 String
+  imageUrl             String?
+  category             String
+  description          String
+  plans                String[] // "high_risk" | "low_risk"
+  investorSharePercent Float
+  minInvestmentCents   BigInt
+  maxInvestmentCents   BigInt
+  forecastMinPercent   Float? // company forecast: ek plan period-e koto percent
+  forecastMaxPercent   Float?
+  priceCents           BigInt?
+  marginPercent        Float?
+  stockInMarket        Int?
+  risks                String[]  @default([])
+  publishedAt          DateTime? // null = investor dekhe na
+  createdAt            DateTime  @default(now())
+
+  company     ListedCompany      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  campaigns   Campaign[]
+  salesRows   SalesRow[]
+  formulas    UnitValueFormula[]
+  manual      ManualUnitValue[]
+  updates     ListingUpdate[]
+  questions   ListingQuestion[]
+  documents   ListedDocument[]
+  watchers    WatchlistItem[]
+  investments ListedInvestment[]
+
+  @@index([companyId])
+  @@map("listed_products")
+}
+
+/// Ek product-er ek round. Investor-ra shesh round dekhe. Somoy onujayi status `modules/browse/campaign.ts`-e.
+model Campaign {
+  id                     String         @id @default(uuid())
+  productId              String
+  round                  Int            @default(1)
+  status                 CampaignStatus @default(scheduled)
+  targetCapCents         BigInt
+  poolCents              BigInt         @default(0) // invest hoye ekhono payout/cancel na howa taka (Phase 6)
+  investorCount          Int            @default(0)
+  startsAt               DateTime
+  endsAt                 DateTime
+  // Shesh howa round-er track record (Phase 7 bhorbe)
+  estimatedPercentAtOpen Float?
+  actualPercent          Float?
+  raisedAtCloseCents     BigInt?
+  closedAt               DateTime?
+
+  product     ListedProduct      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  investments ListedInvestment[]
+
+  @@unique([productId, round])
+  @@map("campaigns")
+}
+
+/// Company-r deya sales data (admin docs 04). Unit value, estimate, metrics, chart sob ekhan theke.
+model SalesRow {
+  productId     String
+  period        DateTime // interval-er shuru (UTC)
+  interval      String // "1h" | "1d"
+  unitsSold     Int
+  revenueCents  BigInt
+  profitCents   BigInt // negative hote pare
+  stockInMarket Int?
+  poolCents     BigInt // oi period-er shurute campaign pool
+  enteredAt     DateTime  @default(now())
+  flag          String? // "unusual_value" | "unit_value_capped": release na howa porjonto payout opekkha kore
+  releasedAt    DateTime? // admin flag chhere diyeche (A54)
+  releasedById  String?
+  lockedAt      DateTime? // kono payout prothom jokhon ei period use korlo
+
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([productId, period])
+  @@map("sales_rows")
+}
+
+/// `effectiveFrom` theke ei formula (admin docs 04, "Unit value formula")
+model UnitValueFormula {
+  productId        String
+  effectiveFrom    DateTime
+  type             UnitValueType @default(profit_based)
+  startUnitValue   Float         @default(100)
+  interval         String        @default("1h")
+  maxChangePercent Float         @default(2)
+
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([productId, effectiveFrom])
+  @@map("unit_value_formulas")
+}
+
+/// `manual` formula-r period sesher unit value
+model ManualUnitValue {
+  productId String
+  period    DateTime
+  value     Float
+
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([productId, period])
+  @@map("manual_unit_values")
+}
+
+model ListingUpdate {
+  id        String    @id @default(uuid())
+  productId String
+  title     String
+  body      String
+  postedAt  DateTime  @default(now())
+  editedAt  DateTime?
+  hiddenAt  DateTime? // admin lukiyeche
+
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, postedAt(sort: Desc), id(sort: Desc)])
+  @@map("listing_updates")
+}
+
+model ListingQuestion {
+  id             String    @id @default(uuid())
+  productId      String
+  userId         String
+  body           String
+  askedBy        String // prosno korar somoyer "Amina R."
+  askedAt        DateTime  @default(now())
+  answerBody     String?
+  answeredAt     DateTime?
+  answerEditedAt DateTime?
+  hiddenAt       DateTime?
+
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([productId, askedAt(sort: Desc), id(sort: Desc)])
+  @@map("listing_questions")
+}
+
+/// Product ba company document (private file)
+model ListedDocument {
+  id         String  @id @default(uuid())
+  productId  String?
+  companyId  String?
+  title      String
+  type       String // "pdf"
+  sizeBytes  Int
+  storageKey String
+  sortOrder  Int     @default(0)
+
+  product ListedProduct? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  company ListedCompany? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([companyId])
+  @@map("listed_documents")
+}
+
+model WatchlistItem {
+  userId    String
+  productId String
+  createdAt DateTime @default(now())
+
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, createdAt(sort: Desc), productId(sort: Desc)])
+  @@map("watchlist_items")
+}
+
+/**
+ * ---- Wallet (doc 05): USDT / USDC. Shob taka USD cents ----
+ * `InvestorWallet` = balance, `WalletTransaction` = investor-er history. Duto shobsomoy ek DB transaction-e bodlay.
+ */
+enum WalletTxType {
+  deposit
+  withdrawal
+  invest
+  invest_cancel
+  payout
+  transaction_fee
+  withdrawal_fee
+  network_fee
+  adjustment
+  payout_adjustment
+}
+
+enum WalletTxStatus {
+  pending
+  completed
+  failed
+  reversed
+}
+
+/// admin docs 06-er withdrawal obostha. `awaiting_code` / `expired`: investor ekhono SMS code deyni
+enum WithdrawalState {
+  awaiting_code
+  expired
+  awaiting_review
+  on_hold
+  approved
+  rejected
+  sent
+  completed
+  failed
+}
+
+model WalletTransaction {
+  id                    String         @id @default(uuid())
+  userId                String
+  type                  WalletTxType
+  status                WalletTxStatus
+  amountCents           BigInt // taka ashle +, gele -
+  feeCents              BigInt         @default(0)
+  reference             String
+  investmentId          String?
+  withdrawalId          String?
+  asset                 String?
+  network               String?
+  address               String?
+  txHash                String?
+  explorerUrl           String?
+  confirmations         Int?
+  confirmationsRequired Int?
+  chainKey              String?        @unique // deposit: ek on-chain payment ekbar-i (network|asset|address|txHash)
+  onChainAmount         String? // coin-er hubohu poriman
+  createdAt             DateTime       @default(now())
+  completedAt           DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, type, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([withdrawalId])
+  @@map("wallet_transactions")
+}
+
+/// Kon coin + network khola (admin A94/A95). Migration shob pair BONDHO obosthay banay.
+model NetworkSetting {
+  asset                 String
+  network               String
+  depositsOpen          Boolean  @default(false)
+  withdrawalsOpen       Boolean  @default(false)
+  minDepositCents       BigInt   @default(2000)
+  minWithdrawalCents    BigInt   @default(2000)
+  networkFeeCents       BigInt
+  confirmationsRequired Int?
+  typicalMinutes        Int
+  sortOrder             Int
+  updatedById           String?
+  updatedAt             DateTime @default(now()) @updatedAt
+
+  @@id([asset, network])
+  @@map("network_settings")
+}
+
+/// Provider-er deya investor-er nijer deposit address: ekbar toiri, tarpor shobsomoy ek-i
+model DepositAddress {
+  userId    String
+  asset     String
+  network   String
+  address   String
+  memo      String?
+  provider  String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@id([userId, asset, network])
+  @@unique([network, asset, address])
+  @@map("deposit_addresses")
+}
+
+model WithdrawalAddress {
+  id            String    @id @default(uuid())
+  userId        String
+  label         String
+  asset         String
+  network       String
+  address       String
+  codeHash      String?
+  codeExpiresAt DateTime?
+  codeAttempts  Int       @default(0)
+  confirmedAt   DateTime? // SMS code diye
+  readyAt       DateTime? // confirm + 24 ghonta
+  deletedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, deletedAt])
+  @@map("withdrawal_addresses")
+}
+
+model WithdrawalQuote {
+  id              String    @id @default(uuid())
+  userId          String
+  addressId       String
+  amountCents     BigInt
+  profitPartCents BigInt
+  feeCents        BigInt
+  networkFeeCents BigInt
+  expiresAt       DateTime
+  usedAt          DateTime?
+  createdAt       DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("withdrawal_quotes")
+}
+
+model CryptoWithdrawal {
+  id              String          @id @default(uuid())
+  userId          String
+  state           WithdrawalState @default(awaiting_code)
+  addressId       String
+  asset           String // address-er snapshot: address muche feleleo ei withdraw cholbe
+  network         String
+  address         String
+  amountCents     BigInt
+  profitPartCents BigInt
+  feeCents        BigInt
+  networkFeeCents BigInt
+  reference       String
+  codeHash        String?
+  codeExpiresAt   DateTime
+  codeAttempts    Int             @default(0)
+  providerRef     String?
+  txHash          String?
+  holdNote        String?
+  decidedById     String?
+  decidedAt       DateTime?
+  rejectionReason String?
+  requestedAt     DateTime        @default(now())
+  confirmedAt     DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([state, requestedAt, id])
+  @@index([userId, state])
+  @@map("crypto_withdrawals")
+}
+
+/// Provider webhook: ek event ekbar-i kaj kore
+model ProviderEvent {
+  provider   String
+  eventId    String
+  type       String
+  payload    Json
+  receivedAt DateTime @default(now())
+
+  @@id([provider, eventId])
+  @@map("provider_events")
+}
+
+/// Idempotency-Key (investor API rule 11): ek key = ek-i answer, taka dubar move hoy na. lib/idempotency.ts
+model IdempotencyKey {
+  userId      String
+  key         String // app-er pathano UUID
+  requestHash String // sha256(method + path + body): ek key onno kaje use hole dhora pore
+  statusCode  Int      @default(0)
+  response    Json?
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, key])
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
+/**
+ * ---- Invest ar payout (doc 06, 07; admin docs 07, 09). Shob taka USD cents ----
+ * Purono BDT `Investment` theke puro alada.
+ */
+enum ListedInvestmentStatus {
+  active
+  calculating // timer shesh, sales data ekhono puro na
+  paid_out
+  cancelled
+}
+
+model ListedInvestment {
+  id                  String                 @id @default(uuid())
+  userId              String
+  productId           String
+  campaignId          String
+  plan                String // "high_risk" | "low_risk"
+  lockDays            Int // high_risk 1, low_risk 7 ba 15
+  amountCents         BigInt
+  status              ListedInvestmentStatus @default(active)
+  autoRenew           Boolean
+  acceptedRiskAt      DateTime
+  startUnitValue      Float // payout-er shomoy sesh data diye abar hisab hoy
+  feePercent          Float // invest-er shomoyer rate
+  createdAt           DateTime
+  maturesAt           DateTime
+  cancellableUntil    DateTime
+  cancelledAt         DateTime?
+  // payout-er por
+  endUnitValue        Float?
+  profitCents         BigInt? // fee-r age; loss hole negative
+  transactionFeeCents BigInt?
+  payoutCents         BigInt? // amount + profit - fee
+  paidOutAt           DateTime?
+  settlements         Json? // porer correction-er itihash (admin docs 07)
+  renewedFromId       String?                @unique
+  renewedToId         String?                @unique
+
+  user     User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  product  ListedProduct           @relation(fields: [productId], references: [id], onDelete: Restrict)
+  campaign Campaign                @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  events   ListedInvestmentEvent[]
+
+  @@index([userId, status, maturesAt, id])
+  @@index([userId, status, paidOutAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([status, maturesAt, id]) // payout job
+  @@index([productId, userId])
+  @@index([campaignId, status])
+  @@map("listed_investments")
+}
+
+enum InvestmentEventType {
+  invested
+  started
+  calculating
+  paid_out
+  renewed
+  cancelled
+}
+
+/// Investment-er timeline (endpoint 50): prottek type sorbochcho ekbar
+model ListedInvestmentEvent {
+  investmentId String
+  type         InvestmentEventType
+  at           DateTime
+  actorId      String? // admin korle
+
+  investment ListedInvestment @relation(fields: [investmentId], references: [id], onDelete: Cascade)
+
+  @@id([investmentId, type])
+  @@map("listed_investment_events")
+}
+
+/// Platform-er taka-r hisab (admin docs 09): ek account theke arekta-y. Kokhono update/delete hoy na.
+model PlatformLedgerEntry {
+  id           String   @id @default(uuid())
+  at           DateTime @default(now())
+  type         String // invest, payout_amount, payout_profit, payout_loss, transaction_fee ...
+  fromAccount  String // investor_available | product_pool:<id> | reserve_fund | platform_revenue
+  toAccount    String
+  amountCents  BigInt // 0 ba beshi
+  memoCents    BigInt? // 0 cent-er entry-te koto taka-r kotha (low_risk_protection, not_recovered)
+  userId       String?
+  investmentId String?
+  productId    String?
+  note         String?
+  actorId      String? // null = system
+
+  @@index([investmentId])
+  @@index([fromAccount])
+  @@index([toAccount])
+  @@index([at(sort: Desc), id(sort: Desc)])
+  @@map("platform_ledger")
 }
 
 /**

@@ -108,7 +108,7 @@ export const moneyPaths = {
       requestBody: body(ref('DepositRequestBody'), { amount: 500, method: 'BKASH', trxId: 'ABC123XYZ9', senderNumber: '01712345678' }),
       responses: {
         '201': { description: 'Request joma holo (PENDING)', content: json(ref('Deposit'), sampleDeposit) },
-        '400': err('Validation', 'VALIDATION_ERROR', 'Invalid input'),
+        '422': err('Validation', 'VALIDATION_FAILED', 'Please check the highlighted fields.'),
         '409': err('trxId age use hoyeche', 'TRX_ID_USED', 'This transaction ID was already submitted'),
         ...unauth,
       },

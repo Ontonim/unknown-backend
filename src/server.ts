@@ -10,6 +10,8 @@ import { initRealtime, closeRealtime } from './lib/realtime';
 import { createApp } from './app';
 import { startScheduler, stopScheduler } from './jobs/settlement';
 import { startVestoraCleanup, stopVestoraCleanup } from './modules/vestora/cleanup';
+import { startWalletCleanup, stopWalletCleanup } from './modules/investor-wallet/cleanup';
+import { catalog } from './modules/browse/catalog';
 
 const app = createApp();
 const server = http.createServer(app);
@@ -24,6 +26,8 @@ server.listen(env.PORT, () => {
   logger.info(`API ready on http://localhost:${env.PORT}  (cache: ${cacheMode})`);
   startScheduler(); // maturity auto-payout
   startVestoraCleanup(); // meyad shesh session/registration muche
+  startWalletCleanup(); // confirm na kora withdraw-er hold ferot
+  void catalog().catch((err) => logger.warn({ err }, 'catalog warm-up failed'));
 });
 
 let shuttingDown = false;
@@ -33,6 +37,7 @@ async function shutdown(signal: string) {
   logger.info(`${signal} received, shutting down gracefully...`);
   stopScheduler();
   stopVestoraCleanup();
+  stopWalletCleanup();
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   server.close(async () => {

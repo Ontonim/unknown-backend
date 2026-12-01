@@ -18,19 +18,30 @@ import { withdrawalsRouter } from './modules/withdrawals/routes';
 import { companyRouter } from './modules/company/routes';
 import { productsRouter } from './modules/products/routes';
 import { investmentsRouter, portfolioRouter } from './modules/investments/routes';
+import { investRouter } from './modules/invest/routes';
+import { publicSiteRouter } from './modules/public/routes';
+import { kycRouter } from './modules/kyc/routes';
+import { notificationsRouter } from './modules/notifications/routes';
+import { accountRouter } from './modules/account/routes';
+import { statementFilesRouter, statementsRouter } from './modules/statements/routes';
+import { browseRouter } from './modules/browse/routes';
+import { cryptoWebhookRouter, investorWalletRouter, withdrawalAddressRouter } from './modules/investor-wallet/routes';
 import { v1ErrorHandler, v1Router } from './modules/vestora/router';
 import { v1Cors } from './modules/vestora/core/http';
 
 /** Log-e secret URL jabe na: invite token, signed download link */
 const safeUrl = (url = '') =>
-  url.replace(/(\/company-invitations\/)[^/?]+/, '$1[redacted]').replace(/(\/v1\/files\/[^?]*)\?.*/, '$1?[redacted]');
+  url
+    .replace(/(\/company-invitations\/)[^/?]+/, '$1[redacted]')
+    .replace(/(\/statement-files\/)[^/?]+/, '$1[redacted]')
+    .replace(/(\/v1\/files\/[^?]*)\?.*/, '$1?[redacted]');
 const logUrl = (req: object) => safeUrl((req as { originalUrl?: string; url?: string }).originalUrl ?? (req as { url?: string }).url);
 
 export function createApp() {
   const app = express();
 
   app.disable('x-powered-by');
-  app.set('trust proxy', 1); // Load balancer/Cloudflare er pichone real client IP pete
+  app.set('trust proxy', env.TRUST_PROXY_HOPS); // Load balancer / website server-er pichone real client IP pete
 
   app.use(helmet());
   // /v1 er nijer CORS (cookie shoho, shudhu WEB_ORIGINS); baki route-e ager niyom
@@ -38,6 +49,8 @@ export function createApp() {
   const apiCors = cors({ origin: env.CORS_ORIGIN === '*' ? true : env.CORS_ORIGIN.split(',') });
   app.use((req, res, next) => (req.path === '/v1' || req.path.startsWith('/v1/') ? next() : apiCors(req, res, next)));
   app.use(compression());
+  // Payment provider webhook: signature kacha body-r upor, tai JSON parser-er age
+  app.use('/api/webhooks/crypto', cryptoWebhookRouter);
   app.use(express.json({ limit: '100kb' }));
   app.use(
     pinoHttp({
@@ -49,7 +62,7 @@ export function createApp() {
       autoLogging: {
         ignore: (req) => {
           const url = req.url ?? '';
-          return url.startsWith('/docs') || ['/live', '/v1/live', '/health', '/openapi.json', '/openapi.v1.json', '/favicon.ico'].includes(url);
+          return url.startsWith('/docs') || ['/live', '/api/live', '/v1/live', '/health', '/openapi.json', '/openapi.v1.json', '/favicon.ico'].includes(url);
         },
       },
       // Development e ek line: "GET /api/x 200 12ms" (production e puro JSON thake)
@@ -69,16 +82,28 @@ export function createApp() {
 
   // Shob /api endpoint: general rate limit + route
   app.use('/api', rateLimit);
+  // Investor website-er public page (doc 10, endpoint 9-15)
+  app.use('/api', publicSiteRouter);
   app.use('/api/auth', authRouter);
   app.use('/api/me', meRouter);
+  app.use('/api/me', accountRouter); // email switch, device, two-step, password (doc 08)
+  app.use('/api/statements', statementsRouter);
+  app.use('/api/statement-files', statementFilesRouter); // signed link, login chhara
+  app.use('/api/kyc', kycRouter);
+  app.use('/api/notifications', notificationsRouter);
   app.use('/api/wallet', walletRouter);
   app.use('/api/deposits', depositsRouter);
   app.use('/api/withdrawals', withdrawalsRouter);
   app.use('/api/company', companyRouter);
-  app.use('/api/products', productsRouter);
-  app.use('/api/investments', investmentsRouter);
-  app.use('/api/portfolio', portfolioRouter);
+  app.use('/api/legacy/products', productsRouter); // purono BDT marketplace (age /api/products chilo)
+  app.use('/api/legacy/investments', investmentsRouter); // purono BDT (age /api/investments chilo)
+  app.use('/api/legacy/portfolio', portfolioRouter);
   app.use('/api/admin', adminRouter);
+  // Investor wallet (doc 05), browse (doc 04), invest ar portfolio (doc 06, 07)
+  app.use('/api/wallet', investorWalletRouter);
+  app.use('/api/withdrawal-addresses', withdrawalAddressRouter);
+  app.use('/api', investRouter);
+  app.use('/api', browseRouter);
 
   // Vestora API (spec base URL: .../v1)
   app.use('/v1', v1Router);

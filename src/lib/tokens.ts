@@ -4,10 +4,11 @@ import { env } from '../config/env';
 
 const ISSUER = 'backend-api';
 
-export type AccessPayload = { sub: string; role: string };
+/** `sid`: sign-in session (device list ar sign out-er jonno) */
+export type AccessPayload = { sub: string; role: string; sid?: string };
 
-export function signAccessToken(userId: string, role: string): string {
-  return jwt.sign({ sub: userId, role } satisfies AccessPayload, env.JWT_ACCESS_SECRET, {
+export function signAccessToken(userId: string, role: string, sid: string): string {
+  return jwt.sign({ sub: userId, role, sid } satisfies AccessPayload, env.JWT_ACCESS_SECRET, {
     expiresIn: env.ACCESS_TOKEN_TTL_SEC,
     issuer: ISSUER,
     algorithm: 'HS256',
@@ -17,7 +18,8 @@ export function signAccessToken(userId: string, role: string): string {
 export function verifyAccessToken(token: string): AccessPayload {
   const p = jwt.verify(token, env.JWT_ACCESS_SECRET, { issuer: ISSUER, algorithms: ['HS256'] });
   if (typeof p === 'string' || !p.sub) throw new Error('bad token');
-  return { sub: p.sub, role: String((p as Record<string, unknown>).role ?? '') };
+  const claims = p as Record<string, unknown>;
+  return { sub: p.sub, role: String(claims.role ?? ''), ...(typeof claims.sid === 'string' ? { sid: claims.sid } : {}) };
 }
 
 /** Refresh token: random string. DB te shudhu sha256 hash thake. */

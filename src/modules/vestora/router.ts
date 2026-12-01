@@ -9,11 +9,23 @@ import { applicationsRouter } from './company/applications';
 import { invitationsRouter } from './company/invitations';
 import { v1ErrorHandler, v1NotFound } from './core/errors';
 import { generalLimit, originGuard } from './core/http';
+import { requireSession, findSession } from './core/session';
 import { filesRouter } from './core/storage';
 import { homeRouter } from './home/routes';
-import { opportunitiesRouter } from './opportunities/routes';
+import { createOpportunitiesRouter } from './opportunities/routes';
 
 export const v1Router = Router();
+
+const kycApproved = (user: { kycStatus: string }) => user.kycStatus === 'approved';
+const opportunitiesRouter = createOpportunitiesRouter({
+  find: async (req) => {
+    const session = await findSession(req);
+    return session && { kycApproved: kycApproved(session.user) };
+  },
+  required: requireSession,
+  current: (req) => ({ id: req.vs!.user.id, kycApproved: kycApproved(req.vs!.user) }),
+  vary: 'Origin, Cookie',
+});
 
 v1Router.use(generalLimit, originGuard);
 v1Router.use('/auth', vAuthRouter);

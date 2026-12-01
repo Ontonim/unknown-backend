@@ -1,4 +1,5 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
+import { audit } from '../../lib/audit';
 import type { Role, User } from '@prisma/client';
 import { Prisma } from '@prisma/client';
 import type { z } from 'zod';
@@ -8,8 +9,12 @@ import { fakeVerify, hashPassword, verifyPassword } from '../../lib/password';
 import { generateOtp, hashOtp, otpMatches, sendOtpSms } from '../../lib/otp';
 import { hashToken, newRefreshToken, signAccessToken } from '../../lib/tokens';
 import { invalidateAuthUser } from '../../middleware/auth';
-import { AppError } from '../../middleware/errors';
-import type { loginSchema, otpResendSchema, otpVerifySchema, registerSchema } from './schema';
+import { notify } from '../notifications/service';
+import { sendSecurityEmail } from '../notifications/email';
+import { redeemCode, sendSecurityCode } from './codes';
+import { deviceName, endSessions, forgetSession, UNKNOWN_DEVICE } from './sessions';
+import { AppError, rateLimitedError } from '../../middleware/errors';
+import type { loginSchema, loginTwoFactorSchema, otpResendSchema, otpVerifySchema, registerSchema, resetPasswordSchema } from './schema';
 
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_COOLDOWN_SEC = 60;
@@ -25,17 +30,25 @@ export const toPublicUser = (u: User) => ({
   role: u.role,
   status: u.status,
   createdAt: u.createdAt,
+  kycStatus: u.kycStatus,
+  twoFactorEnabled: u.twoFactorEnabled,
+  accountStatus: u.accountStatus,
+  // Admin phase porjonto: emergency notice (A110) ar act-as (A80) nai
+  platformNotice: null as string | null,
+  actingAs: null as { adminName: string; endsAt: string } | null,
 });
 
 const maskMobile = (m: string) => m.slice(0, 4) + '*'.repeat(Math.max(0, m.length - 7)) + m.slice(-3);
 
 /* ------------------------------ session/tokens ------------------------------ */
 
-async function createSession(user: User, ctx: Ctx) {
+/** Notun refresh token (notun sign-in ba rotation); `sessionId` ek sign-in-er jonno ek-i */
+async function createSession(user: User, ctx: Ctx, sessionId: string = randomUUID(), db: Prisma.TransactionClient = prisma) {
   const refresh = newRefreshToken();
-  await prisma.refreshToken.create({
+  await db.refreshToken.create({
     data: {
       userId: user.id,
+      sessionId,
       tokenHash: refresh.hash,
       userAgent: ctx.userAgent?.slice(0, 300),
       ip: ctx.ip,
@@ -44,11 +57,29 @@ async function createSession(user: User, ctx: Ctx) {
   });
   return {
     tokenType: 'Bearer' as const,
-    accessToken: signAccessToken(user.id, user.role),
+    accessToken: signAccessToken(user.id, user.role, sessionId),
     expiresIn: env.ACCESS_TOKEN_TTL_SEC,
     refreshToken: refresh.token,
     user: toPublicUser(user),
   };
+}
+
+/** Password (ar lagle code) mile gele: session, ar age na dekha device hole `new_device` notification */
+async function signIn(user: User, ctx: Ctx) {
+  const known = await prisma.refreshToken.groupBy({ by: ['userAgent'], where: { userId: user.id } });
+  const name = deviceName(ctx.userAgent);
+  const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
+  const session = await createSession(updated, ctx);
+  if (user.role === 'USER' && known.length && name !== UNKNOWN_DEVICE && !known.some((k) => deviceName(k.userAgent) === name)) {
+    await notify(prisma, {
+      userId: user.id,
+      type: 'new_device',
+      title: 'New sign-in to your account',
+      body: `${name} signed in. If this wasn't you, change your password.`,
+      link: { kind: 'security' },
+    });
+  }
+  return session;
 }
 
 /* ---------------------------------- OTP ---------------------------------- */
@@ -60,14 +91,14 @@ async function issueOtp(user: Pick<User, 'id' | 'mobile'>) {
     orderBy: { createdAt: 'desc' },
     select: { createdAt: true },
   });
-  if (recent.length >= OTP_MAX_PER_HOUR) {
-    throw new AppError(429, 'OTP_LIMIT', 'Too many OTP requests. Try again later.');
+  // 5-tomo notun code-ta ek ghonta par hole abar jayga hoy
+  const oldestCounted = recent[OTP_MAX_PER_HOUR - 1];
+  if (oldestCounted) {
+    const wait = (oldestCounted.createdAt.getTime() + 3_600_000 - Date.now()) / 1000;
+    throw rateLimitedError(wait, 'Too many codes asked for. Try again later.');
   }
-  const last = recent[0];
-  if (last) {
-    const wait = OTP_COOLDOWN_SEC - Math.floor((Date.now() - last.createdAt.getTime()) / 1000);
-    if (wait > 0) throw new AppError(429, 'OTP_COOLDOWN', `Please wait ${wait}s before requesting another OTP`);
-  }
+  const wait = cooldownLeftSec(recent[0]?.createdAt);
+  if (wait > 0) throw rateLimitedError(wait, `Wait ${wait} seconds before asking for another code.`);
 
   const code = generateOtp();
   await prisma.$transaction([
@@ -86,13 +117,14 @@ async function issueOtp(user: Pick<User, 'id' | 'mobile'>) {
   ]);
   await sendOtpSms(user.mobile, code);
 
-  return {
-    otpExpiresInSec: env.OTP_TTL_SEC,
-    resendAfterSec: OTP_COOLDOWN_SEC,
-    // SHUDHU development e: Scalar/Postman theke test korar subidhar jonno. Production e kokhono jabe na.
-    ...(env.NODE_ENV === 'development' ? { devOtp: code } : {}),
-  };
+  // devOtp SHUDHU development-e (Scalar/Postman theke test). Onno shob jaygay null.
+  return otpTimings(env.NODE_ENV === 'development' ? code : null);
 }
+
+const otpTimings = (devOtp: string | null) => ({ otpExpiresInSec: env.OTP_TTL_SEC, resendAfterSec: OTP_COOLDOWN_SEC, devOtp });
+
+const cooldownLeftSec = (sentAt?: Date) =>
+  sentAt ? Math.max(0, OTP_COOLDOWN_SEC - Math.floor((Date.now() - sentAt.getTime()) / 1000)) : 0;
 
 /* -------------------------------- register -------------------------------- */
 
@@ -118,7 +150,7 @@ export async function register(input: z.infer<typeof registerSchema>) {
           throw new AppError(
             409,
             c.username === input.username ? 'USERNAME_TAKEN' : 'MOBILE_TAKEN',
-            c.username === input.username ? 'Username already taken' : 'Mobile number already registered',
+            c.username === input.username ? 'That username is taken. Try another one.' : 'That mobile number already has an account. Sign in instead.',
           );
         }
       }
@@ -158,31 +190,40 @@ export async function register(input: z.infer<typeof registerSchema>) {
 }
 
 export async function verifyOtp(input: z.infer<typeof otpVerifySchema>, ctx: Ctx) {
-  const invalid = new AppError(400, 'INVALID_OTP', 'Invalid or expired OTP');
+  const expired = new AppError(422, 'OTP_EXPIRED', 'That code has expired. Ask for a new one.');
   const user = await prisma.user.findUnique({ where: { mobile: input.mobile } });
-  if (!user) throw invalid;
-  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account is suspended');
-  if (user.status === 'ACTIVE') throw new AppError(409, 'ALREADY_VERIFIED', 'Mobile already verified. Please login.');
+  if (user?.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
+  if (!user || user.status !== 'PENDING_OTP') {
+    throw new AppError(404, 'REGISTRATION_NOT_FOUND', 'This sign-up has expired. Start again from the registration form.');
+  }
 
   const otp = await prisma.otpCode.findFirst({
     where: { userId: user.id, purpose: 'REGISTER', consumedAt: null },
     orderBy: { createdAt: 'desc' },
   });
-  if (!otp || otp.expiresAt < new Date()) throw invalid;
-  if (otp.attempts >= OTP_MAX_ATTEMPTS) {
-    throw new AppError(429, 'OTP_ATTEMPTS', 'Too many wrong attempts. Request a new OTP.');
+  if (!otp || otp.expiresAt < new Date()) throw expired;
+
+  // Compare korar AGE attempt gona hoy (atomic), tai ek shathe onek request diye 5-er beshi guess kora jay na
+  const counted = await prisma.otpCode.updateMany({
+    where: { id: otp.id, consumedAt: null, attempts: { lt: OTP_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (counted.count !== 1) {
+    const fresh = await prisma.otpCode.findUnique({ where: { id: otp.id }, select: { consumedAt: true } });
+    if (!fresh || fresh.consumedAt) throw expired;
+    throw rateLimitedError(cooldownLeftSec(otp.createdAt), 'Too many wrong codes. Ask for a new one.');
   }
 
   if (!otpMatches(otp.codeHash, user.id, 'REGISTER', input.code)) {
-    const left = OTP_MAX_ATTEMPTS - (otp.attempts + 1);
-    await prisma.otpCode.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
-    throw new AppError(400, 'INVALID_OTP', `Invalid OTP. ${left} attempt(s) left.`);
+    const { attempts } = await prisma.otpCode.findUniqueOrThrow({ where: { id: otp.id }, select: { attempts: true } });
+    const attemptsLeft = Math.max(0, OTP_MAX_ATTEMPTS - attempts);
+    throw new AppError(422, 'INVALID_OTP', "That code isn't right. Check the text message and try again.", { attemptsLeft });
   }
 
   // Atomic: ek OTP ekbar-i use hobe (parallel request e-o)
   const verified = await prisma.$transaction(async (tx) => {
     const used = await tx.otpCode.updateMany({ where: { id: otp.id, consumedAt: null }, data: { consumedAt: new Date() } });
-    if (used.count !== 1) throw invalid;
+    if (used.count !== 1) throw expired;
     return tx.user.update({
       where: { id: user.id },
       data: { status: 'ACTIVE', mobileVerifiedAt: new Date(), lastLoginAt: new Date() },
@@ -195,18 +236,16 @@ export async function verifyOtp(input: z.infer<typeof otpVerifySchema>, ctx: Ctx
 
 export async function resendOtp(input: z.infer<typeof otpResendSchema>) {
   const user = await prisma.user.findUnique({ where: { mobile: input.mobile } });
-  // Account ache kina ta bole dei na (enumeration thamate), shobar jonno ek-i response
-  if (!user || user.status !== 'PENDING_OTP') {
-    return { message: 'If the number is waiting for verification, a new OTP has been sent.' };
-  }
-  const otp = await issueOtp(user);
-  return { message: 'If the number is waiting for verification, a new OTP has been sent.', ...otp };
+  // Account ache kina ta bole dei na (enumeration thamate), shobar jonno ek-i shape-er response
+  const message = 'If the number is waiting for verification, a new code has been sent.';
+  if (!user || user.status !== 'PENDING_OTP') return { message, ...otpTimings(null) };
+  return { message, ...(await issueOtp(user)) };
 }
 
 /* ---------------------------------- login ---------------------------------- */
 
 export async function login(input: z.infer<typeof loginSchema>, ctx: Ctx) {
-  const bad = new AppError(401, 'INVALID_CREDENTIALS', 'Invalid username or password');
+  const bad = new AppError(401, 'INVALID_CREDENTIALS', "That username and password don't match.");
   const user = await prisma.user.findUnique({ where: { username: input.username } });
 
   if (!user) {
@@ -218,48 +257,108 @@ export async function login(input: z.infer<typeof loginSchema>, ctx: Ctx) {
   // Portal-er role na mille ("admin panel e user login") same error, jate keu bujhte na pare
   if (input.role && input.role !== user.role) throw bad;
 
-  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'Your account is suspended');
+  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
   if (user.status === 'PENDING_OTP') {
-    throw new AppError(403, 'OTP_REQUIRED', 'Please verify your mobile number first');
+    throw new AppError(403, 'OTP_REQUIRED', 'Confirm your phone number first.');
   }
 
-  const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
-  return createSession(updated, ctx);
+  // 59: two-step sign-in chalu thakle token na diye code pathai
+  if (user.twoFactorEnabled) {
+    const challengeId = await sendSecurityCode(user, 'login');
+    return { twoFactor: { challengeId, phoneHint: phoneHint(user.mobile) } };
+  }
+  return signIn(user, ctx);
+}
+
+/** Doc 08: shudhu prothom 4 ar shesh 2 digit */
+const phoneHint = (mobile: string) => `${mobile.slice(0, 4)} •••• ••${mobile.slice(-2)}`;
+
+export async function loginTwoFactor(input: z.infer<typeof loginTwoFactorSchema>, ctx: Ctx) {
+  const tooLate = () => new AppError(410, 'challenge_expired', 'That took too long. Go back and sign in again to get a new code.');
+  const challenge = await redeemCode(input.challengeId, input.code, ['login'], { gone: tooLate, expired: tooLate });
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: challenge.userId } });
+  if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
+  if (user.status !== 'ACTIVE') throw tooLate();
+  return signIn(user, ctx);
+}
+
+/* ------------------------------ password reset ------------------------------ */
+
+/** Staff account SMS diye reset hoy na */
+const canReset = (u: User | null): u is User => !!u && u.status === 'ACTIVE' && (u.role === 'USER' || u.role === 'COMPANY');
+
+/** 7. Account na thakleo chupchap shesh (ke ache ta bola hoy na) */
+export async function forgotPassword(mobile: string) {
+  const user = await prisma.user.findUnique({ where: { mobile } });
+  if (!canReset(user)) return;
+  try {
+    await sendSecurityCode(user, 'password_reset');
+  } catch (e) {
+    if (!(e instanceof AppError && e.status === 429)) throw e; // limit-er kothao baire bola hoy na
+  }
+}
+
+/** 8. Code thik hole notun password; shob device sign out */
+export async function resetPassword(input: z.infer<typeof resetPasswordSchema>, ip?: string) {
+  const expired = () => new AppError(422, 'otp_expired', 'That code has expired. Ask for a new one.');
+  const user = await prisma.user.findUnique({ where: { mobile: input.mobile } });
+  if (!canReset(user)) throw expired();
+  const latest = await prisma.securityCode.findFirst({
+    where: { userId: user.id, purpose: 'password_reset' },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true },
+  });
+  if (!latest) throw expired();
+  await redeemCode(latest.id, input.code, ['password_reset'], { gone: expired, expired }, user.id);
+  const passwordHash = await hashPassword(input.password);
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({ where: { id: user.id }, data: { passwordHash } });
+    await tx.securityCode.updateMany({ where: { userId: user.id, usedAt: null, voidedAt: null }, data: { voidedAt: new Date() } });
+    await audit(tx, { actorId: user.id, action: 'security.password_reset', entity: 'User', entityId: user.id, ip });
+  });
+  await endSessions(user.id);
+  await sendSecurityEmail(user.id, 'Your password was changed', "If this wasn't you, contact us now.");
 }
 
 /* ------------------------------ refresh / logout ------------------------------ */
 
+export const refreshInvalid = () => new AppError(401, 'REFRESH_INVALID', 'Your session has ended. Please sign in again.');
+
 export async function refresh(token: string, ctx: Ctx) {
-  const invalid = new AppError(401, 'REFRESH_INVALID', 'Invalid or expired refresh token');
+  const invalid = refreshInvalid();
   const row = await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(token) }, include: { user: true } });
   if (!row) throw invalid;
 
-  // Token reuse detection: ager-i use kora token abar ashle dhore nite hobe chori hoyeche -> sob session bondho
-  if (row.revokedAt) {
-    await prisma.refreshToken.updateMany({ where: { userId: row.userId, revokedAt: null }, data: { revokedAt: new Date() } });
-    throw new AppError(401, 'REFRESH_REUSED', 'Session expired. Please login again.');
+  // Token reuse detection: ager-i use kora (rotate howa) token abar ashle dhore nite hobe chori hoyeche -> sob session bondho
+  if (row.rotatedAt) {
+    await endSessions(row.userId);
+    throw new AppError(401, 'REFRESH_REUSED', 'Your session has ended. Please sign in again.');
   }
+  // Sign out kora, password bodole ba device list theke bondho kora token: shudhu oi device-i baire
+  if (row.revokedAt) throw invalid;
   if (row.expiresAt < new Date() || row.user.status !== 'ACTIVE') throw invalid;
 
-  // Rotate: purono bonti, notun deya. Atomic jate parallel e duto notun token na hoy
-  const revoked = await prisma.refreshToken.updateMany({
-    where: { id: row.id, revokedAt: null },
-    data: { revokedAt: new Date() },
+  // Website server nijer user agent pathale device-er naam hariye na jay
+  const userAgent = deviceName(ctx.userAgent) === UNKNOWN_DEVICE ? (row.userAgent ?? ctx.userAgent) : ctx.userAgent;
+  // Rotate: purono bonti ar notun toiri EK transaction-e (majhkhane session "nai" dekhay na, parallel-e duto token hoy na)
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    const revoked = await tx.refreshToken.updateMany({ where: { id: row.id, revokedAt: null }, data: { revokedAt: now, rotatedAt: now } });
+    if (revoked.count !== 1) throw invalid;
+    return createSession(row.user, { ...ctx, userAgent }, row.sessionId, tx);
   });
-  if (revoked.count !== 1) throw invalid;
-  return createSession(row.user, ctx);
 }
 
 export async function logout(token: string) {
-  await prisma.refreshToken.updateMany({
-    where: { tokenHash: hashToken(token), revokedAt: null },
-    data: { revokedAt: new Date() },
-  });
+  const row = await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(token) }, select: { userId: true, sessionId: true } });
+  if (!row) return;
+  await endSessions(row.userId, { sessionId: row.sessionId });
+  await forgetSession(row.sessionId);
 }
 
 /** Admin suspend/role change-er por: sob session bondho + auth cache clear */
 export async function revokeAllSessions(userId: string) {
-  await prisma.refreshToken.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+  await endSessions(userId);
   await invalidateAuthUser(userId);
 }
 

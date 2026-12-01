@@ -33,7 +33,7 @@ export function makeLimiter(o: LimitOptions): RequestHandler {
       res.set('Retry-After', String(retry));
       if (o.reject) return o.reject(res, retry);
       res.status(429).json({
-        error: { code: 'RATE_LIMITED', message: o.message ?? 'Too many requests, please slow down' },
+        error: { code: 'RATE_LIMITED', message: o.message ?? 'Too many requests. Try again shortly.', retryAfterSeconds: retry },
       });
     }
   };

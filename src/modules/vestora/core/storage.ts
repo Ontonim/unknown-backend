@@ -31,16 +31,23 @@ export async function deleteFile(key: string): Promise<void> {
   await rm(resolveKey(key), { force: true });
 }
 
-const sign = (key: string, expires: number, name: string) =>
-  createHmac('sha256', secret).update(`${key}\n${expires}\n${name}`).digest('hex');
+/** `inline`: browser-e dekhano (admin-er KYC photo), na hole download. Duto-i signature-er bhitore. */
+const sign = (key: string, expires: number, name: string, inline: boolean) =>
+  createHmac('sha256', secret).update(`${key}\n${expires}\n${name}${inline ? '\ninline' : ''}`).digest('hex');
 
-export function signedUrl(key: string, downloadName: string): { url: string; expiresAt: Date } {
-  const expires = Math.floor(Date.now() / 1000) + DOWNLOAD_TTL_SEC;
+export function signedUrl(
+  key: string,
+  downloadName: string,
+  options: { ttlSec?: number; inline?: boolean } = {},
+): { url: string; expiresAt: Date } {
+  const expires = Math.floor(Date.now() / 1000) + (options.ttlSec ?? DOWNLOAD_TTL_SEC);
+  const inline = options.inline ?? false;
   const safePath = key.split('/').map(encodeURIComponent).join('/');
   const query = new URLSearchParams({
     expires: String(expires),
     name: downloadName,
-    signature: sign(key, expires, downloadName),
+    signature: sign(key, expires, downloadName, inline),
+    ...(inline ? { inline: '1' } : {}),
   });
   return { url: `${apiPublicUrl}/v1/files/${safePath}?${query}`, expiresAt: new Date(expires * 1000) };
 }
@@ -54,14 +61,21 @@ filesRouter.get('/*key', (req, res, next) => {
   const expires = Number(req.query.expires);
   const name = String(req.query.name ?? '');
   const given = Buffer.from(String(req.query.signature ?? ''), 'hex');
-  const expected = Buffer.from(sign(key, expires, name), 'hex');
+  const inline = req.query.inline === '1';
+  const expected = Buffer.from(sign(key, expires, name, inline), 'hex');
   if (given.length !== expected.length || !timingSafeEqual(given, expected) || !(expires * 1000 > Date.now())) {
     throw forbidden('This download link is invalid or has expired.');
   }
   res.set('Cache-Control', 'private, no-store');
   const relative = path.relative(root, resolveKey(key)); // folder-er baire gele 404
   // root dile FILES_DIR-er path-e "." folder thakleo download kaj kore
-  res.download(relative, name, { root }, (err) => {
+  const done = (err?: Error) => {
     if (err && !res.headersSent) next(notFoundError('That file is not available.'));
-  });
+  };
+  if (!inline) return res.download(relative, name, { root }, done);
+  // Admin app onno origin-e <img> diye dekhay
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.attachment(name);
+  res.set('Content-Disposition', res.get('Content-Disposition')!.replace(/^attachment/, 'inline'));
+  res.sendFile(relative, { root, cacheControl: false }, done);
 });

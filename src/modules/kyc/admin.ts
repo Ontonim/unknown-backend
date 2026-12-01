@@ -1,0 +1,199 @@
+/**
+ * Admin-er identity check review: docs/admin/backend-docs/05-investors-kyc.md, A75-A78.
+ * Path `/api/admin/kyc` (admin API rule S1). Admin docs ekhono "Draft". Staff login/permission (A1-A15) na howa
+ * porjonto purono admin Bearer token (role ADMIN) diye chole.
+ */
+import { Router } from 'express';
+import { z } from 'zod';
+import type { KycStep, Prisma } from '@prisma/client';
+import { prisma } from '../../lib/prisma';
+import { audit } from '../../lib/audit';
+import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
+import { invalidateAuthUser, requireRole } from '../../middleware/auth';
+import { notify } from '../notifications/service';
+import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
+import { iso } from '../vestora/core/format';
+import { signedUrl } from '../vestora/core/storage';
+import { ageInYears } from './schema';
+import { toKycState } from './service';
+
+const IMAGE_TTL_SEC = 5 * 60;
+
+/** A78-er list. Reason investor hubohu dekhe */
+export const REJECT_REASONS = [
+  { reasonCode: 'document_blurry', reason: 'The photo of your ID is blurry.', redoStep: 'document' },
+  { reasonCode: 'document_cut_off', reason: 'Part of your ID is cut off in the photo.', redoStep: 'document' },
+  { reasonCode: 'document_expired', reason: 'Your ID has expired.', redoStep: 'document' },
+  { reasonCode: 'selfie_unclear', reason: "Your selfie doesn't clearly show your face.", redoStep: 'selfie' },
+  { reasonCode: 'name_mismatch', reason: "The name doesn't match your ID.", redoStep: 'personal' },
+  { reasonCode: 'dob_mismatch', reason: "The date of birth doesn't match your ID.", redoStep: 'personal' },
+  { reasonCode: 'address_incomplete', reason: 'We need a full address, including the postcode.', redoStep: 'address' },
+] as const satisfies readonly { reasonCode: string; reason: string; redoStep: KycStep }[];
+
+const queueQuery = cursorPageQuery.extend({
+  status: z.enum(['pending', 'approved', 'rejected']).default('pending'),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+const queueCursor = z.object({ at: z.iso.datetime(), id: z.string() });
+const idParam = z.object({ investorId: z.string().min(1).max(64) });
+
+const emptyAsUndefined = (v: unknown) => (v === null || v === '' ? undefined : v);
+const rejectSchema = z.object({
+  reasonCode: z.preprocess(emptyAsUndefined, z.enum(REJECT_REASONS.map((r) => r.reasonCode), { error: 'Unknown reason code.' }).optional()),
+  reason: z.preprocess(emptyAsUndefined, z.string().trim().min(1).max(200, 'Use 200 characters or fewer.').optional()),
+  redoStep: z.preprocess(emptyAsUndefined, z.enum(['personal', 'address', 'document', 'selfie'], { error: 'Unknown step.' }).optional()),
+});
+const approveSchema = z.object({ reason: z.preprocess(emptyAsUndefined, z.string().trim().max(500).optional()) });
+
+async function review(investorId: string) {
+  const user = await prisma.user.findUnique({ where: { id: investorId }, include: { kycCheck: true } });
+  const check = user?.kycCheck;
+  if (!user || !check) throw notFoundError('This investor has no identity check.');
+
+  const image = (key: string | null, name: string) => {
+    if (!key) return null;
+    const link = signedUrl(key, `${name}${key.slice(key.lastIndexOf('.'))}`, { ttlSec: IMAGE_TTL_SEC, inline: true });
+    return { url: link.url, expiresAt: iso(link.expiresAt) };
+  };
+
+  const entries = await prisma.auditLog.findMany({
+    where: { entity: 'KycCheck', entityId: investorId, action: { in: ['kyc.approve', 'kyc.reject'] } },
+    orderBy: { createdAt: 'asc' },
+  });
+  const staff = await prisma.user.findMany({
+    where: { id: { in: entries.map((e) => e.actorId).filter((id): id is string => !!id) } },
+    select: { id: true, username: true },
+  });
+
+  return {
+    ...toKycState(user.kycStatus, check),
+    images: {
+      documentFront: image(check.documentFrontKey, 'document-front'),
+      documentBack: image(check.documentBackKey, 'document-back'),
+      selfie: image(check.selfieKey, 'selfie'),
+    },
+    documentNumber: null as string | null, // investor form-e document number neya hoy na
+    ageYears: check.dateOfBirth ? ageInYears(check.dateOfBirth) : null,
+    returnProductSlug: check.returnProductSlug,
+    flags: [] as { code: string; message: string }[],
+    history: entries.map((e) => ({
+      status: e.action === 'kyc.approve' ? 'approved' : 'rejected',
+      reason: (e.meta as { reason?: string | null } | null)?.reason ?? null,
+      by: { kind: 'admin', id: e.actorId, name: staff.find((s) => s.id === e.actorId)?.username ?? 'Admin', onBehalfOf: null },
+      at: iso(e.createdAt),
+    })),
+  };
+}
+
+/** Pending hole-i siddhanto neya jay; status, notification ar audit ek transaction-e */
+async function decide(
+  investorId: string,
+  adminId: string,
+  status: 'approved' | 'rejected',
+  after: (tx: Prisma.TransactionClient) => Promise<void>,
+) {
+  await prisma.$transaction(async (tx) => {
+    const claimed = await tx.user.updateMany({ where: { id: investorId, kycStatus: 'pending' }, data: { kycStatus: status } });
+    if (claimed.count !== 1) {
+      const exists = await tx.user.findUnique({ where: { id: investorId }, select: { id: true } });
+      if (!exists) throw notFoundError('This investor does not exist.');
+      throw new ApiError(409, 'kyc_not_pending', 'This identity check is not waiting for review.');
+    }
+    await tx.kycCheck.update({ where: { userId: investorId }, data: { reviewedAt: new Date(), reviewedById: adminId } });
+    await after(tx);
+  });
+  await invalidateAuthUser(investorId); // data room shathe shathe khule/bondho hoy
+}
+
+export const adminKycRouter = Router(); // /api/admin/kyc (authenticate adminRouter-e)
+adminKycRouter.use(requireRole('ADMIN'));
+
+// A75: queue, purono submit age
+adminKycRouter.get('/', async (req, res) => {
+  const q = parse(queueQuery, req.query);
+  const where: Prisma.KycCheckWhereInput = { submittedAt: { not: null }, user: { kycStatus: q.status } };
+  const after = q.cursor ? decodeCursor(q.cursor, queueCursor) : null;
+  const [rows, total] = await Promise.all([
+    prisma.kycCheck.findMany({
+      where: after
+        ? { AND: [where, { OR: [{ submittedAt: { gt: new Date(after.at) } }, { submittedAt: new Date(after.at), userId: { gt: after.id } }] }] }
+        : where,
+      orderBy: [{ submittedAt: 'asc' }, { userId: 'asc' }],
+      take: q.limit + 1,
+    }),
+    prisma.kycCheck.count({ where }),
+  ]);
+  const page = pageOf(rows, q.limit, (k) => ({ at: k.submittedAt!.toISOString(), id: k.userId }));
+  res.json({
+    data: page.data.map((k) => ({
+      investorId: k.userId,
+      fullName: k.fullName,
+      country: k.country,
+      documentType: k.documentType,
+      submittedAt: iso(k.submittedAt!),
+      waitingHours: Math.floor((Date.now() - k.submittedAt!.getTime()) / 3_600_000),
+      flags: [] as string[],
+    })),
+    nextCursor: page.nextCursor,
+    total,
+  });
+});
+
+adminKycRouter.get('/reject-reasons', (_req, res) => {
+  res.json(REJECT_REASONS);
+});
+
+// A76: photo-r link shoho; protibar audit
+adminKycRouter.get('/:investorId', async (req, res) => {
+  const { investorId } = parse(idParam, req.params);
+  const body = await review(investorId);
+  await audit(prisma, { actorId: req.auth!.id, action: 'kyc.view_images', entity: 'KycCheck', entityId: investorId, ip: req.ip });
+  res.json(body);
+});
+
+// A77
+adminKycRouter.post('/:investorId/approve', async (req, res) => {
+  const { investorId } = parse(idParam, req.params);
+  const { reason } = parse(approveSchema, req.body);
+  const adminId = req.auth!.id;
+  await decide(investorId, adminId, 'approved', async (tx) => {
+    const { returnProductSlug } = await tx.kycCheck.findUniqueOrThrow({ where: { userId: investorId } });
+    await notify(tx, {
+      userId: investorId,
+      type: 'kyc_approved',
+      title: 'Your identity check is approved',
+      body: 'You can now add money and invest.',
+      link: returnProductSlug ? { kind: 'product', id: returnProductSlug } : { kind: 'none' },
+    });
+    await audit(tx, { actorId: adminId, action: 'kyc.approve', entity: 'KycCheck', entityId: investorId, meta: { reason: reason ?? null }, ip: req.ip });
+  });
+  res.json(await review(investorId));
+});
+
+// A78: reasonCode, na hole nijer reason + redoStep
+adminKycRouter.post('/:investorId/reject', async (req, res) => {
+  const { investorId } = parse(idParam, req.params);
+  const input = parse(rejectSchema, req.body);
+  const preset = REJECT_REASONS.find((r) => r.reasonCode === input.reasonCode);
+  const reason = preset?.reason ?? input.reason;
+  const redoStep = preset?.redoStep ?? input.redoStep;
+  if (!reason || !redoStep) {
+    throw validationError({
+      ...(reason ? {} : { reason: 'Choose a reason code or write a reason.' }),
+      ...(redoStep ? {} : { redoStep: 'Choose the step to redo.' }),
+    });
+  }
+  const adminId = req.auth!.id;
+  await decide(investorId, adminId, 'rejected', async (tx) => {
+    await tx.kycCheck.update({ where: { userId: investorId }, data: { rejectionReason: reason, redoStep } });
+    await notify(tx, {
+      userId: investorId,
+      type: 'kyc_rejected',
+      title: 'Check your identity details',
+      body: 'Open your identity check to see what to redo.',
+      link: { kind: 'kyc' },
+    });
+    await audit(tx, { actorId: adminId, action: 'kyc.reject', entity: 'KycCheck', entityId: investorId, meta: { reason, redoStep }, ip: req.ip });
+  });
+  res.json(await review(investorId));
+});

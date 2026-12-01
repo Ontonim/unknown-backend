@@ -6,6 +6,9 @@ import { env } from '../config/env';
 import { DAY_MS } from '../lib/accrual';
 import { AppError } from '../middleware/errors';
 import { moveFunds } from '../modules/wallet/service';
+import { runPayoutTick } from '../modules/invest/payout';
+import { sendClosingSoon } from '../modules/notifications/jobs';
+import { sendPendingEmails } from '../modules/notifications/email';
 
 const BATCH = 200;
 
@@ -169,13 +172,12 @@ let running = false;
 async function safeTick() {
   if (running) return; // ager tick ekhono cholche
   running = true;
-  try {
-    await runSettlementTick();
-  } catch (err) {
-    logger.error({ err }, 'settlement tick failed');
-  } finally {
-    running = false;
-  }
+  // Duto alada: ekta fail korleo onno-ta chole
+  await runSettlementTick().catch((err) => logger.error({ err }, 'settlement tick failed')); // purono BDT marketplace
+  await runPayoutTick().catch((err) => logger.error({ err }, 'payout tick failed')); // investor investment (doc 07)
+  await sendClosingSoon().catch((err) => logger.error({ err }, 'closing soon job failed')); // doc 08
+  await sendPendingEmails().catch((err) => logger.error({ err }, 'email job failed')); // demo: console
+  running = false;
 }
 
 /** Server chalu hole ekbar sathe sathe (catch-up) ar tarpor protibar SCHEDULER_INTERVAL_SEC-e */

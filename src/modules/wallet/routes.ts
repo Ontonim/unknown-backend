@@ -2,10 +2,16 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { authenticate, requireRole } from '../../middleware/auth';
 import { getWalletSummary, listLedger } from './service';
+import { investorWalletSummary } from './summary';
 
 export const walletRouter = Router();
 
 walletRouter.use(authenticate, requireRole('USER', 'COMPANY'));
+
+// 16. GET /wallet/summary  (investor website: USD cents)
+walletRouter.get('/summary', requireRole('USER'), async (req, res) => {
+  res.json(await investorWalletSummary(req.auth!.id));
+});
 
 /** Amar wallet: available / pending cash-out / total */
 walletRouter.get('/', async (req, res) => {

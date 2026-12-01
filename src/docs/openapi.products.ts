@@ -64,7 +64,7 @@ export const productTags = [
 const q = (name: string, description: string) => ({ name, in: 'query', description, schema: { type: 'string' } });
 
 export const productPaths = {
-  '/api/products': {
+  '/api/legacy/products': {
     get: {
       tags: ['Marketplace'],
       operationId: 'listProducts',
@@ -74,7 +74,7 @@ export const productPaths = {
       responses: { '200': { description: 'List', content: json(paged('Product')) } },
     },
   },
-  '/api/products/{id}': {
+  '/api/legacy/products/{id}': {
     get: {
       tags: ['Marketplace'],
       operationId: 'getProduct',
@@ -83,7 +83,7 @@ export const productPaths = {
       responses: { '200': { description: 'Product', content: json(ref('Product')) }, '404': err('Nai', 'NOT_FOUND', 'Product not found') },
     },
   },
-  '/api/products/{id}/invest': {
+  '/api/legacy/products/{id}/invest': {
     post: {
       tags: ['Marketplace'],
       operationId: 'invest',
@@ -104,7 +104,7 @@ export const productPaths = {
     },
   },
 
-  '/api/portfolio/summary': {
+  '/api/legacy/portfolio/summary': {
     get: {
       tags: ['Portfolio'],
       operationId: 'portfolioSummary',
@@ -130,7 +130,7 @@ export const productPaths = {
       },
     },
   },
-  '/api/investments': {
+  '/api/legacy/investments': {
     get: {
       tags: ['Portfolio'],
       operationId: 'listInvestments',
@@ -140,7 +140,7 @@ export const productPaths = {
       responses: { '200': { description: 'List (notun age)', content: json(paged('Investment')) }, ...unauth },
     },
   },
-  '/api/investments/{id}': {
+  '/api/legacy/investments/{id}': {
     get: {
       tags: ['Portfolio'],
       operationId: 'getInvestment',
@@ -150,7 +150,7 @@ export const productPaths = {
       responses: { '200': { description: 'Investment', content: json(ref('Investment'), investmentExample) }, '404': err('Nai', 'NOT_FOUND', 'Investment not found'), ...unauth },
     },
   },
-  '/api/investments/{id}/schedule': {
+  '/api/legacy/investments/{id}/schedule': {
     get: {
       tags: ['Portfolio'],
       operationId: 'investmentSchedule',

@@ -1,0 +1,41 @@
+/**
+ * Platform ledger (admin docs 09): prottek taka ek account theke arekta-y. Wallet bodlanor ek-i `tx`-e likhte hobe.
+ * Ekhane investment ar payout-er entry; deposit/withdraw-er history `wallet_transactions`-e (Phase 5).
+ */
+import type { Prisma } from '@prisma/client';
+
+export const AVAILABLE = 'investor_available';
+export const RESERVE = 'reserve_fund';
+export const REVENUE = 'platform_revenue';
+export const poolAccount = (productId: string) => `product_pool:${productId}`;
+
+export type LedgerType =
+  | 'invest'
+  | 'invest_cancel'
+  | 'payout_amount'
+  | 'payout_profit'
+  | 'payout_loss'
+  | 'transaction_fee'
+  | 'low_risk_protection'
+  | 'settlement'
+  | 'not_recovered';
+
+type Entry = {
+  type: LedgerType;
+  from: string;
+  to: string;
+  amountCents: bigint;
+  /** 0 cent-er entry-te platform-er khoroch dekhate */
+  memoCents?: bigint;
+  note?: string;
+};
+type About = { userId: string; investmentId: string; productId: string; at: Date; actorId?: string | null };
+
+/** 0 poriman-er entry bad, jodi na memo thake */
+export async function post(tx: Prisma.TransactionClient, about: About, entries: Entry[]) {
+  const rows = entries.filter((e) => e.amountCents > 0n || (e.memoCents ?? 0n) > 0n);
+  if (!rows.length) return;
+  await tx.platformLedgerEntry.createMany({
+    data: rows.map(({ from, to, ...e }) => ({ ...about, ...e, fromAccount: from, toAccount: to })),
+  });
+}

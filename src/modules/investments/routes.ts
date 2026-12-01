@@ -11,7 +11,7 @@ import { toInvestmentDto, toScheduleDto } from './dto';
 
 const productInclude = { product: { select: { id: true, title: true, images: true, company: { select: { name: true } } } } } as const;
 
-/* ------------------------------ /api/investments ------------------------------ */
+/* --------------------------- /api/legacy/investments -------------------------- */
 
 export const investmentsRouter = Router();
 investmentsRouter.use(authenticate, requireRole('USER'));
@@ -52,7 +52,7 @@ investmentsRouter.get('/:id/schedule', async (req, res) => {
   res.json({ investmentId: i.id, payableAmount: t(i.payableAmount), days: toScheduleDto(i, await clockNow()) });
 });
 
-/* ------------------------------- /api/portfolio ------------------------------- */
+/* ---------------------------- /api/legacy/portfolio --------------------------- */
 
 export const portfolioRouter = Router();
 portfolioRouter.use(authenticate, requireRole('USER'));

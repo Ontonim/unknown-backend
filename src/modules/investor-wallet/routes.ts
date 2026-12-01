@@ -1,0 +1,187 @@
+/** Investor wallet API (docs/backend-docs/05-wallet.md, endpoint 34-43). Shudhu USER. */
+import express, { Router } from 'express';
+import { z } from 'zod';
+import { prisma } from '../../lib/prisma';
+import { centsToNumber, CURRENCY } from '../../lib/cents';
+import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
+import { authenticate, requireRole } from '../../middleware/auth';
+import { ApiError, parse } from '../vestora/core/errors';
+import { addAddress, confirmAddress, listAddresses, removeAddress } from './addresses';
+import { ASSETS, NETWORKS } from './chain';
+import { assertNotFrozen, depositsPaused, networkSetting, notMine, openState, toTransaction } from './core';
+import { processEvent } from './events';
+import { provider } from './provider';
+import { confirmWithdrawal, quoteWithdrawal, releaseExpired, requestWithdrawal } from './withdrawals';
+
+const investor = [authenticate, requireRole('USER')];
+const idParam = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'We could not find that.') });
+
+const asset = z.enum(ASSETS, { error: 'Choose USDT or USDC.' });
+const network = z.enum(NETWORKS, { error: 'Choose a network.' });
+const AMOUNT = 'Enter an amount.';
+const amount = z.number({ error: AMOUNT }).int(AMOUNT).positive(AMOUNT).max(1_000_000_000_000, 'That amount is too large.');
+const codeBody = z.object({ code: z.string({ error: 'Enter the 6-digit code.' }).trim().regex(/^\d{6}$/, 'Enter the 6-digit code.') });
+
+/* ------------------------------- /api/wallet ------------------------------- */
+
+export const investorWalletRouter = Router();
+const wallet = investorWalletRouter;
+
+const TYPES = [
+  'deposit', 'withdrawal', 'invest', 'invest_cancel', 'payout',
+  'transaction_fee', 'withdrawal_fee', 'network_fee', 'adjustment', 'payout_adjustment',
+] as const;
+const historyQuery = cursorPageQuery.extend({
+  type: z.preprocess((v) => (v === '' ? undefined : v), z.enum(TYPES, { error: 'Unknown type.' }).optional()),
+});
+const timeCursor = z.object({ at: z.iso.datetime(), id: z.string() });
+
+// 34
+wallet.get('/transactions', ...investor, async (req, res) => {
+  const q = parse(historyQuery, req.query);
+  const userId = req.auth!.id;
+  await releaseExpired({ userId });
+  const after = q.cursor ? decodeCursor(q.cursor, timeCursor) : null;
+  const rows = await prisma.walletTransaction.findMany({
+    where: {
+      userId,
+      ...(q.type ? { type: q.type } : {}),
+      ...(after ? { OR: [{ createdAt: { lt: new Date(after.at) } }, { createdAt: new Date(after.at), id: { lt: after.id } }] } : {}),
+    },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: q.limit + 1,
+  });
+  const page = pageOf(rows, q.limit, (t) => ({ at: t.createdAt.toISOString(), id: t.id }));
+  res.json({ data: page.data.map(toTransaction), nextCursor: page.nextCursor });
+});
+
+// 35
+wallet.get('/transactions/:id', ...investor, async (req, res) => {
+  const row = await prisma.walletTransaction.findFirst({ where: { id: String(req.params.id), userId: req.auth!.id } });
+  if (!row) throw notMine();
+  res.json(toTransaction(row));
+});
+
+// 36
+wallet.get('/deposit-options', ...investor, async (_req, res) => {
+  const rows = await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] });
+  res.json({
+    currency: CURRENCY,
+    options: rows.map((s) => ({
+      asset: s.asset,
+      network: s.network,
+      ...openState(s),
+      minDepositCents: centsToNumber(s.minDepositCents),
+      minWithdrawalCents: centsToNumber(s.minWithdrawalCents),
+      networkFeeCents: centsToNumber(s.networkFeeCents),
+      confirmationsRequired: s.confirmationsRequired,
+      typicalMinutes: s.typicalMinutes,
+    })),
+  });
+});
+
+// 37. Prothom bar toiri, tarpor shobsomoy ek-i
+wallet.get('/deposit-address', ...investor, async (req, res) => {
+  const q = parse(z.object({ asset, network }), req.query);
+  const userId = req.auth!.id;
+  if (req.auth!.kycStatus !== 'approved') {
+    throw new ApiError(403, 'kyc_required', 'Complete your identity check to deposit.');
+  }
+  await assertNotFrozen(userId);
+  const setting = await networkSetting(q.asset, q.network);
+  const active = provider();
+  if (!setting || !active || !openState(setting).depositsOpen) throw depositsPaused();
+
+  const key = { userId_asset_network: { userId, ...q } };
+  let row = await prisma.depositAddress.findUnique({ where: key });
+  if (!row) {
+    const made = await active.createDepositAddress(userId, q.asset, q.network);
+    // Parallel request: prothom ta thake
+    await prisma.depositAddress.createMany({ data: [{ userId, ...q, ...made, provider: active.name }], skipDuplicates: true });
+    row = await prisma.depositAddress.findUniqueOrThrow({ where: key });
+  }
+  res.json({
+    asset: row.asset,
+    network: row.network,
+    address: row.address,
+    memo: row.memo,
+    minDepositCents: centsToNumber(setting.minDepositCents),
+    confirmationsRequired: setting.confirmationsRequired,
+  });
+});
+
+// 38
+const queryAmount = z.preprocess((v) => (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v), amount);
+wallet.get('/withdrawals/quote', ...investor, async (req, res) => {
+  const q = parse(z.object({ amountCents: queryAmount, addressId: z.string({ error: 'Choose an address.' }).min(1).max(64) }), req.query);
+  res.json(await quoteWithdrawal(req.auth!.id, BigInt(q.amountCents), q.addressId));
+});
+
+const withdrawBody = z.object({
+  amountCents: amount,
+  addressId: z.string({ error: 'Choose an address.' }).min(1).max(64),
+  quoteId: z.string({ error: 'Check the fees again.' }).min(1).max(64),
+});
+
+// 39. Idempotency-Key + SMS code
+wallet.post('/withdrawals', ...investor, async (req, res) => {
+  const body = parse(withdrawBody, req.body);
+  const result = await requestWithdrawal(req, { ...body, amountCents: BigInt(body.amountCents) });
+  res.status(result.status).json(result.body);
+});
+
+// 40
+wallet.post('/withdrawals/:id/confirm', ...investor, async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const { code } = parse(codeBody, req.body);
+  res.json(await confirmWithdrawal(req.auth!.id, id, code));
+});
+
+/* -------------------------- /api/withdrawal-addresses ----------------------- */
+
+export const withdrawalAddressRouter = Router();
+withdrawalAddressRouter.use(...investor);
+
+// 41
+withdrawalAddressRouter.get('/', async (req, res) => {
+  res.json({ data: await listAddresses(req.auth!.id) });
+});
+
+const LABEL = 'Give it a name of 1 to 40 characters.';
+const addressBody = z.object({
+  label: z.string({ error: LABEL }).trim().min(1, LABEL).max(40, LABEL),
+  asset,
+  network,
+  address: z.string({ error: 'Enter the address.' }).trim().min(1, 'Enter the address.').max(100, 'That address is too long.'),
+});
+
+// 42
+withdrawalAddressRouter.post('/', async (req, res) => {
+  const result = await addAddress(req, parse(addressBody, req.body));
+  res.status(result.status).json(result.body);
+});
+
+// 42a
+withdrawalAddressRouter.post('/:id/confirm', async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const { code } = parse(codeBody, req.body);
+  res.json(await confirmAddress(req.auth!.id, id, code));
+});
+
+// 43
+withdrawalAddressRouter.delete('/:id', async (req, res) => {
+  await removeAddress(req.auth!.id, parse(idParam, req.params).id);
+  res.status(204).end();
+});
+
+/* ------------------------------ provider webhook ---------------------------- */
+
+/** `express.json`-er AGE mount: signature kacha byte-er upor */
+export const cryptoWebhookRouter = Router();
+cryptoWebhookRouter.post('/', express.raw({ type: () => true, limit: '100kb' }), async (req, res) => {
+  const active = provider();
+  if (!active) throw new ApiError(404, 'not_found', 'No payment provider is set up.');
+  const event = Buffer.isBuffer(req.body) ? active.verifyWebhook(req.body, req.headers) : null;
+  if (!event) throw new ApiError(400, 'invalid_signature', 'The signature or the payload is not valid.');
+  res.json({ outcome: await processEvent(active.name, event) });
+});

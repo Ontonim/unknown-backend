@@ -1,0 +1,68 @@
+/**
+ * Email (doc 08, endpoint 53). DEMO: account-e email nai ar provider thik hoyni, tai "kake ki email jeto" server log-e.
+ * Asol provider ar email field asle shudhu `sendEmail` (vestora/core/notify.ts) ar `addressOf` bodlate hobe.
+ * Production-e kichu kora hoy na.
+ */
+import { prisma } from '../../lib/prisma';
+import { env } from '../../config/env';
+import { logger } from '../../lib/logger';
+import { sendEmailSafely } from '../vestora/core/notify';
+import type { NotificationType } from './service';
+
+type Switch = 'investments' | 'wallet' | 'watchlist' | 'companyUpdates';
+
+/** Switch-er naam, ba 'always' (security, identity check), ba null = email nai */
+export const EMAIL_RULE: Record<NotificationType, Switch | 'always' | null> = {
+  payout: 'investments',
+  renewed: 'investments',
+  unlocked: 'investments',
+  renew_skipped: 'investments', // docs-e bola nai: investment-er khobor
+  deposit_received: 'wallet',
+  withdrawal_sent: 'wallet',
+  withdrawal_rejected: 'wallet',
+  closing_soon: 'watchlist',
+  campaign_resumed: 'watchlist', // docs-e bola nai: watch kora product
+  company_update: 'companyUpdates',
+  kyc_approved: 'always',
+  kyc_rejected: 'always',
+  new_device: 'always',
+  platform_message: null, // docs-e bola nai
+};
+
+const enabled = () => env.NODE_ENV !== 'production';
+const addressOf = (username: string) => `${username} (account-e email nai)`;
+
+/** Password bodol, two-step on/off: shobsomoy jay */
+export async function sendSecurityEmail(userId: string, subject: string, text: string): Promise<void> {
+  if (!enabled()) return;
+  try {
+    const { username } = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { username: true } });
+    sendEmailSafely({ to: addressOf(username), subject, text });
+  } catch (err) {
+    logger.error({ err }, 'security email failed'); // email-er jonno asol kaj fail kore na
+  }
+}
+
+/**
+ * Notun notification-er email (scheduler theke). Prottek-ta ekbar: `emailedAt` claim, tai dui server-eo dubar na.
+ * 24 ghontar purono gulo bad. Koyta "pathano" holo ferot dey.
+ */
+export async function sendPendingEmails(): Promise<number> {
+  if (!enabled()) return 0;
+  const rows = await prisma.notification.findMany({
+    where: { emailedAt: null, createdAt: { gt: new Date(Date.now() - 86_400_000) } },
+    include: { user: { select: { username: true, notificationSettings: true } } },
+    orderBy: { createdAt: 'asc' },
+    take: 200,
+  });
+  let sent = 0;
+  for (const n of rows) {
+    const claimed = await prisma.notification.updateMany({ where: { id: n.id, emailedAt: null }, data: { emailedAt: new Date() } });
+    if (claimed.count !== 1) continue;
+    const rule = EMAIL_RULE[n.type as NotificationType];
+    if (!rule || (rule !== 'always' && n.user.notificationSettings?.[rule] === false)) continue;
+    sendEmailSafely({ to: addressOf(n.user.username), subject: n.title, text: n.body });
+    sent++;
+  }
+  return sent;
+}

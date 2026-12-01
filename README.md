@@ -66,6 +66,63 @@ Website e dhukbe.  Pore:  POST /api/auth/login  (username + password)
 - Brute-force protection: login 10 bar/minute (IP + username), OTP verify 10 bar/10 minute, register 10 bar/ghonta.
 - Admin suspend korle user-er sob session shathe shathe bondho (access token-o ar kaj kore na).
 
+### Investor website API (`/api`)
+
+Phase plan: [PHASES_README.md](PHASES_README.md). Test (shudhu local disposable database-e, age `db:migrate` ar `vestora:seed`): `npm run e2e:api`.
+
+Public page: `GET /api/opportunities`, `/api/opportunities/:slug`, `/api/opportunities/:slug/documents/:id` (Bearer + approved KYC), `/api/live`, `/api/stats`, `/api/platform`, `POST /api/companies/applications`.
+
+App shell (USER): `GET /api/me`, `/api/wallet/summary` (USD cents; purono BDT `/api/wallet` theke alada), `/api/notifications/unread-count`.
+
+Identity check (USER): `GET /api/kyc`, `PUT /api/kyc/personal`, `PUT /api/kyc/address`, `POST /api/kyc/document`, `POST /api/kyc/selfie`, `POST /api/kyc/submit`. Photo `FILES_DIR/kyc/`-e (private).
+
+Browse (doc 04): `GET /api/products`, `/api/products/:slug` (+ `documents/:id`, `unit-value`, `sales`, `updates`, `questions`), `/api/companies/:slug`, `/api/watchlist`, `/api/home`. **Purono BDT marketplace ekhon `/api/legacy/products`-e.**
+
+Wallet (doc 05, USER): `/api/wallet/transactions`, `/deposit-options`, `/deposit-address`, `/withdrawals/quote`, `/withdrawals`, `/api/withdrawal-addresses`. Provider webhook: `POST /api/webhooks/crypto`.
+
+Wallet admin (ADMIN): `/api/admin/crypto/withdrawals` (queue, approve, reject, hold), `/api/admin/settings/networks`.
+
+Invest ar portfolio (doc 06, 07, USER): `GET /api/products/:slug/estimate`, `POST /api/investments` ar `/api/investments/:id/cancel` (`Idempotency-Key`), `PATCH /api/investments/:id`, `GET /api/investments?status=active|completed|cancelled`, `/api/investments/:id`, `/events`, `/api/portfolio/summary`. **Purono BDT investment ar portfolio ekhon `/api/legacy/investments`, `/api/legacy/portfolio`-e.**
+
+Payout admin (ADMIN): `GET /api/admin/payouts/stuck`, `POST /api/admin/investments/:id/payout` (`dryRun`), `/cancel`, `/adjust`, `POST /api/admin/products/:id/sales/:period/release`. Shudhu test environment (`DEMO_MODE`): `POST /api/admin/test/investments/:id/mature`, `/pay-out-now`.
+
+Notification ar account (doc 08): `GET /api/notifications`, `POST /api/notifications/read`, `GET|PUT /api/me/notification-settings`, `GET /api/statements` (+ `/:id/download`), `GET /api/me/devices` (+ `DELETE /:id`), `POST /api/me/2fa/setup|confirm|disable`, `PUT /api/me/password`, `POST /api/auth/login/2fa`. Admin: `POST /api/admin/products/:id/updates`.
+
+**Website-er jonno:** (1) sign-in ar refresh call-e visitor-er `User-Agent` forward korte hobe, na hole device "Unknown device" ar `new_device` jay na. (2) Two-step chalu thakle `/api/auth/login` token na diye `{ twoFactor }` dey. (3) Password bodlale onno shob device sign out hoy.
+
+**Speed mapa** (local disposable database): `npm run db:migrate` tarpor `npm run perf:api` (ek ek kore) ba `npm run loadtest:api` (ek shathe 50 connection).
+
+#### Demo mode (asol SMS, email, crypto provider asha porjonto)
+
+| `.env` | Ki kore |
+| --- | --- |
+| `DEMO_OTP=123456` | Shob SMS code (sign-up, two-step, withdraw, address, password reset) `123456`. `NODE_ENV=development`/`test` chhara upekkha |
+| `CRYPTO_PROVIDER=test`, `CRYPTO_WEBHOOK_SECRET` | Nokol crypto (BNB Chain `BEP20` shoho). Production-e chole na |
+
+Admin diye wallet demo (`/docs`-e "Demo ar admin"):
+
+1. `POST /api/admin/test/networks/open`
+2. `POST /api/admin/test/investors/:id/fake-deposit` `{ "asset": "USDT", "network": "BEP20", "amountCents": 50000 }` (10 second-e completed)
+3. Investor withdraw kore (code `123456`) → `POST /api/admin/crypto/withdrawals/:id/approve` → `POST /api/admin/test/withdrawals/:id/complete`
+
+Email pathano hoy na: development-e server log-e `[EMAIL:console]` line (switch mene). **Asol user-er age `DEMO_OTP` ar test provider muche felo.** Ei database-e asol user thakle demo chalio na: je keu `123456` diye password reset korte parbe.
+
+**Payout kivabe:** `SCHEDULER_INTERVAL_SEC` por por `modules/invest/payout.ts`. Timer shesh holeo sales data puro (ar flag chara) na hole investment `calculating`-e opekkha kore; kichu andaj kora hoy na. Local demo data-y notun ghontar sales row ashe na, tai test korte `pay-out-now` use koro.
+
+#### Local-e website diye test (demo data, nokol crypto provider)
+
+`.env`-e `CRYPTO_PROVIDER=test` ar `CRYPTO_WEBHOOK_SECRET` (min 32 character). **Database local hote hobe** (`DATABASE_URL` ar `DIRECT_URL`):
+
+1. `npm run db:migrate`
+2. `npm run browse:seed` (company, product, sales; test provider thakle shob coin pair khole)
+3. `npm run dev:local`
+4. App-er Deposit screen theke address niye: `npm run wallet:test-deposit -- <address> USDT TRC20 100`
+5. Invest kore payout dekhte: ADMIN `POST /api/admin/test/investments/:id/pay-out-now`
+
+Test provider-er address **asol na**: oi address-e kokhono asol coin pathano jabe na. `NODE_ENV=production`-e test provider chalu hoy na.
+
+Identity check review (ADMIN, `/docs`-e "Admin: identity check"): `GET /api/admin/kyc`, `GET /api/admin/kyc/:investorId`, `POST .../approve`, `POST .../reject`, `GET /api/admin/kyc/reject-reasons`.
+
 ### Auth endpoint list
 
 | Method | Path | Kon role |
@@ -279,7 +336,8 @@ Central error handler. Error type onujayi response:
 | Error | Status | Code |
 |---|---|---|
 | `AppError` (nijer toiri) | tomar deya | tomar deya |
-| Zod validation | 400 | `VALIDATION_ERROR` (+ field details) |
+| Zod validation | 422 | `VALIDATION_FAILED` (+ `details`: field-wise message list) |
+| Request body onek boro | 413 | `PAYLOAD_TOO_LARGE` |
 | Prisma unique constraint (P2002) | 409 | `CONFLICT` |
 | Prisma record not found (P2025) | 404 | `NOT_FOUND` |
 | Prisma transaction/pool timeout (P2028, P2024) | 503 | `BUSY` (+ `Retry-After`) |
@@ -313,6 +371,7 @@ Central error handler. Error type onujayi response:
 | `CORS_ORIGIN` | Allowed frontend origin (comma diye ekadhik) / `*` | `https://myapp.com` |
 | `RATE_LIMIT_POINTS` | Per IP, per window koyta request | `2000` |
 | `RATE_LIMIT_WINDOW_SEC` | Window (second) | `1` |
+| `TRUST_PROXY_HOPS` | API-r samne koyta proxy `X-Forwarded-For` jog kore (rate limit-er IP) | `1` |
 | `JWT_ACCESS_SECRET` | Access token sign korar secret (min 32 char, random). **Bodlale sobai logout hoye jabe** | auto-generated |
 | `OTP_SECRET` | OTP hash-er secret (min 32 char, random) | auto-generated |
 | `ACCESS_TOKEN_TTL_SEC` | Access token koto second valid | `900` |
@@ -563,10 +622,10 @@ Migration: `npm run db:migrate` (0002_wallet_company). Test: `npm test`. Docs: `
 ## Product, Invest, Daily accrual, Auto payout (Phase 4-8)
 
 **Flow:** Company deposit -> `POST /api/company/products` -> `submit` (reserve = target-er total profit lock) -> ADMIN `approve` (OPEN) ->
-USER `POST /api/products/:id/invest` (joto khushi, bar bar, onek product-e) -> ADMIN `release` (taka company wallet-e) ->
+USER `POST /api/legacy/products/:id/invest` (joto khushi, bar bar, onek product-e) -> ADMIN `release` (taka company wallet-e) ->
 COMPANY `fund-repayment` (principal + profit escrow-te) -> maturity-te **auto payout** -> user-er Available -> cash out.
 
-- Protita investment-er alada timer: `maturesAt = invest-er shomoy + durationDays`. Pura payable (1050) durationDays-e bhag (150/din), `GET /api/portfolio/summary` ar `/api/investments` e "ekhon porjonto koto jomeche" dekhay. Eta hold, cash out kora jay na.
+- Protita investment-er alada timer: `maturesAt = invest-er shomoy + durationDays`. Pura payable (1050) durationDays-e bhag (150/din), `GET /api/legacy/portfolio/summary` ar `/api/legacy/investments` e "ekhon porjonto koto jomeche" dekhay. Eta hold, cash out kora jay na.
 - Auto payout: `src/jobs/settlement.ts`. Server chalu hole sathe sathe catch-up, tarpor protibar `SCHEDULER_INTERVAL_SEC` (30s). Idempotent. Escrow-te taka na thakle payout atke thake, product `atRisk`, taka ashle nijei pay hoy.
 - Demo: ADMIN `POST /api/admin/demo/advance-time {"days":7}` (shomoy egiye auto payout ekhuni). `DEMO_MODE=false` hole bondho.
 - Admin: `/api/admin/products` (review, release, freeze, close, cancel+refund), `/api/admin/finance/summary` (`balanced` escrow shoho), `/api/admin/finance/dashboard`.

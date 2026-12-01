@@ -5,6 +5,7 @@ import { clockNow, getOffsetMs, setOffsetMs } from '../../lib/clock';
 import { audit } from '../../lib/audit';
 import { prisma } from '../../lib/prisma';
 import { runSettlementTick } from '../../jobs/settlement';
+import { runPayoutTick } from '../invest/payout';
 import { requireRole } from '../../middleware/auth';
 import { toAll } from '../../lib/events';
 import { AppError } from '../../middleware/errors';
@@ -15,7 +16,7 @@ export const adminDemoRouter = Router();
 
 /** Auto-payout job ekhuni chalao (normally protibar nijei chole) */
 adminSettlementRouter.post('/run', requireRole('ADMIN'), async (_req, res) => {
-  res.json(await runSettlementTick());
+  res.json({ ...(await runSettlementTick()), investments: await runPayoutTick() });
 });
 
 adminDemoRouter.use((_req, _res, next) => {
@@ -45,8 +46,9 @@ adminDemoRouter.post('/advance-time', requireRole('ADMIN'), async (req, res) => 
   await setOffsetMs((await getOffsetMs()) + add);
   await audit(prisma, { actorId: req.auth!.id, action: 'DEMO_TIME_ADVANCED', entity: 'Clock', meta: { days: b.days, hours: b.hours }, ip: req.ip });
   const settlement = await runSettlementTick();
+  const investments = await runPayoutTick();
   toAll('clock');
-  res.json({ ...(await clockState()), settlement });
+  res.json({ ...(await clockState()), settlement, investments });
 });
 
 adminDemoRouter.post('/reset-time', requireRole('ADMIN'), async (req, res) => {

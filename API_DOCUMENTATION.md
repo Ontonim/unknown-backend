@@ -1,6 +1,6 @@
 # সম্পূর্ণ ব্যাকএন্ড এপিআই রেফারেন্স ডকুমেন্টেশন (Complete Backend API Reference)
 
-> **সর্বমোট এপিআই সংখ্যা:** ৮২টি  
+> **সর্বমোট এপিআই সংখ্যা:** ১২০টি  
 > **প্রযুক্তি:** Node.js, Express, TypeScript, Prisma ORM, PostgreSQL (Supabase), Redis Cache, WebSocket (Socket.io)  
 > **লাইভ ডকস UI:** `http://localhost:4000/docs` (Scalar UI)  
 > **OpenAPI JSON:** `http://localhost:4000/openapi.json`  
@@ -29,7 +29,10 @@
 | ১৬ | [Admin - Investments & Early Settle](#১৬-admin---investments--early-settle) | ৪টি | সব ইনভেস্টমেন্ট তালিকা, আর্লি সেটেলমেন্ট ও রি-শিডিউল |
 | ১৭ | [Admin - Finance & Audit](#১৭-admin---finance--audit) | ৪টি | ডাবল এন্ট্রি ব্যালেন্সিং চেক, অডিট লগ ও ড্যাশবোর্ড |
 | ১৮ | [Admin - Settlement & Demo Clock](#১৮-admin---settlement--demo-clock) | ৪টি | অটোমেটিক সেটেলমেন্ট চালনা ও ডেমো টাইম ফাস্ট-ফরওয়ার্ড |
-| **মোট** | **সকল ক্যাটাগরি মিলিয়ে** | **৮২টি** | **সম্পূর্ণ এন্টারপ্রাইজ ইনভেস্টমেন্ট ব্যাকএন্ড** |
+| ১৯ | [Investor - Invest ও Portfolio (USD)](#১৯-investor---invest-ও-portfolio-usd) | ১৫টি | নতুন ইনভেস্ট, পোর্টফোলিও ও পেআউট ইঞ্জিন |
+| ২০ | [Investor - Notification ও Account Security](#২০-investor---notification-ও-account-security) | ১৪টি | নোটিফিকেশন, স্টেটমেন্ট, ডিভাইস, টু-স্টেপ ও পাসওয়ার্ড |
+| ২১ | [Demo mode, পাসওয়ার্ড রিসেট ও Admin মেসেজ](#২১-demo-mode-পাসওয়ার্ড-রিসেট-ও-admin-মেসেজ) | ৯টি | রিসেট কোড, নকল কয়েন, ক্যাম্পেইন পজ ও মেসেজ |
+| **মোট** | **সকল ক্যাটাগরি মিলিয়ে** | **১২০টি** | **সম্পূর্ণ এন্টারপ্রাইজ ইনভেস্টমেন্ট ব্যাকএন্ড** |
 
 ---
 
@@ -121,9 +124,9 @@
 
 | মেথড | এন্ডপয়েন্ট | পারমিশন | কাজের বিবরণ |
 |---|---|---|---|
-| `GET` | `/api/products` | Public | সাধারণ মানুষের জন্য উন্মুক্ত মার্কেটপ্লেস (চলমান ইনভেস্টমেন্ট ক্যাম্পেইনের তালিকা)। |
-| `GET` | `/api/products/:id` | Public | যেকোনো পণ্যের বিস্তারিত বিবরণ ও লাভ-মেয়াদের শর্তাবলী। |
-| `POST` | `/api/products/:id/invest` | USER | পণ্যটিতে টাকা ইনভেস্ট করা (ওয়ালেট থেকে টাকা এসক্রোতে স্থানান্তরিত হয়)। |
+| `GET` | `/api/legacy/products` | Public | সাধারণ মানুষের জন্য উন্মুক্ত মার্কেটপ্লেস (চলমান ইনভেস্টমেন্ট ক্যাম্পেইনের তালিকা)। |
+| `GET` | `/api/legacy/products/:id` | Public | যেকোনো পণ্যের বিস্তারিত বিবরণ ও লাভ-মেয়াদের শর্তাবলী। |
+| `POST` | `/api/legacy/products/:id/invest` | USER | পণ্যটিতে টাকা ইনভেস্ট করা (ওয়ালেট থেকে টাকা এসক্রোতে স্থানান্তরিত হয়)। |
 
 ---
 
@@ -131,10 +134,10 @@
 
 | মেথড | এন্ডপয়েন্ট | পারমিশন | কাজের বিবরণ |
 |---|---|---|---|
-| `GET` | `/api/investments` | USER | ইউজারের করা সব সক্রিয় ও সম্পন্ন ইনভেস্টমেন্টের তালিকা। |
-| `GET` | `/api/investments/:id` | USER | নির্দিষ্ট ইনভেস্টমেন্ট চুক্তির বিস্তারিত বিবরণ। |
-| `GET` | `/api/investments/:id/schedule` | USER | প্রতিদিন কত লাভ জমছে এবং কোন দিন কত পাওয়া যাবে তার দিনভিত্তিক সিডিউল। |
-| `GET` | `/api/portfolio/summary` | USER | ইউজারের সম্পূর্ণ সম্পদ চিত্র (Hold Accrued, Projected Total, Lifetime Return)। |
+| `GET` | `/api/legacy/investments` | USER | ইউজারের করা সব সক্রিয় ও সম্পন্ন ইনভেস্টমেন্টের তালিকা। |
+| `GET` | `/api/legacy/investments/:id` | USER | নির্দিষ্ট ইনভেস্টমেন্ট চুক্তির বিস্তারিত বিবরণ। |
+| `GET` | `/api/legacy/investments/:id/schedule` | USER | প্রতিদিন কত লাভ জমছে এবং কোন দিন কত পাওয়া যাবে তার দিনভিত্তিক সিডিউল। |
+| `GET` | `/api/legacy/portfolio/summary` | USER | ইউজারের সম্পূর্ণ সম্পদ চিত্র (Hold Accrued, Projected Total, Lifetime Return)। |
 
 ---
 
@@ -238,6 +241,65 @@
 | `GET` | `/api/admin/demo/clock` | ADMIN | বর্তমান ডেমো বিজনেস ক্লক ও অফসেট দেখা। |
 | `POST` | `/api/admin/demo/advance-time` | ADMIN | ডেমো টাইম ফাস্ট-ফরওয়ার্ড করা (৭ দিন এগিয়ে সাথে সাথে পেআউট টেস্ট করা)। |
 | `POST` | `/api/admin/demo/reset-time` | ADMIN | ডেমো ঘড়ি রিয়েল টাইমে রিসেট করা। |
+
+---
+
+## ১৯. Investor - Invest ও Portfolio (USD)
+
+| মেথড | এন্ডপয়েন্ট | পারমিশন | কাজের বিবরণ |
+|---|---|---|---|
+| `GET` | `/api/products/:slug/estimate` | USER | Invest করার আগে ভালো, প্রত্যাশিত ও খারাপ তিনটি ফলাফল (ফি বাদে)। |
+| `POST` | `/api/investments` | USER | নতুন ইনভেস্টমেন্ট (Approved KYC ও Idempotency-Key লাগে)। |
+| `POST` | `/api/investments/:id/cancel` | USER | ১৫ মিনিটের মধ্যে ফি ছাড়া বাতিল, পুরো টাকা ফেরত। |
+| `PATCH` | `/api/investments/:id` | USER | Auto-renew চালু বা বন্ধ করা। |
+| `GET` | `/api/portfolio/summary` | USER | এখন ইনভেস্ট করা টাকা, বর্তমান মূল্য ও সর্বমোট লাভ (USD cents)। |
+| `GET` | `/api/investments?status=` | USER | Active, completed বা cancelled তালিকা। |
+| `GET` | `/api/investments/:id` | USER | একটি ইনভেস্টমেন্টের বিস্তারিত। |
+| `GET` | `/api/investments/:id/events` | USER | ইনভেস্টমেন্টের টাইমলাইন। |
+| `GET` | `/api/admin/payouts/stuck` | ADMIN | ২ ঘণ্টার বেশি আটকে থাকা পেআউট ও কারণ। |
+| `POST` | `/api/admin/investments/:id/payout` | ADMIN | আটকে থাকা পেআউট হাতে চালানো (dryRun দিয়ে প্রিভিউ)। |
+| `POST` | `/api/admin/investments/:id/cancel` | ADMIN | যেকোনো সময় active ইনভেস্টমেন্ট বাতিল। |
+| `POST` | `/api/admin/investments/:id/adjust` | ADMIN | পেআউট হওয়া ইনভেস্টমেন্ট সংশোধন (payout_adjustment)। |
+| `POST` | `/api/admin/products/:id/sales/:period/release` | ADMIN | Flag করা sales period ছেড়ে দেওয়া। |
+| `POST` | `/api/admin/test/investments/:id/mature` | ADMIN | শুধু টেস্ট: টাইমার এখনই শেষ করা। |
+| `POST` | `/api/admin/test/investments/:id/pay-out-now` | ADMIN | শুধু টেস্ট: এখনই পেআউট। |
+
+---
+
+## ২০. Investor - Notification ও Account Security
+
+| মেথড | এন্ডপয়েন্ট | পারমিশন | কাজের বিবরণ |
+|---|---|---|---|
+| `GET` | `/api/notifications` | USER | নোটিফিকেশন তালিকা (নতুন আগে)। |
+| `POST` | `/api/notifications/read` | USER | নোটিফিকেশন পড়া হিসেবে চিহ্নিত করা। |
+| `GET` | `/api/me/notification-settings` | USER | কোন ইমেইল চান তার সেটিং। |
+| `PUT` | `/api/me/notification-settings` | USER | ইমেইল সেটিং সংরক্ষণ। |
+| `GET` | `/api/statements` | USER | মাসিক ও বার্ষিক স্টেটমেন্টের তালিকা। |
+| `GET` | `/api/statements/:id/download` | USER | ৫ মিনিটের সাইন করা PDF লিংক। |
+| `GET` | `/api/me/devices` | Authenticated | লগইন থাকা ডিভাইসের তালিকা। |
+| `DELETE` | `/api/me/devices/:id` | Authenticated | অন্য ডিভাইস সাইন আউট করা। |
+| `POST` | `/api/me/2fa/setup` | Authenticated | টু-স্টেপ চালু করার SMS কোড। |
+| `POST` | `/api/me/2fa/disable` | Authenticated | টু-স্টেপ বন্ধ করার SMS কোড। |
+| `POST` | `/api/me/2fa/confirm` | Authenticated | কোড দিয়ে টু-স্টেপ নিশ্চিত করা। |
+| `PUT` | `/api/me/password` | Authenticated | পাসওয়ার্ড পরিবর্তন (অন্য সব সেশন বন্ধ হয়)। |
+| `POST` | `/api/auth/login/2fa` | Public | টু-স্টেপ সাইন-ইনের কোড। |
+| `POST` | `/api/admin/products/:id/updates` | ADMIN | কোম্পানির আপডেট পোস্ট ও নোটিফিকেশন পাঠানো। |
+
+---
+
+## ২১. Demo mode, পাসওয়ার্ড রিসেট ও Admin মেসেজ
+
+| মেথড | এন্ডপয়েন্ট | পারমিশন | কাজের বিবরণ |
+|---|---|---|---|
+| `POST` | `/api/auth/password/forgot` | Public | মোবাইলে পাসওয়ার্ড রিসেট কোড পাঠানো। |
+| `POST` | `/api/auth/password/reset` | Public | কোড দিয়ে নতুন পাসওয়ার্ড সেট করা। |
+| `POST` | `/api/admin/test/networks/open` | ADMIN | শুধু টেস্ট: সব কয়েন ও নেটওয়ার্ক খোলা। |
+| `POST` | `/api/admin/test/investors/:id/fake-deposit` | ADMIN | শুধু টেস্ট: নকল ডিপোজিট। |
+| `POST` | `/api/admin/test/withdrawals/:id/complete` | ADMIN | শুধু টেস্ট: অনুমোদিত উইথড্র শেষ করা। |
+| `POST` | `/api/admin/products/:id/campaign/pause` | ADMIN | ক্যাম্পেইন সাময়িক বন্ধ করা। |
+| `POST` | `/api/admin/products/:id/campaign/resume` | ADMIN | ক্যাম্পেইন আবার চালু করা। |
+| `GET` | `/api/admin/messages` | ADMIN | পাঠানো মেসেজের তালিকা। |
+| `POST` | `/api/admin/messages` | ADMIN | ইনভেস্টরদের মেসেজ পাঠানো। |
 
 ---
 

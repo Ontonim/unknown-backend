@@ -6,6 +6,8 @@
  *   DATABASE_URL=postgresql://postgres@localhost:5432/testdb npm run e2e:v1
  */
 import 'dotenv/config';
+// .env-er DEMO_OTP test-e na: test-er code gulo random hote hobe
+process.env.DEMO_OTP = '';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { randomInt } from 'node:crypto';

@@ -1,5 +1,5 @@
-/** Endpoint 9-11 */
-import { Router } from 'express';
+/** Endpoint 9-11 (/v1 ar /api, duto-tei: shudhu "ke login kora" alada) */
+import { Router, type Request, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../../lib/prisma';
 import { audit } from '../../../lib/audit';
@@ -7,13 +7,22 @@ import { cacheGetOrSet } from '../../../lib/cache';
 import { ApiError, notFoundError, parse, validationError } from '../core/errors';
 import { iso } from '../core/format';
 import { limit, noStore } from '../core/http';
-import { findSession, requireSession } from '../core/session';
 import { signedUrl } from '../core/storage';
 import { countryName, RISKS, SECTORS } from '../core/validators';
 import { DILIGENCE_STAGES } from '../config';
 import { catalog, type CatalogItem } from './catalog';
 
-export const opportunitiesRouter = Router();
+/** Data room kar jonno khule: /v1-e cookie session, /api-te Bearer token */
+export type ViewerAuth = {
+  /** Public detail page: login na thakle null */
+  find: (req: Request) => Promise<{ kycApproved: boolean } | null>;
+  /** Download route: login na thakle 401 */
+  required: RequestHandler;
+  /** `required`-er por */
+  current: (req: Request) => { id: string; kycApproved: boolean };
+  /** Detail response kon header onujayi alada */
+  vary: string;
+};
 
 const blankAsUndefined = (v: unknown) => (v === '' ? undefined : v);
 const query = <T extends z.ZodType>(s: T) => z.preprocess(blankAsUndefined, s);
@@ -55,7 +64,7 @@ function decodeCursor(raw: string, sort: Sort) {
 const after = (k: number, slug: string, c: { k: number; i: string }) => k > c.k || (k === c.k && slug > c.i);
 
 // 9. GET /opportunities
-opportunitiesRouter.get('/', async (req, res) => {
+async function listOpportunities(req: Request, res: Response) {
   const q = parse(listSchema, req.query);
   const all = await catalog();
 
@@ -95,7 +104,7 @@ opportunitiesRouter.get('/', async (req, res) => {
 
   res.set('Cache-Control', 'public, max-age=5');
   res.json({ summary, data: page.map((r) => r.item.card), nextCursor });
-});
+}
 
 async function findPublished(slug: string): Promise<CatalogItem> {
   const item = (await catalog()).find((i) => i.card.slug === slug);
@@ -133,27 +142,38 @@ async function loadDetail(id: string) {
   };
 }
 
-// 10. GET /opportunities/{slug}  (public; document unlock = KYC approved)
-opportunitiesRouter.get('/:slug', async (req, res) => {
-  const item = await findPublished(String(req.params.slug));
-  const [{ data: detail }, session] = await Promise.all([
-    cacheGetOrSet(`vs:opp:${item.id}`, 30, () => loadDetail(item.id)),
-    findSession(req),
-  ]);
-  const locked = session?.user.kycStatus !== 'approved';
-  // User onujayi alada, tai shared cache-e rakha jabe na
-  res.set({ 'Cache-Control': 'private, no-cache', Vary: 'Origin, Cookie' });
-  res.json({ ...item.card, ...detail, documents: detail.documents.map((d) => ({ ...d, locked })) });
-});
+export function createOpportunitiesRouter(auth: ViewerAuth): Router {
+  const router = Router();
+  const downloadLimit = limit('download', 60, 600, (req) => auth.current(req).id);
 
-const downloadLimit = limit('download', 60, 600, (req) => req.vs!.user.id);
+  router.get('/', listOpportunities);
 
-// 11. GET /opportunities/{slug}/documents/{documentId}
-opportunitiesRouter.get('/:slug/documents/:documentId', noStore, requireSession, downloadLimit, async (req, res) => {
-  const user = req.vs!.user;
-  if (user.kycStatus !== 'approved') {
-    throw new ApiError(403, 'kyc_required', 'Complete your identity check to open the data room.');
-  }
+  // 10. GET /opportunities/{slug}  (public; document unlock = KYC approved)
+  router.get('/:slug', async (req, res) => {
+    const item = await findPublished(String(req.params.slug));
+    const [{ data: detail }, viewer] = await Promise.all([
+      cacheGetOrSet(`vs:opp:${item.id}`, 30, () => loadDetail(item.id)),
+      auth.find(req),
+    ]);
+    const locked = !viewer?.kycApproved;
+    // User onujayi alada, tai shared cache-e rakha jabe na
+    res.set({ 'Cache-Control': 'private, no-cache', Vary: auth.vary });
+    res.json({ ...item.card, ...detail, documents: detail.documents.map((d) => ({ ...d, locked })) });
+  });
+
+  // 11. GET /opportunities/{slug}/documents/{documentId}
+  router.get('/:slug/documents/:documentId', noStore, auth.required, downloadLimit, async (req, res) => {
+    const viewer = auth.current(req);
+    if (!viewer.kycApproved) {
+      throw new ApiError(403, 'kyc_required', 'Complete your identity check to open the data room.');
+    }
+    await sendDocumentLink(req, res, viewer.id);
+  });
+
+  return router;
+}
+
+async function sendDocumentLink(req: Request, res: Response, viewerId: string) {
   const item = await findPublished(String(req.params.slug));
   const doc = await prisma.vDocument.findFirst({
     where: { id: String(req.params.documentId), opportunityId: item.id },
@@ -163,7 +183,7 @@ opportunitiesRouter.get('/:slug/documents/:documentId', noStore, requireSession,
   const link = signedUrl(doc.storageKey, `${doc.title.replace(/[^\p{L}\p{N} ._-]/gu, '')}.${doc.type}`);
   // Audit trail: ke, kon document, kokhon
   await audit(prisma, {
-    actorId: user.id,
+    actorId: viewerId,
     action: 'VESTORA_DOCUMENT_ACCESS',
     entity: 'VDocument',
     entityId: doc.id,
@@ -171,4 +191,4 @@ opportunitiesRouter.get('/:slug/documents/:documentId', noStore, requireSession,
     ip: req.ip,
   });
   res.json({ url: link.url, expiresAt: iso(link.expiresAt) });
-});
+}
