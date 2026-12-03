@@ -71,7 +71,7 @@ export function buildOpenApi(serverUrl: string) {
         '|---|---|---|',
         '| `USER` | Public register | Normal user |',
         '| `COMPANY` | Public register (`role: "COMPANY"`) | Company account |',
-        '| `MODERATOR` | Shudhu ADMIN banay (`POST /api/admin/staff`) | User list dekhte pare |',
+        '| `MODERATOR` | Shudhu ADMIN banay (`POST /api/legacy/admin/staff`) | User list dekhte pare |',
         '| `ADMIN` | Prothom admin: `npm run admin:create`, pore ADMIN banay | Shob kichu, staff banano, suspend |',
         '',
         '## Registration flow',
@@ -287,7 +287,7 @@ export function buildOpenApi(serverUrl: string) {
       },
 
       /* -------------------------------- Admin -------------------------------- */
-      '/api/admin/users': {
+      '/api/legacy/admin/users': {
         get: {
           tags: ['Admin'],
           operationId: 'adminListUsers',
@@ -308,7 +308,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/stats': {
+      '/api/legacy/admin/stats': {
         get: {
           tags: ['Admin'],
           operationId: 'adminStats',
@@ -328,7 +328,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/staff': {
+      '/api/legacy/admin/staff': {
         post: {
           tags: ['Admin'],
           operationId: 'adminCreateStaff',
@@ -343,7 +343,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/users/{id}/status': {
+      '/api/legacy/admin/users/{id}/status': {
         patch: {
           tags: ['Admin'],
           operationId: 'adminSetUserStatus',
@@ -360,7 +360,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/users/{id}': {
+      '/api/legacy/admin/users/{id}': {
         get: {
           tags: ['Admin'],
           operationId: 'adminGetUserDetails',
@@ -408,7 +408,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/users/{id}/reset-password': {
+      '/api/legacy/admin/users/{id}/reset-password': {
         post: {
           tags: ['Admin'],
           operationId: 'adminResetUserPassword',
@@ -446,7 +446,7 @@ export function buildOpenApi(serverUrl: string) {
           },
         },
       },
-      '/api/admin/users/{id}/adjust-balance': {
+      '/api/legacy/admin/users/{id}/adjust-balance': {
         post: {
           tags: ['Admin'],
           operationId: 'adminAdjustUserBalance',

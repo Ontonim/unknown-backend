@@ -98,6 +98,10 @@ adminProductsRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
   const adminId = req.auth!.id;
 
   const p = await load(id);
+  // Ei status gulo taka shorae: nijer route diye-i korte hobe
+  if (b.status !== undefined && b.status !== p.status && ['CANCELLED', 'SETTLED', 'REJECTED'].includes(b.status)) {
+    throw new AppError(409, 'INVALID_STATE', 'Use the cancel, reject or settle action: this status moves money.');
+  }
 
   const data: Prisma.ProductUpdateInput = {};
   if (b.title !== undefined) data.title = b.title;
@@ -393,8 +397,9 @@ adminProductsRouter.post('/:id/settle-investments-early', requireRole('ADMIN'), 
 
   await prisma.$transaction(async (tx) => {
     for (const item of payouts) {
-      await tx.investment.update({
-        where: { id: item.inv.id },
+      // Claim: onno request/scheduler agei pay kore thakle puro batch rollback (double payout na)
+      const claimed = await tx.investment.updateMany({
+        where: { id: item.inv.id, status: 'ACTIVE' },
         data: {
           status: 'PAID',
           paidAt: now,
@@ -402,6 +407,7 @@ adminProductsRouter.post('/:id/settle-investments-early', requireRole('ADMIN'), 
           profitAmount: item.profitAmount,
         },
       });
+      if (claimed.count !== 1) throw new AppError(409, 'INVALID_STATE', 'Investments changed while settling. Try again.');
 
       await moveFunds(tx, {
         userId: item.inv.userId,

@@ -7,9 +7,9 @@ const ISSUER = 'backend-api';
 /** `sid`: sign-in session (device list ar sign out-er jonno) */
 export type AccessPayload = { sub: string; role: string; sid?: string };
 
-export function signAccessToken(userId: string, role: string, sid: string): string {
+export function signAccessToken(userId: string, role: string, sid: string, ttlSec = env.ACCESS_TOKEN_TTL_SEC): string {
   return jwt.sign({ sub: userId, role, sid } satisfies AccessPayload, env.JWT_ACCESS_SECRET, {
-    expiresIn: env.ACCESS_TOKEN_TTL_SEC,
+    expiresIn: ttlSec,
     issuer: ISSUER,
     algorithm: 'HS256',
   });

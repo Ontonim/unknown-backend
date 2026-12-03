@@ -19,6 +19,8 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { accountChecks } from './e2e-account';
+import { adminChecks } from './e2e-admin';
+import { staffSession } from './staff-session';
 import { demoChecks } from './e2e-demo';
 import { investChecks } from './e2e-invest';
 
@@ -93,6 +95,7 @@ async function main() {
         'content-type': 'application/json',
         'x-forwarded-for': opts.ip ?? newIp(),
         ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
+        ...(path.startsWith('/api/admin/') ? { 'step-up-token': 'test-step-up' } : {}),
         ...opts.headers,
       },
       body,
@@ -409,11 +412,11 @@ async function main() {
   const other = await signUp();
   await expect(200, null, 'GET', '/api/notifications/unread-count', { token: st }).then((r) => assert.deepEqual(r.body, { count: 0 }));
   const first_ = await notify(prisma, { userId: shellId, type: 'platform_message', title: 'x'.repeat(90), body: 'y'.repeat(200), link: { kind: 'product', id: 'bad id!' } });
-  assert.deepEqual([first_.title.length, first_.body.length, first_.linkKind, first_.linkId], [60, 140, 'none', null]);
+  assert.deepEqual([first_!.title.length, first_!.body.length, first_!.linkKind, first_!.linkId], [60, 140, 'none', null]);
   await notify(prisma, { userId: shellId, type: 'platform_message', title: 'Two' });
   assert.deepEqual((await expect(200, null, 'GET', '/api/notifications/unread-count', { token: st })).body, { count: 2 });
   assert.deepEqual((await expect(200, null, 'GET', '/api/notifications/unread-count', { token: other.tokens.accessToken })).body, { count: 0 });
-  await prisma.notification.update({ where: { id: first_.id }, data: { readAt: new Date() } });
+  await prisma.notification.update({ where: { id: first_!.id }, data: { readAt: new Date() } });
   assert.deepEqual((await expect(200, null, 'GET', '/api/notifications/unread-count', { token: st })).body, { count: 1 });
   log('17: unread count (nijer, read bad)');
 
@@ -529,10 +532,10 @@ async function main() {
       passwordHash: await hashPassword(password), role: 'ADMIN', status: 'ACTIVE', mobileVerifiedAt: new Date(),
     },
   });
-  const admin = (await expect(200, null, 'POST', '/api/auth/login', { body: { username: adminName, password } })).body.accessToken as string;
-  await expect(401, 'UNAUTHORIZED', 'GET', '/api/admin/kyc');
-  await expect(403, 'FORBIDDEN', 'GET', '/api/admin/kyc', { token: kt });
-  await expect(403, 'FORBIDDEN', 'POST', `/api/admin/kyc/${kid}/approve`, { token: kt });
+  const { token: admin } = await staffSession(prisma, { name: adminName }); // admin app-er nijer session
+  await expect(401, 'unauthenticated', 'GET', '/api/admin/kyc');
+  await expect(401, 'unauthenticated', 'GET', '/api/admin/kyc', { token: kt });
+  await expect(401, 'unauthenticated', 'POST', `/api/admin/kyc/${kid}/approve`, { token: kt });
   const queue = await expect(200, null, 'GET', '/api/admin/kyc?limit=100', { token: admin });
   keys(queue.body, 'data nextCursor total');
   assert.ok(queue.body.total >= 1);
@@ -795,7 +798,7 @@ async function main() {
   keys(options, 'currency options');
   assert.equal(options.options.length, 6);
   keys(options.options[0], 'asset network depositsOpen withdrawalsOpen minDepositCents minWithdrawalCents networkFeeCents confirmationsRequired typicalMinutes');
-  await expect(403, 'FORBIDDEN', 'PUT', '/api/admin/settings/networks/USDT/BEP20', { token: rt, body: { reason: 'x', depositsOpen: false } });
+  await expect(401, 'unauthenticated', 'PUT', '/api/admin/settings/networks/USDT/BEP20', { token: rt, body: { reason: 'x', depositsOpen: false } });
   const noWhy = await expect(422, 'validation_failed', 'PUT', '/api/admin/settings/networks/USDC/BEP20', { token: admin, body: { depositsOpen: false } });
   assert.ok(noWhy.body.error.fields.reason);
   await expect(422, 'validation_failed', 'PUT', '/api/admin/settings/networks/USDC/BEP20', { token: admin, body: { reason: 'low', minDepositCents: 1000 } });
@@ -992,8 +995,8 @@ async function main() {
   assert.equal(await avail(), before);
   log('hold chere dewa (meyad, 5 bhul), parallel withdraw balance chharay na');
 
-  const base = '/api/admin/crypto/withdrawals';
-  await expect(403, 'FORBIDDEN', 'GET', base, { token: rt });
+  const base = '/api/admin/withdrawals';
+  await expect(401, 'unauthenticated', 'GET', base, { token: rt });
   const wq = await get(`${base}?limit=100`, admin);
   keys(wq, 'data nextCursor total');
   const row = wq.data.find((x: Json) => x.id === wd.body.id);
@@ -1105,6 +1108,7 @@ async function main() {
   await investChecks({ call, expect, approvedInvestor, admin, plainToken: pt });
   await accountChecks({ base: main_.base, call, expect, signUp, admin });
   await demoChecks({ call, expect, signUp, approvedInvestor, newPerson, admin });
+  await adminChecks({ base: main_.base, call, expect, approvedInvestor });
 
   console.log('\n  ALL /api CHECKS PASSED\n');
   main_.server.close();

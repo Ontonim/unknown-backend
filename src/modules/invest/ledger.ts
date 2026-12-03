@@ -7,6 +7,9 @@ import type { Prisma } from '@prisma/client';
 export const AVAILABLE = 'investor_available';
 export const RESERVE = 'reserve_fund';
 export const REVENUE = 'platform_revenue';
+export const PENDING = 'investor_pending';
+export const OUTSIDE = 'outside';
+export const companyAccount = (companyId: string) => `company:${companyId}`;
 export const poolAccount = (productId: string) => `product_pool:${productId}`;
 
 export type LedgerType =
@@ -18,7 +21,15 @@ export type LedgerType =
   | 'transaction_fee'
   | 'low_risk_protection'
   | 'settlement'
-  | 'not_recovered';
+  | 'not_recovered'
+  | 'deposit'
+  | 'deposit_reversal'
+  | 'withdrawal_hold'
+  | 'withdrawal_sent'
+  | 'withdrawal_release'
+  | 'withdrawal_fee'
+  | 'network_fee'
+  | 'adjustment';
 
 type Entry = {
   type: LedgerType;
@@ -29,7 +40,7 @@ type Entry = {
   memoCents?: bigint;
   note?: string;
 };
-type About = { userId: string; investmentId: string; productId: string; at: Date; actorId?: string | null };
+type About = { userId?: string; investmentId?: string; productId?: string; at?: Date; actorId?: string | null; reference?: string };
 
 /** 0 poriman-er entry bad, jodi na memo thake */
 export async function post(tx: Prisma.TransactionClient, about: About, entries: Entry[]) {

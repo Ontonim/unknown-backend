@@ -11,6 +11,9 @@ export type ErrorExtra = {
   fields?: Record<string, string>;
   attemptsLeft?: number;
   retryAfterSeconds?: number;
+  /** request_pending: khola request-er id */
+  id?: string;
+  availableCents?: number;
 };
 
 export class ApiError extends Error {

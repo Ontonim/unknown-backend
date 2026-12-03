@@ -132,7 +132,7 @@ export async function demoChecks({ call, expect, signUp, approvedInvestor, newPe
   await expect(200, null, 'POST', '/api/admin/test/networks/open', { token: admin });
   const depositUrl = `/api/admin/test/investors/${rich.id}/fake-deposit`;
   const coins = { asset: 'USDT', network: 'BEP20', amountCents: 50_000 };
-  await expect(403, 'FORBIDDEN', 'POST', depositUrl, { token: rich.token, body: coins });
+  await expect(401, 'unauthenticated', 'POST', depositUrl, { token: rich.token, body: coins });
   await expect(404, 'not_found', 'POST', '/api/admin/test/investors/nobody/fake-deposit', { token: admin, body: coins });
   await expect(422, 'validation_failed', 'POST', depositUrl, { token: admin, body: { ...coins, amountCents: 1.5 } });
   const made = await expect(201, null, 'POST', depositUrl, { token: admin, body: coins });
@@ -155,7 +155,7 @@ export async function demoChecks({ call, expect, signUp, approvedInvestor, newPe
   };
   testProviderHooks.send = undefined;
   const finish = (id: string, body: object = {}) => call('POST', `/api/admin/test/withdrawals/${id}/complete`, { token: admin, body });
-  const approve = (id: string) => expect(200, null, 'POST', `/api/admin/crypto/withdrawals/${id}/approve`, { token: admin, body: {}, headers: withKey() });
+  const approve = (id: string) => expect(200, null, 'POST', `/api/admin/withdrawals/${id}/approve`, { token: admin, body: {}, headers: withKey() });
   const paid = await withdraw();
   assert.equal((await finish(paid)).body.error.code, 'not_approved');
   await approve(paid);
@@ -195,8 +195,8 @@ export async function demoChecks({ call, expect, signUp, approvedInvestor, newPe
   const watcher = await person();
   await expect(204, null, 'PUT', `/api/watchlist/${product.slug}`, { token: watcher.token });
   const campaign = (action: 'pause' | 'resume', token = admin, body: object = { reason: 'Factory repair.' }) =>
-    call('POST', `/api/admin/products/${product.slug}/campaign/${action}`, { token, body });
-  assert.equal((await campaign('pause', watcher.token)).status, 403);
+    call('POST', `/api/company/products/${product.slug}/campaign/${action}`, { token, body, headers: { 'act-as-company': product.companyId } });
+  assert.equal((await campaign('pause', watcher.token)).status, 401);
   assert.equal((await campaign('pause', admin, {})).status, 422);
   assert.equal((await campaign('resume')).body.error.code, 'invalid_campaign_status');
   assert.equal((await campaign('pause')).body.campaign.status, 'paused');
@@ -216,7 +216,7 @@ export async function demoChecks({ call, expect, signUp, approvedInvestor, newPe
 
   const message = { audience: { type: 'product_watchers', productId: product.slug }, title: 'Factory update', body: 'The factory is open again.', link: { kind: 'product', id: product.slug } };
   const post = (body: object, headers: Record<string, string> = withKey(), token = admin) => call('POST', '/api/admin/messages', { token, body, headers });
-  assert.equal((await post(message, withKey(), watcher.token)).status, 403);
+  assert.equal((await post(message, withKey(), watcher.token)).status, 401);
   assert.deepEqual((await post({ ...message, dryRun: true })).body, { recipientCount: 1 });
   assert.equal((await post({ ...message, audience: { type: 'product_investors', productId: product.id }, dryRun: true })).body.recipientCount, 1);
   assert.equal((await post({ ...message, audience: { type: 'investors', investorIds: [watcher.id, rich.id, 'nobody'] }, dryRun: true })).body.recipientCount, 2);

@@ -6,6 +6,8 @@ import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
 import { authenticate, requireRole } from '../../middleware/auth';
 import { parse, validationError } from '../vestora/core/errors';
 import { toNotification, unreadCount } from './service';
+import { acting } from '../../lib/actAs';
+import { notWhileActing } from '../auth/actAs';
 
 export const notificationsRouter = Router();
 notificationsRouter.use(authenticate, requireRole('USER'));
@@ -41,6 +43,7 @@ const readBody = z.object({
 
 // 52. Age-i porha mark kora error na; onno karo id chupchap bad
 notificationsRouter.post('/read', async (req, res) => {
+  if (acting()) throw notWhileActing(); // investor unread hariye felto
   const body = parse(readBody, req.body);
   if (!body.ids === !body.all) throw validationError({ ids: WHICH });
   await prisma.notification.updateMany({

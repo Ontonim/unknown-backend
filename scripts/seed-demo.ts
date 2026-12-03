@@ -92,7 +92,7 @@ async function main() {
       await moveFunds(tx, { userId: companyUser.id, from: 'AVAILABLE', to: 'ESCROW', amount: reserve, type: 'RESERVE_LOCK', productId: p.id, refType: 'Product', refId: p.id, memo: 'Demo reserve', createdBy: admin.id });
     });
     console.log(`Created OPEN product "${PRODUCT_TITLE}": min 100, max 1200 per investment, 5% in 7 days, target 100,000.`);
-    console.log('Login as test_user and POST /api/products/{id}/invest. Admin: POST /api/admin/demo/advance-time {"days":7}.');
+    console.log('Login as test_user and POST /api/products/{id}/invest. Admin: POST /api/legacy/admin/demo/advance-time {"days":7}.');
   } finally {
     await prisma.$disconnect();
   }

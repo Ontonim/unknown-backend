@@ -1,11 +1,12 @@
 /**
  * Investor browse (doc 04), wallet (05), invest (06) ar portfolio (07) API, shathe choto admin route. openapi.ts eta merge kore.
  * Field-er shesh kotha website repo-r docs/backend-docs; ekhane "Test Request" korar moto choto reference.
- */
+ */import { staffGroups, staffTags } from './openapi.staff';
+
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
 type Param = [name: string, where: 'path' | 'query' | 'header', example?: string];
 /** [method, path, summary, errors, { auth, body, params }] */
-type Row = [Method, string, string, string, { public?: boolean; body?: unknown; params?: Param[] }?];
+export type Row = [Method, string, string, string, { public?: boolean; body?: unknown; params?: Param[] }?];
 
 const BROWSE = 'Investor: browse';
 const WALLET = 'Investor: wallet';
@@ -53,12 +54,12 @@ const wallet: Row[] = [
 ];
 
 const admin: Row[] = [
-  ['get', '/api/admin/crypto/withdrawals', 'A87. Review queue', '', { params: [['reviewStatus', 'query', 'awaiting_review'], cursor] }],
-  ['get', '/api/admin/crypto/withdrawals/{id}', 'A88. Review', '404', { params: [id] }],
-  ['post', '/api/admin/crypto/withdrawals/{id}/approve', 'A89. Approve ar pathao', '409 not_awaiting_review / investor_frozen / provider_not_configured', { params: [id, idem], body: { reason: 'Checked.' } }],
-  ['post', '/api/admin/crypto/withdrawals/{id}/reject', 'A91. Reject (reason investor dekhe)', '409, 422', { params: [id, idem], body: { reason: "We couldn't confirm this address belongs to you." } }],
-  ['post', '/api/admin/crypto/withdrawals/{id}/hold', 'A92. Hold', '409', { params: [id], body: { note: 'Checking.' } }],
-  ['post', '/api/admin/crypto/withdrawals/{id}/release-hold', 'A92. Hold chharo', '409', { params: [id] }],
+  ['get', '/api/admin/withdrawals', 'A87. Review queue', '', { params: [['reviewStatus', 'query', 'awaiting_review'], cursor] }],
+  ['get', '/api/admin/withdrawals/{id}', 'A88. Review', '404', { params: [id] }],
+  ['post', '/api/admin/withdrawals/{id}/approve', 'A89. Approve ar pathao', '409 not_awaiting_review / investor_frozen / provider_not_configured', { params: [id, idem], body: { reason: 'Checked.' } }],
+  ['post', '/api/admin/withdrawals/{id}/reject', 'A91. Reject (reason investor dekhe)', '409, 422', { params: [id, idem], body: { reason: "We couldn't confirm this address belongs to you." } }],
+  ['post', '/api/admin/withdrawals/{id}/hold', 'A92. Hold', '409', { params: [id], body: { note: 'Checking.' } }],
+  ['post', '/api/admin/withdrawals/{id}/release-hold', 'A92. Hold chharo', '409', { params: [id] }],
   ['get', '/api/admin/settings/networks', 'A94. Coin + network setting', ''],
   ['put', '/api/admin/settings/networks/{asset}/{network}', 'A95. Pair khola/bondho, fee, minimum', '422', {
     params: [['asset', 'path', 'USDT'], ['network', 'path', 'TRC20']],
@@ -112,7 +113,6 @@ const account: Row[] = [
   ['post', '/api/me/2fa/confirm', '57. Code confirm', '404 not_found, 422 invalid_otp / otp_expired', { body: { id: '…', code: '123456' } }],
   ['put', '/api/me/password', '58. Password bodol (204). Baki session bondho hoy', '422 wrong_password / VALIDATION', { body: { currentPassword: 'MyPass1234', newPassword: 'NewPass5678' } }],
   ['post', '/api/auth/login/2fa', '59. Two-step sign-in-er code', '410 challenge_expired, 422 invalid_otp / otp_expired, 429', { public: true, body: { challengeId: '…', code: '123456' } }],
-  ['post', '/api/admin/products/{id}/updates', 'A63. Company update post (investor + watcher notification) (ADMIN)', '404, 422', { params: [slug], body: { title: 'New shop in Chattogram', body: 'We opened a new shop this month.' } }],
 ];
 
 const DEMO = 'Demo ar admin (notun)';
@@ -123,8 +123,6 @@ const demo: Row[] = [
   ['post', '/api/admin/test/networks/open', 'Test: shob coin + network khola (ADMIN)', '404 (production), 409 provider_not_configured'],
   ['post', '/api/admin/test/investors/{id}/fake-deposit', 'A105. Test: nokol deposit, pending -> completed (ADMIN)', '404, 409, 422', { params: [id], body: { asset: 'USDT', network: 'BEP20', amountCents: 50000 } }],
   ['post', '/api/admin/test/withdrawals/{id}/complete', 'Test: approve kora withdraw shesh (completed / failed) (ADMIN)', '409 not_approved', { params: [id], body: { status: 'completed' } }],
-  ['post', '/api/admin/products/{id}/campaign/pause', 'A42. Campaign pause (ADMIN)', '409 invalid_campaign_status', { params: [slug], body: { reason: 'Factory repair.' } }],
-  ['post', '/api/admin/products/{id}/campaign/resume', 'A43. Resume, watcher-ra campaign_resumed (ADMIN)', '409 invalid_campaign_status / campaign_ended', { params: [slug], body: { reason: 'Factory is open.' } }],
   ['get', '/api/admin/messages', 'A111. Pathano message list (ADMIN)', '', { params: [cursor] }],
   ['post', '/api/admin/messages', 'A111. Investor-der message (dryRun = koyjon) (ADMIN)', '422', {
     params: [idem], body: { audience: { type: 'all' }, title: 'Factory update', body: 'The factory is open again.', link: { kind: 'none' }, dryRun: true },
@@ -132,17 +130,18 @@ const demo: Row[] = [
 ];
 
 export const marketTags = [
+  ...staffTags,
   { name: BROWSE, description: 'Endpoint 24-33 (company, product, watchlist, Home)' },
   { name: WALLET, description: 'Endpoint 34-43. USDT / USDC, taka USD cents' },
   { name: ADMIN, description: 'A87-A95 (admin docs draft). ADMIN role' },
   { name: INVEST, description: 'Endpoint 28, 44-50. Taka USD cents' },
   { name: PAYOUT, description: 'A54, A99-A104 (admin docs draft). ADMIN role' },
   { name: ACCOUNT, description: 'Endpoint 51-59' },
-  { name: DEMO, description: 'Password reset, test coin, campaign pause, message' },
+  { name: DEMO, description: 'Password reset, test coin, message' },
 ];
 
 export const marketPaths: Record<string, Record<string, unknown>> = {};
-for (const [tag, rows] of [[BROWSE, browse], [WALLET, wallet], [ADMIN, admin], [INVEST, invest], [PAYOUT, payoutAdmin], [ACCOUNT, account], [DEMO, demo]] as const) {
+for (const [tag, rows] of [[BROWSE, browse], [WALLET, wallet], [ADMIN, admin], [INVEST, invest], [PAYOUT, payoutAdmin], [ACCOUNT, account], [DEMO, demo], ...staffGroups] as const) {
   for (const [method, path, summary, errors, extra = {}] of rows) {
     (marketPaths[path] ??= {})[method] = {
       tags: [tag],

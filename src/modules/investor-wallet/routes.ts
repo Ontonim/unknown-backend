@@ -10,6 +10,7 @@ import { addAddress, confirmAddress, listAddresses, removeAddress } from './addr
 import { ASSETS, NETWORKS } from './chain';
 import { assertNotFrozen, depositsPaused, networkSetting, notMine, openState, toTransaction } from './core';
 import { processEvent } from './events';
+import { getEmergency } from '../../lib/settings';
 import { provider } from './provider';
 import { confirmWithdrawal, quoteWithdrawal, releaseExpired, requestWithdrawal } from './withdrawals';
 
@@ -65,12 +66,14 @@ wallet.get('/transactions/:id', ...investor, async (req, res) => {
 // 36
 wallet.get('/deposit-options', ...investor, async (_req, res) => {
   const rows = await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] });
+  const paused = await getEmergency();
   res.json({
     currency: CURRENCY,
     options: rows.map((s) => ({
       asset: s.asset,
       network: s.network,
-      ...openState(s),
+      depositsOpen: openState(s).depositsOpen && !paused.pauseDeposits,
+      withdrawalsOpen: openState(s).withdrawalsOpen && !paused.pauseWithdrawals,
       minDepositCents: centsToNumber(s.minDepositCents),
       minWithdrawalCents: centsToNumber(s.minWithdrawalCents),
       networkFeeCents: centsToNumber(s.networkFeeCents),
@@ -88,6 +91,7 @@ wallet.get('/deposit-address', ...investor, async (req, res) => {
     throw new ApiError(403, 'kyc_required', 'Complete your identity check to deposit.');
   }
   await assertNotFrozen(userId);
+  if ((await getEmergency()).pauseDeposits) throw depositsPaused();
   const setting = await networkSetting(q.asset, q.network);
   const active = provider();
   if (!setting || !active || !openState(setting).depositsOpen) throw depositsPaused();

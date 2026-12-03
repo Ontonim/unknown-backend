@@ -21,13 +21,8 @@ import { adminFinanceRouter } from './finance';
 import { adminProductsRouter } from '../products/admin';
 import { adminSettlementRouter, adminDemoRouter } from './demo';
 import { adminInvestmentsRouter } from '../investments/admin';
-import { adminKycRouter } from '../kyc/admin';
-import { adminCryptoWithdrawalsRouter, adminNetworksRouter } from '../investor-wallet/admin';
-import { adminPayoutsRouter, adminPlanInvestmentsRouter, adminSalesRouter, adminTestRouter } from '../invest/admin';
-import { adminMessagesRouter, adminUpdatesRouter } from '../notifications/admin';
-import { adminCampaignRouter } from '../browse/admin';
 
-export const adminRouter = Router();
+export const adminRouter = Router(); // /api/legacy/admin (purono BDT marketplace)
 
 // Ei router-er shob endpoint-e login lagbe
 adminRouter.use(authenticate);
@@ -41,17 +36,6 @@ adminRouter.use('/products', adminProductsRouter);
 adminRouter.use('/settlement', adminSettlementRouter);
 adminRouter.use('/demo', adminDemoRouter);
 adminRouter.use('/investments', adminInvestmentsRouter);
-adminRouter.use('/kyc', adminKycRouter);
-adminRouter.use('/crypto/withdrawals', adminCryptoWithdrawalsRouter);
-adminRouter.use('/settings/networks', adminNetworksRouter);
-// Investor investment (admin docs 07, A54). '/investments' ar '/products'-e purono BDT route-o ache, path alada
-adminRouter.use('/investments', adminPlanInvestmentsRouter);
-adminRouter.use('/payouts', adminPayoutsRouter);
-adminRouter.use('/products', adminSalesRouter);
-adminRouter.use('/products', adminUpdatesRouter); // company update + notification
-adminRouter.use('/products', adminCampaignRouter); // campaign pause, resume (A42, A43)
-adminRouter.use('/messages', adminMessagesRouter); // A111
-adminRouter.use('/test', adminTestRouter);
 
 const listQuery = z.object({
   role: roleSchema.optional(),
@@ -269,6 +253,9 @@ adminRouter.patch('/users/:id', requireRole('ADMIN'), async (req, res) => {
     include: { company: true },
   });
   if (!target) throw new AppError(404, 'NOT_FOUND', 'User not found');
+  if (target.role === 'ADMIN' && target.id !== req.auth!.id && req.body?.status === 'SUSPENDED') {
+    throw new AppError(403, 'FORBIDDEN', 'Admin account cannot be suspended');
+  }
 
   // Protection: Admin cannot remove their own ADMIN role
   if (target.id === adminId && body.role && body.role !== 'ADMIN') {

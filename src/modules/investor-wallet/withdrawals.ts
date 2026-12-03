@@ -15,7 +15,10 @@ import { prisma } from '../../lib/prisma';
 import { centsToNumber, percentOfCents } from '../../lib/cents';
 import { runIdempotent } from '../../lib/idempotency';
 import { logger } from '../../lib/logger';
-import { PAYOUT_FEE_PERCENT } from '../../lib/payout';
+import { clockNow } from '../../lib/clock';
+import { feesAt, getEmergency } from '../../lib/settings';
+import { acting } from '../../lib/actAs';
+import { AVAILABLE, OUTSIDE, PENDING, post, REVENUE } from '../invest/ledger';
 import { notify } from '../notifications/service';
 import { usd } from './chain';
 import type { CryptoProvider, SendResult } from './provider';
@@ -41,7 +44,6 @@ import {
   type Tx,
 } from './core';
 
-export const WITHDRAWAL_FEE_PERCENT = PAYOUT_FEE_PERCENT;
 export const QUOTE_TTL_MS = 15 * 60_000;
 /** Protita withdraw admin dekhe (decided): chain-er minute na, koyek ghonta */
 export const REVIEW_HOURS = 6;
@@ -51,6 +53,7 @@ const quoteExpired = () => new ApiError(409, 'quote_expired', 'The fees changed.
 /** 38 ar 39-er ek-i check; fee ar profit ongsho ekhaner. Transaction-er bhitore `db` = oi `tx` (pool atke na jay) */
 async function price(db: Tx, userId: string, amountCents: bigint, addressId: string) {
   await assertNotFrozen(userId, db);
+  if ((await getEmergency(db)).pauseWithdrawals) throw withdrawalsPaused();
   const address = await db.withdrawalAddress.findFirst({
     where: { id: addressId, userId, deletedAt: null, confirmedAt: { not: null } },
   });
@@ -62,7 +65,7 @@ async function price(db: Tx, userId: string, amountCents: bigint, addressId: str
   }
   const wallet = await db.investorWallet.findUnique({ where: { userId } });
   const profitPart = wallet && wallet.unwithdrawnProfitCents < amountCents ? wallet.unwithdrawnProfitCents : wallet ? amountCents : 0n;
-  const feeCents = percentOfCents(profitPart, WITHDRAWAL_FEE_PERCENT);
+  const feeCents = percentOfCents(profitPart, (await feesAt(await clockNow(), db)).withdrawalFeePercent);
   const networkFeeCents = setting.networkFeeCents;
   const minimum = (cents: bigint) => {
     const message = `The smallest withdrawal is ${usd(cents)}`;
@@ -152,8 +155,9 @@ export async function requestWithdrawal(req: Request, input: { amountCents: bigi
         codeExpiresAt,
       },
     });
+    await post(tx, { userId }, [{ type: 'withdrawal_hold', from: AVAILABLE, to: PENDING, amountCents: input.amountCents }]);
     sendCode = code;
-    return { status: 201, body: { id } };
+    return { status: 201, body: { id, ...(acting() ? { codeChannel: 'admin_authenticator' } : {}) } };
   });
   if (sendCode && !result.replayed) await textCode(userId, sendCode);
   return result;
@@ -167,6 +171,7 @@ async function refund(tx: Tx, w: CryptoWithdrawal) {
     unwithdrawnProfitCents: w.profitPartCents,
   });
   if (!ok) throw new Error(`withdrawal ${w.id}: pending balance is smaller than the held amount`);
+  await post(tx, { userId: w.userId, reference: w.reference }, [{ type: 'withdrawal_release', from: PENDING, to: AVAILABLE, amountCents: w.amountCents }]);
 }
 
 /** Code kokhono confirm na hole hold chere dey (scheduler ar balance porar age) */
@@ -189,6 +194,7 @@ async function expire(w: CryptoWithdrawal) {
 /** 40: code thik hole admin-er review-e jay ar history-te ashe */
 export async function confirmWithdrawal(userId: string, id: string, code: string) {
   await assertNotFrozen(userId);
+  if ((await getEmergency()).pauseWithdrawals) throw withdrawalsPaused();
   const w = await prisma.cryptoWithdrawal.findFirst({ where: { id, userId } });
   if (!w) throw notMine();
   const transaction = () =>
@@ -256,6 +262,13 @@ export async function finishWithdrawal(
     if (!(await adjustWallet(tx, w.userId, { pendingCents: -w.amountCents }))) {
       throw new Error(`withdrawal ${w.id}: pending balance is smaller than the held amount`);
     }
+    const fees = w.feeCents + w.networkFeeCents;
+    await post(tx, { userId: w.userId, reference: w.reference }, [
+      { type: 'withdrawal_sent', from: PENDING, to: OUTSIDE, amountCents: w.amountCents - fees },
+      { type: 'withdrawal_fee', from: PENDING, to: REVENUE, amountCents: w.feeCents },
+      { type: 'network_fee', from: PENDING, to: REVENUE, amountCents: w.networkFeeCents },
+      { type: 'network_fee', from: REVENUE, to: OUTSIDE, amountCents: w.networkFeeCents },
+    ]);
   } else {
     await refund(tx, w);
   }

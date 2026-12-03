@@ -165,7 +165,7 @@ export const moneyPaths = {
     },
   },
 
-  '/api/company/apply': {
+  '/api/legacy/company/apply': {
     post: {
       tags: ['Company'],
       operationId: 'applyCompany',
@@ -187,7 +187,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/company/me': {
+  '/api/legacy/company/me': {
     get: {
       tags: ['Company'],
       operationId: 'getMyCompany',
@@ -198,7 +198,7 @@ export const moneyPaths = {
   },
 
   /* -------------------------------- admin -------------------------------- */
-  '/api/admin/deposits': {
+  '/api/legacy/admin/deposits': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminListDeposits',
@@ -208,7 +208,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'List', content: json(paged('Deposit')) }, ...unauth },
     },
   },
-  '/api/admin/deposits/{id}/approve': {
+  '/api/legacy/admin/deposits/{id}/approve': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminApproveDeposit',
@@ -224,7 +224,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/admin/deposits/{id}/reject': {
+  '/api/legacy/admin/deposits/{id}/reject': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminRejectDeposit',
@@ -235,7 +235,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Rejected', content: json(ref('Deposit'), { ...sampleDeposit, status: 'REJECTED', rejectReason: 'Transaction ID not found' }) }, ...unauth },
     },
   },
-  '/api/admin/withdrawals': {
+  '/api/legacy/admin/withdrawals': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminListWithdrawals',
@@ -245,7 +245,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'List', content: json(paged('Withdrawal')) }, ...unauth },
     },
   },
-  '/api/admin/withdrawals/{id}/pay': {
+  '/api/legacy/admin/withdrawals/{id}/pay': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminPayWithdrawal',
@@ -257,7 +257,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Paid', content: json(ref('Withdrawal'), { ...sampleWithdraw, status: 'PAID', payoutTrxId: 'PAYOUT12345' }) }, '409': err('Ager-i review', 'ALREADY_REVIEWED', 'Cash-out request is already PAID'), ...unauth },
     },
   },
-  '/api/admin/withdrawals/{id}/reject': {
+  '/api/legacy/admin/withdrawals/{id}/reject': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminRejectWithdrawal',
@@ -268,7 +268,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Rejected', content: json(ref('Withdrawal'), { ...sampleWithdraw, status: 'REJECTED', rejectReason: 'Wrong account number' }) }, ...unauth },
     },
   },
-  '/api/admin/companies': {
+  '/api/legacy/admin/companies': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminListCompanies',
@@ -278,7 +278,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'List', content: json(paged('Company')) }, ...unauth },
     },
   },
-  '/api/admin/companies/{id}': {
+  '/api/legacy/admin/companies/{id}': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminGetCompany',
@@ -321,7 +321,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/admin/companies/{id}/reset-password': {
+  '/api/legacy/admin/companies/{id}/reset-password': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminResetCompanyPassword',
@@ -360,7 +360,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/admin/companies/{id}/adjust-balance': {
+  '/api/legacy/admin/companies/{id}/adjust-balance': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminAdjustCompanyBalance',
@@ -399,7 +399,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/admin/companies/{id}/approve': {
+  '/api/legacy/admin/companies/{id}/approve': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminApproveCompany',
@@ -409,7 +409,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Approved', content: json(ref('Company'), { ...sampleCompany, status: 'APPROVED' }) }, '409': err('PENDING na', 'INVALID_STATE', 'Company is APPROVED, cannot approved'), ...unauth },
     },
   },
-  '/api/admin/companies/{id}/reject': {
+  '/api/legacy/admin/companies/{id}/reject': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminRejectCompany',
@@ -420,7 +420,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Rejected', content: json(ref('Company'), { ...sampleCompany, status: 'REJECTED', rejectReason: 'Documents unclear' }) }, ...unauth },
     },
   },
-  '/api/admin/companies/{id}/suspend': {
+  '/api/legacy/admin/companies/{id}/suspend': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminSuspendCompany',
@@ -431,7 +431,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Suspended', content: json(ref('Company'), { ...sampleCompany, status: 'SUSPENDED' }) }, ...unauth },
     },
   },
-  '/api/admin/companies/{id}/reactivate': {
+  '/api/legacy/admin/companies/{id}/reactivate': {
     post: {
       tags: ['Admin Finance'],
       operationId: 'adminReactivateCompany',
@@ -441,7 +441,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Approved', content: json(ref('Company'), { ...sampleCompany, status: 'APPROVED' }) }, ...unauth },
     },
   },
-  '/api/admin/finance/summary': {
+  '/api/legacy/admin/finance/summary': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminFinanceSummary',
@@ -465,7 +465,7 @@ export const moneyPaths = {
       },
     },
   },
-  '/api/admin/finance/users/{id}/wallet': {
+  '/api/legacy/admin/finance/users/{id}/wallet': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminUserWallet',
@@ -475,7 +475,7 @@ export const moneyPaths = {
       responses: { '200': { description: 'Wallet + ledger' }, '404': err('Nai', 'NOT_FOUND', 'User not found'), ...unauth },
     },
   },
-  '/api/admin/finance/audit': {
+  '/api/legacy/admin/finance/audit': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminAuditLog',

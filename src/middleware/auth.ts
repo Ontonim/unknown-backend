@@ -5,6 +5,8 @@ import { cacheDel, cacheGetOrSet } from '../lib/cache';
 import { verifyAccessToken, type AccessPayload } from '../lib/tokens';
 import { sessionAlive, touchSession } from '../modules/auth/sessions';
 import { AppError } from './errors';
+import { actAsStore, type Acting } from '../lib/actAs';
+import { actingSession } from '../modules/auth/actAs';
 
 export type AuthUser = {
   id: string;
@@ -47,18 +49,22 @@ async function resolveUser(req: Request): Promise<AuthUser> {
   }
   const { sub, sid } = claims;
 
-  const { data: user } = await cacheGetOrSet<AuthUser | null>(authKey(sub), 30, () =>
-    prisma.user.findUnique({
-      where: { id: sub },
-      select: { id: true, publicId: true, username: true, role: true, status: true, kycStatus: true },
-    }),
-  );
+  // User ar session ek shathe pora hoy (cache miss-e ek round trip bache)
+  const [{ data: user }, alive] = await Promise.all([
+    cacheGetOrSet<AuthUser | null>(authKey(sub), 30, () =>
+      prisma.user.findUnique({
+        where: { id: sub },
+        select: { id: true, publicId: true, username: true, role: true, status: true, kycStatus: true },
+      }),
+    ),
+    sid ? sessionAlive(sid) : true,
+  ]);
   if (!user) throw ended();
   if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
   if (user.status !== 'ACTIVE') throw new AppError(403, 'OTP_REQUIRED', 'Confirm your phone number first.');
   // Sign out, password bodol ba device muchle ei token ar chole na. (sid chhara purono token 15 minute-e nijei shesh)
   if (sid) {
-    if (!(await sessionAlive(sid))) throw ended();
+    if (!alive) throw ended();
     await touchSession(sid);
   }
   return { ...user, sessionId: sid };
@@ -68,7 +74,9 @@ async function resolveUser(req: Request): Promise<AuthUser> {
 export const authenticate: RequestHandler = async (req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   req.auth = await resolveUser(req);
-  next();
+  const admin: Acting | null = await actingSession(req, res);
+  if (admin) actAsStore.run(admin, () => next());
+  else next();
 };
 
 /** Public route-e "login thakle ke": token na thakle ba bhul/purono hole null, error na. */

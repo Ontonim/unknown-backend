@@ -15,6 +15,8 @@ import { redeemCode, sendSecurityCode } from '../auth/codes';
 import { deviceName, endSessions } from '../auth/sessions';
 import { sendSecurityEmail } from '../notifications/email';
 import { notFoundError, parse, validationError } from '../vestora/core/errors';
+import { acting } from '../../lib/actAs';
+import { ACT_AS_PREFIX, notWhileActing } from '../auth/actAs';
 import { iso } from '../vestora/core/format';
 
 export const accountRouter = Router();
@@ -49,7 +51,7 @@ accountRouter.put('/notification-settings', ...investor, async (req, res) => {
 
 accountRouter.get('/devices', authenticate, async (req, res) => {
   const rows = await prisma.refreshToken.findMany({
-    where: { userId: req.auth!.id, revokedAt: null, expiresAt: { gt: new Date() } },
+    where: { userId: req.auth!.id, revokedAt: null, expiresAt: { gt: new Date() }, NOT: { sessionId: { startsWith: ACT_AS_PREFIX } } },
     orderBy: [{ lastActiveAt: 'desc' }, { id: 'desc' }],
     select: { sessionId: true, userAgent: true, lastActiveAt: true },
     take: 100,
@@ -81,7 +83,7 @@ accountRouter.delete('/devices/:id', authenticate, async (req, res) => {
 for (const [path, purpose] of [['/2fa/setup', 'tfa_enable'], ['/2fa/disable', 'tfa_disable']] as const) {
   accountRouter.post(path, authenticate, async (req, res) => {
     const user = await prisma.user.findUniqueOrThrow({ where: { id: req.auth!.id }, select: { id: true, mobile: true } });
-    res.json({ id: await sendSecurityCode(user, purpose) });
+    res.json({ id: await sendSecurityCode(user, purpose), ...(acting() ? { codeChannel: 'admin_authenticator' } : {}) });
   });
 }
 
@@ -135,6 +137,7 @@ const wrongPassword = () => {
 };
 
 accountRouter.put('/password', authenticate, passwordLimit, async (req, res) => {
+  if (acting()) throw notWhileActing();
   const body = parse(passwordBody, req.body);
   const userId = req.auth!.id;
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { passwordHash: true } });

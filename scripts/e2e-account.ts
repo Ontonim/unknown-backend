@@ -62,7 +62,7 @@ export async function accountChecks({ base, call, expect, signUp, admin }: Accou
   /** Protita alada second-e, jate order nishchit */
   const at = async (second: number, n: Parameters<typeof notify>[1]) => {
     const row = await notify(prisma, n);
-    await prisma.notification.update({ where: { id: row.id }, data: { createdAt: new Date(Date.now() - 100_000 + second * 1000) } });
+    await prisma.notification.update({ where: { id: row!.id }, data: { createdAt: new Date(Date.now() - 100_000 + second * 1000) } });
   };
   for (let i = 1; i <= 25; i++) {
     await at(i, { userId: rima.id, type: 'payout', title: `Payout ${i}`, body: 'Profit $1.00, fee $0.02.', link: { kind: 'investment', id: `inv_${i}` } });
@@ -105,7 +105,7 @@ export async function accountChecks({ base, call, expect, signUp, admin }: Accou
   await Promise.all([1, 2, 3].map(() => expect(200, null, 'PUT', settingsUrl, { token: other.token, body: mine })));
   assert.deepEqual(await get(settingsUrl, rima.token), mine);
   await expect(422, 'validation_failed', 'PUT', settingsUrl, { token: rima.token, body: { email: { wallet: true } } });
-  await expect(403, 'FORBIDDEN', 'GET', settingsUrl, { token: admin });
+  await expect(401, 'TOKEN_INVALID', 'GET', settingsUrl, { token: admin }); // staff token investor API-te chole na
   log('53: shuru-te shob on, PUT save thake');
 
   console.log('\nPhase 8: security (endpoint 56-59)');
@@ -290,14 +290,15 @@ export async function accountChecks({ base, call, expect, signUp, admin }: Accou
   assert.deepEqual(await typed(holder.id, 'closing_soon'), [], 'running investment thakle na');
   log('closing_soon: 24 ghontar moddhe, live, watcher, investment nai, ekbar-i');
 
-  const post = (body: object, token = admin, slug = soon.slug) => call('POST', `/api/admin/products/${slug}/updates`, { token, body });
+  const post = (body: object, token = admin, slug = soon.slug) =>
+    call('POST', `/api/company/products/${slug}/updates`, { token, body, headers: { 'act-as-company': soon.companyId } });
   const news = { title: 'New shop in Chattogram opens with a longer title than usual here', body: 'We opened a new shop this month.\nSales started well and we will report weekly. '.repeat(3) };
-  assert.equal((await post(news, watcher.token)).status, 403);
+  assert.equal((await post(news, watcher.token)).status, 401);
   assert.ok((await post({ title: 'ok title', body: '<b>bold</b> text here' })).body.error.fields.body);
   assert.ok((await post({ title: 'a', body: news.body })).body.error.fields.title);
   assert.equal((await post(news, admin, 'nope')).status, 404);
   const posted = await post(news);
-  assert.deepEqual([posted.status, posted.body.notified], [201, 2], JSON.stringify(posted.body));
+  assert.equal(posted.status, 201, JSON.stringify(posted.body));
   for (const userId of [watcher.id, holder.id]) {
     const got = await typed(userId, 'company_update');
     assert.deepEqual([got.length, got[0]!.linkId], [1, soon.slug]);

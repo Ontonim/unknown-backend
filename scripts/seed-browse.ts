@@ -1,15 +1,17 @@
 /**
- * Investor website-er DEMO company, product, campaign ar 95 diner sales data. SHUDHU local database-e.
+ * Investor website-er DEMO company, product, campaign ar 95 diner sales data.
  *
  *   DATABASE_URL=postgresql://postgres@localhost:5432/testdb npm run browse:seed
+ *   npm run browse:seed -- --allow-remote     # jene-shune remote (demo/test) database-e
  *
  * Banano data: pool ar investor songkha-r pichone kono asol investment nai. Asol site-e kokhono chalaio na.
  */
 import 'dotenv/config';
 
 const dbUrl = process.env.DATABASE_URL ?? '';
-if (!dbUrl || /supabase|pooler|amazonaws|neon\.tech/i.test(dbUrl) || !/localhost|127\.0\.0\.1/.test(dbUrl)) {
-  console.error('Refusing to run: DATABASE_URL must point to a LOCAL database (localhost). Eta banano demo data.');
+const local = /@(localhost|127\.0\.0\.1)[:/]/.test(dbUrl);
+if (!dbUrl || (!local && !process.argv.includes('--allow-remote'))) {
+  console.error('DATABASE_URL localhost na. Eta banano demo data; jene-shune remote (demo/test) database-e chalate: --allow-remote');
   process.exit(1);
 }
 

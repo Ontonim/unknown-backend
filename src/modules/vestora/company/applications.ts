@@ -1,12 +1,13 @@
 /** Endpoint 15: company application */
 import { Router } from 'express';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import { env } from '../../../config/env';
 import { prisma } from '../../../lib/prisma';
 import { logger } from '../../../lib/logger';
 import { DUPLICATE_APPLICATION_DAYS } from '../config';
 import { ApiError, parse, validationError } from '../core/errors';
-import { addSeconds, newId } from '../core/format';
+import { addSeconds, iso, newId } from '../core/format';
 import { limit, noStore } from '../core/http';
 import { sendEmailSafely } from '../core/notify';
 import { countryField, emailField, mustAccept, phoneField, requiredText, SECTORS } from '../core/validators';
@@ -79,10 +80,40 @@ applicationsRouter.post('/', limit('application', 5, 3600), async (req, res) => 
   const { company, contact } = body;
   const registrationNumber = company.registrationNumber.toUpperCase();
 
+  const fields = () => ({
+    companyName: company.name,
+    country: company.country,
+    registrationNumber,
+    website: company.website ?? null,
+    sector: company.sector,
+    annualRevenueBand: company.annualRevenueBand,
+    raiseBand: company.raiseBand,
+    contactFullName: contact.fullName,
+    contactJobTitle: contact.jobTitle,
+    contactEmail: contact.email,
+    contactPhone: contact.phone,
+  });
+
   const application = await prisma.$transaction(async (tx) => {
     // Ek company-r duto parallel submit: ekta-i dhukbe
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`vs:app:${company.country}:${registrationNumber}`}))`;
     const now = new Date();
+    // Admin "aro tothyo" cheyechilo (A19): ek-i email theke abar ele ager-ta notun tothyo niye "received"
+    const waiting = await tx.vCompanyApplication.findFirst({
+      where: { contactEmail: contact.email, adminStatus: 'waiting_for_company' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (waiting) {
+      const asked = (waiting.infoRequest ?? {}) as Record<string, unknown>;
+      return tx.vCompanyApplication.update({
+        where: { id: waiting.id },
+        data: {
+          ...fields(),
+          adminStatus: 'received',
+          infoRequest: { ...asked, answeredAt: iso(now) } as Prisma.InputJsonObject,
+        },
+      });
+    }
     const recent = await tx.vCompanyApplication.findFirst({
       where: {
         country: company.country,
@@ -106,17 +137,7 @@ applicationsRouter.post('/', limit('application', 5, 3600), async (req, res) => 
       data: {
         id: newId('app'),
         reference: `APP-${year}-${String(value).padStart(4, '0')}`,
-        companyName: company.name,
-        country: company.country,
-        registrationNumber,
-        website: company.website ?? null,
-        sector: company.sector,
-        annualRevenueBand: company.annualRevenueBand,
-        raiseBand: company.raiseBand,
-        contactFullName: contact.fullName,
-        contactJobTitle: contact.jobTitle,
-        contactEmail: contact.email,
-        contactPhone: contact.phone,
+        ...fields(),
         termsAcceptedAt: now,
         termsVersion: env.TERMS_VERSION,
       },

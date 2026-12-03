@@ -29,6 +29,11 @@ export async function touchSession(sid: string): Promise<void> {
   await cacheSet(seenKey(sid), 1, TOUCH_EVERY_SEC);
   void prisma.refreshToken
     .updateMany({ where: { sessionId: sid, revokedAt: null }, data: { lastActiveAt: new Date() } })
+    .then(() =>
+      sid.startsWith('actas-')
+        ? null
+        : prisma.user.updateMany({ where: { refreshTokens: { some: { sessionId: sid } } }, data: { lastSeenAt: new Date() } }),
+    )
     .catch((err) => logger.warn({ err }, 'session touch failed'));
 }
 

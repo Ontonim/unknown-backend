@@ -42,7 +42,7 @@ export function windowOf({ product, series }: LoadedProduct & { series: Series }
     series,
     rows: product.salesRows,
     formulas: product.formulas,
-    manual: new Set(product.manual.map((m) => m.period.getTime())),
+    manual: new Set([...product.manual.map((m) => m.period.getTime()), ...product.overrides.map((o) => o.t.getTime())]),
     createdAt: i.createdAt.getTime(),
     maturesAt: until.getTime(),
   });

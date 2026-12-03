@@ -9,6 +9,9 @@ import { moveFunds } from '../modules/wallet/service';
 import { runPayoutTick } from '../modules/invest/payout';
 import { sendClosingSoon } from '../modules/notifications/jobs';
 import { sendPendingEmails } from '../modules/notifications/email';
+import { runLifecycleTick } from '../modules/staff/requests';
+import { runDataLateTick } from '../modules/staff/content';
+import { runLedgerCheckTick } from '../modules/staff/treasury';
 
 const BATCH = 200;
 
@@ -174,8 +177,11 @@ async function safeTick() {
   running = true;
   // Duto alada: ekta fail korleo onno-ta chole
   await runSettlementTick().catch((err) => logger.error({ err }, 'settlement tick failed')); // purono BDT marketplace
+  await runLifecycleTick().catch((err) => logger.error({ err }, 'lifecycle tick failed')); // campaign status, request (admin doc 03)
   await runPayoutTick().catch((err) => logger.error({ err }, 'payout tick failed')); // investor investment (doc 07)
   await sendClosingSoon().catch((err) => logger.error({ err }, 'closing soon job failed')); // doc 08
+  await runDataLateTick().catch((err) => logger.error({ err }, 'data late job failed')); // admin doc 04
+  await runLedgerCheckTick().catch((err) => logger.error({ err }, 'ledger check failed')); // admin doc 09, ghonta-y
   await sendPendingEmails().catch((err) => logger.error({ err }, 'email job failed')); // demo: console
   running = false;
 }

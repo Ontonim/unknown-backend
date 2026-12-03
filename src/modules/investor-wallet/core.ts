@@ -8,6 +8,9 @@ import { ApiError, notFoundError, rateLimited } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { sendCodeSms } from '../vestora/core/notify';
 import { provider } from './provider';
+import { actingFor } from '../../lib/actAs';
+import { verifyTotp, decryptSecret } from '../staff/totp';
+import { acting } from '../../lib/actAs';
 
 export type Tx = Prisma.TransactionClient;
 
@@ -20,6 +23,7 @@ export const notMine = () => notFoundError('We could not find that.');
 
 /** Taka-r kajer age DB theke taja obostha (cache na) */
 export async function assertNotFrozen(userId: string, db: Tx = prisma) {
+  if (actingFor(userId)) return; // admin act-as-e hold khate na (admin docs 05)
   const user = await db.user.findUniqueOrThrow({ where: { id: userId }, select: { accountStatus: true } });
   if (user.accountStatus === 'frozen') throw accountFrozen();
 }
@@ -125,9 +129,14 @@ export function newCode(target: string) {
   return { code, codeHash: hashOtp(target, 'WALLET', code), codeExpiresAt: new Date(Date.now() + CODE_TTL_MS) };
 }
 
-export const codeMatches = (hash: string, target: string, code: string) => otpMatches(hash, target, 'WALLET', code);
+/** Act-as-e SMS code-er jaygay admin-er authenticator code */
+export const codeMatches = (hash: string, target: string, code: string) => {
+  const admin = acting();
+  return admin ? verifyTotp(decryptSecret(admin.totpSecret), code) : otpMatches(hash, target, 'WALLET', code);
+};
 
 export async function textCode(userId: string, code: string) {
+  if (actingFor(userId)) return;
   const { mobile } = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { mobile: true } });
   await sendCodeSms(mobile, code);
 }

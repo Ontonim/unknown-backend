@@ -1,8 +1,7 @@
 /**
  * Admin: crypto withdraw review (docs/admin/backend-docs/06-wallet-ops.md, A87-A92) ar coin/network setting (A94, A95).
  *
- * Docs-er path `/admin/withdrawals` ekhon purono BDT cash-out-er dokhole, tai ekhane `/api/admin/crypto/withdrawals`.
- * Step-up code (S5) staff login (A1-A15) na asha porjonto nai: ADMIN role-er Bearer token.
+ * Path `/api/admin/withdrawals`, staff session diye.
  */
 import { Router } from 'express';
 import { z } from 'zod';
@@ -19,17 +18,19 @@ import { ASSETS, NETWORKS } from './chain';
 import { openState, toTransaction } from './core';
 import { provider } from './provider';
 import { finishWithdrawal, sendToProvider } from './withdrawals';
+import { assertStepUp, permit, stepUp } from '../staff/core';
+import type { Request } from 'express';
 
 const REVIEW_STATES = ['awaiting_review', 'on_hold', 'approved', 'rejected', 'sent', 'completed', 'failed'] as const;
 const DAY_MS = 86_400_000;
 
-const actor = (user: { id: string; username: string } | undefined) =>
-  user ? { kind: 'admin', id: user.id, name: user.username, onBehalfOf: null } : null;
+const actor = (user: { id: string; name: string } | undefined) =>
+  user ? { kind: 'admin', id: user.id, name: user.name, onBehalfOf: null } : null;
 
 async function staffById(ids: (string | null)[]) {
-  const users = await prisma.user.findMany({
+  const users = await prisma.staffUser.findMany({
     where: { id: { in: ids.filter((id): id is string => !!id) } },
-    select: { id: true, username: true },
+    select: { id: true, name: true },
   });
   return new Map(users.map((u) => [u.id, u]));
 }
@@ -65,6 +66,9 @@ async function toAdminWithdrawal(w: CryptoWithdrawal) {
   if (address && w.requestedAt.getTime() - address.createdAt.getTime() < 2 * DAY_MS) {
     flags.push({ code: 'address_new', level: 'warning', message: 'Address added under 48 hours ago.' });
   }
+  if (address?.addedBy === 'support') {
+    flags.push({ code: 'address_added_by_support', level: 'warning', message: 'The address was added by support.' });
+  }
   const lastSent = sent.map((s) => s.decidedAt?.getTime() ?? 0).sort((a, b) => b - a)[0];
 
   return {
@@ -79,7 +83,7 @@ async function toAdminWithdrawal(w: CryptoWithdrawal) {
       network: w.network,
       address: w.address,
       addedAt: address ? iso(address.createdAt) : null,
-      addedBy: 'investor',
+      addedBy: address?.addedBy ?? 'investor',
     },
     quote: {
       amountCents: centsToNumber(w.amountCents),
@@ -110,11 +114,16 @@ async function find(id: string) {
 }
 const notAwaiting = () => new ApiError(409, 'not_awaiting_review', 'This withdrawal is not waiting for review.');
 
-export const adminCryptoWithdrawalsRouter = Router(); // /api/admin/crypto/withdrawals
-adminCryptoWithdrawalsRouter.use(requireRole('ADMIN'));
+export const adminCryptoWithdrawalsRouter = Router(); // /api/admin/withdrawals
+adminCryptoWithdrawalsRouter.use(requireRole('ADMIN'), permit('withdrawal.approve'));
 
 const queueQuery = cursorPageQuery.extend({
   reviewStatus: z.enum(REVIEW_STATES).default('awaiting_review'),
+  investorId: z.string().max(64).optional(),
+  asset: z.enum(ASSETS).optional(),
+  network: z.enum(NETWORKS).optional(),
+  from: z.iso.datetime().optional(),
+  to: z.iso.datetime().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(25),
 });
 const queueCursor = z.object({ at: z.iso.datetime(), id: z.string() });
@@ -123,7 +132,14 @@ const queueCursor = z.object({ at: z.iso.datetime(), id: z.string() });
 adminCryptoWithdrawalsRouter.get('/', async (req, res) => {
   const q = parse(queueQuery, req.query);
   const after = q.cursor ? decodeCursor(q.cursor, queueCursor) : null;
-  const where: Prisma.CryptoWithdrawalWhereInput = { state: q.reviewStatus, confirmedAt: { not: null } };
+  const where: Prisma.CryptoWithdrawalWhereInput = {
+    state: q.reviewStatus,
+    confirmedAt: { not: null },
+    ...(q.investorId ? { userId: q.investorId } : {}),
+    ...(q.asset ? { asset: q.asset } : {}),
+    ...(q.network ? { network: q.network } : {}),
+    ...(q.from || q.to ? { requestedAt: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {}),
+  };
   const [rows, total] = await Promise.all([
     prisma.cryptoWithdrawal.findMany({
       where: after
@@ -145,27 +161,66 @@ adminCryptoWithdrawalsRouter.get('/:id', async (req, res) => {
 
 const optionalReason = z.object({ reason: z.string().trim().max(500).nullish() });
 
-// A89: provider-e pathay (Idempotency-Key)
-adminCryptoWithdrawalsRouter.post('/:id/approve', async (req, res) => {
-  const { id } = parse(idParam, req.params);
-  const { reason } = parse(optionalReason, req.body);
+function activeProvider() {
   const active = provider();
   if (!active) throw new ApiError(409, 'provider_not_configured', 'No payment provider is set up, so nothing can be sent.');
+  return active;
+}
+
+/** `tx`-er bhitore: "approved" lekha. Provider-ke pathano commit-er por */
+async function approve(tx: Prisma.TransactionClient, req: Request, id: string, reason: string | null) {
+  const w = await tx.cryptoWithdrawal.findFirst({ where: { id, confirmedAt: { not: null } }, include: { user: { select: { accountStatus: true } } } });
+  if (!w) throw notFoundError('This withdrawal does not exist.');
+  if (w.user.accountStatus === 'frozen') throw new ApiError(409, 'investor_frozen', 'This investor is frozen.');
+  const claimed = await tx.cryptoWithdrawal.updateMany({
+    where: { id, state: 'awaiting_review' },
+    data: { state: 'approved', decidedById: req.auth!.id, decidedAt: new Date() },
+  });
+  if (claimed.count !== 1) throw notAwaiting();
+  await audit(tx, { actorId: req.auth!.id, actorKind: 'admin', actorName: req.staff!.name, action: 'withdrawal.approve', entity: 'CryptoWithdrawal', entityId: id, reason, ip: req.ip });
+}
+
+// A89: provider-e pathay (Idempotency-Key)
+adminCryptoWithdrawalsRouter.post('/:id/approve', stepUp, async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const { reason } = parse(optionalReason, req.body ?? {});
+  const active = activeProvider();
   const result = await runIdempotent(req, async (tx) => {
-    const w = await tx.cryptoWithdrawal.findFirst({ where: { id, confirmedAt: { not: null } }, include: { user: { select: { accountStatus: true } } } });
-    if (!w) throw notFoundError('This withdrawal does not exist.');
-    if (w.user.accountStatus === 'frozen') throw new ApiError(409, 'investor_frozen', 'This investor is frozen.');
-    const claimed = await tx.cryptoWithdrawal.updateMany({
-      where: { id, state: 'awaiting_review' },
-      data: { state: 'approved', decidedById: req.auth!.id, decidedAt: new Date() },
-    });
-    if (claimed.count !== 1) throw notAwaiting();
-    await audit(tx, { actorId: req.auth!.id, action: 'withdrawal.approve', entity: 'CryptoWithdrawal', entityId: id, meta: { reason: reason ?? null }, ip: req.ip });
+    await approve(tx, req, id as string, reason ?? null);
     return { status: 200, body: { id } };
   });
   // Commit-er por pathai: DB-te "approved" lekha chhara taka kokhono jay na
   if (!result.replayed) await sendToProvider(id, active);
   res.json(await toAdminWithdrawal(await find(id)));
+});
+
+const batchBody = z.object({
+  ids: z.array(z.string().min(1).max(64)).min(1, 'Choose withdrawals.').max(50, 'Choose up to 50.'),
+  reason: z.string().trim().max(500).nullish(),
+});
+
+// A90: lal flag thakle ek-ek kore approve korte hobe
+adminCryptoWithdrawalsRouter.post('/approve-batch', async (req, res) => {
+  await assertStepUp(req);
+  const { ids, reason } = parse(batchBody, req.body);
+  const active = activeProvider();
+  const results: { id: string; ok: boolean; code?: string }[] = [];
+  for (const id of [...new Set(ids)]) {
+    try {
+      const view = await toAdminWithdrawal(await find(id));
+      if (view.flags.some((f) => f.level === 'alert')) {
+        results.push({ id, ok: false, code: 'alert_flag' });
+        continue;
+      }
+      await prisma.$transaction((tx) => approve(tx, req, id, reason ?? null));
+      await sendToProvider(id, active);
+      results.push({ id, ok: true });
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      results.push({ id, ok: false, code: e.code });
+    }
+  }
+  res.json({ results });
 });
 
 const REASON = 'Write the reason the investor will see (up to 140 characters).';
@@ -231,7 +286,7 @@ async function toNetworkSetting(rows: NetworkSetting[]) {
 }
 
 export const adminNetworksRouter = Router(); // /api/admin/settings/networks
-adminNetworksRouter.use(requireRole('ADMIN'));
+adminNetworksRouter.use(requireRole('ADMIN'), permit('settings.networks'));
 
 adminNetworksRouter.get('/', async (_req, res) => {
   const rows = await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] });
@@ -255,6 +310,7 @@ const settingBody = z.object({
 adminNetworksRouter.put('/:asset/:network', async (req, res) => {
   const key = parse(z.object({ asset: z.enum(ASSETS), network: z.enum(NETWORKS) }), req.params);
   const { reason, ...changes } = parse(settingBody, req.body);
+  if (changes.depositsOpen === false || changes.withdrawalsOpen === false) await assertStepUp(req);
   const updated = await prisma.$transaction(async (tx) => {
     const row = await tx.networkSetting.update({
       where: { asset_network: key },

@@ -1,8 +1,4 @@
-/**
- * A63-er choto rup (admin docs 04): admin company-r hoye product update post kore; shathe shathe publish hoy,
- * investor ar watcher `company_update` pay. Company app (company nije post kora, edit) porer phase-e.
- * A111 (admin docs 08): admin-er message, `platform_message` notification. Step-up porer phase-e.
- */
+/** A111 (admin docs 08): admin-er message, `platform_message` notification. */
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma';
@@ -14,8 +10,9 @@ import { audit } from '../../lib/audit';
 import { requireRole } from '../../middleware/auth';
 import { notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
-import { notifyCompanyUpdate, sendToMany } from './jobs';
+import { sendToMany } from './jobs';
 import { LINK_ID } from './service';
+import { assertStepUp, permit } from '../staff/core';
 
 /** Plain text (doc 09): HTML tag na */
 const plain = (min: number, max: number, message: string) =>
@@ -25,35 +22,6 @@ const plain = (min: number, max: number, message: string) =>
     .min(min, message)
     .max(max, message)
     .refine((v) => !/<\/?[a-z!][^>]*>/i.test(v), 'Use plain text, without HTML.');
-
-const updateBody = z.object({
-  title: plain(3, 80, 'Write a title of 3 to 80 characters.'),
-  body: plain(10, 5000, 'Write 10 to 5,000 characters.'),
-});
-
-export const adminUpdatesRouter = Router(); // /api/admin/products
-
-adminUpdatesRouter.post('/:id/updates', requireRole('ADMIN'), async (req, res) => {
-  const input = parse(updateBody, req.body);
-  const key = String(req.params.id);
-  const product = await prisma.listedProduct.findFirst({
-    where: { OR: [{ id: key }, { slug: key }] },
-    select: { id: true, slug: true, company: { select: { name: true } } },
-  });
-  if (!product) throw notFoundError('We could not find that product.');
-
-  const result = await prisma.$transaction(
-    async (tx) => {
-      const update = await tx.listingUpdate.create({ data: { productId: product.id, ...input } });
-      const notified = await notifyCompanyUpdate(tx, update, product);
-      await audit(tx, { actorId: req.auth!.id, action: 'content.update_post', entity: 'ListingUpdate', entityId: update.id, ip: req.ip });
-      return { update, notified };
-    },
-    { maxWait: 10_000, timeout: 30_000 },
-  );
-  const { update, notified } = result;
-  res.status(201).json({ id: update.id, title: update.title, body: update.body, postedAt: iso(update.postedAt), editedAt: null, notified });
-});
 
 /* ------------------------------ A111: messages ----------------------------- */
 
@@ -92,7 +60,7 @@ const messageBody = z.object({
 });
 
 async function recipients(db: Prisma.TransactionClient | typeof prisma, audience: z.infer<typeof audienceField>) {
-  const where: Prisma.UserWhereInput = { role: 'USER', status: 'ACTIVE' };
+  const where: Prisma.UserWhereInput = { role: 'USER', status: 'ACTIVE', accountStatus: { not: 'closed' } };
   if (audience.type === 'kyc_not_started') where.kycStatus = 'not_started';
   if (audience.type === 'kyc_rejected') where.kycStatus = 'rejected';
   if (audience.type === 'investors') where.id = { in: audience.investorIds };
@@ -109,7 +77,7 @@ async function recipients(db: Prisma.TransactionClient | typeof prisma, audience
 }
 
 export const adminMessagesRouter = Router(); // /api/admin/messages
-adminMessagesRouter.use(requireRole('ADMIN'));
+adminMessagesRouter.use(requireRole('ADMIN'), permit('message.send'));
 
 adminMessagesRouter.post('/', async (req, res) => {
   const input = parse(messageBody, req.body);
@@ -117,6 +85,7 @@ adminMessagesRouter.post('/', async (req, res) => {
     res.json({ recipientCount: (await recipients(prisma, input.audience)).length });
     return;
   }
+  await assertStepUp(req);
   // Pathano message ferano jay na, tai Idempotency-Key: retry-te dubar jay na
   const result = await runIdempotent(req, async (tx) => {
     const { dryRun: _dryRun, ...message } = input;
@@ -147,8 +116,8 @@ adminMessagesRouter.get('/', async (req, res) => {
     take: q.limit + 1,
   });
   const page = pageOf(rows, q.limit, (r) => ({ at: r.createdAt.toISOString(), id: r.id }));
-  const staff = await prisma.user.findMany({ where: { id: { in: page.data.flatMap((r) => r.actorId ?? []) } }, select: { id: true, username: true } });
-  const nameOf = new Map(staff.map((u) => [u.id, u.username]));
+  const staff = await prisma.staffUser.findMany({ where: { id: { in: page.data.flatMap((r) => r.actorId ?? []) } }, select: { id: true, name: true } });
+  const nameOf = new Map(staff.map((u) => [u.id, u.name]));
   res.json({
     data: page.data.map((r) => ({
       id: r.id,

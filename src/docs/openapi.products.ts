@@ -170,7 +170,7 @@ export const productPaths = {
     },
   },
 
-  '/api/company/products': {
+  '/api/legacy/company/products': {
     post: {
       tags: ['Company Products'],
       operationId: 'createProduct',
@@ -189,7 +189,7 @@ export const productPaths = {
       responses: { '200': { description: 'List', content: json(paged('OwnerProduct')) }, ...unauth },
     },
   },
-  '/api/company/products/{id}': {
+  '/api/legacy/company/products/{id}': {
     get: {
       tags: ['Company Products'],
       operationId: 'getMyProduct',
@@ -209,7 +209,7 @@ export const productPaths = {
       responses: { '200': { description: 'Updated', content: json(ref('OwnerProduct')) }, '409': err('Edit kora jay na', 'NOT_EDITABLE', 'Product is OPEN; only DRAFT or REJECTED can be edited'), ...unauth },
     },
   },
-  '/api/company/products/{id}/submit': {
+  '/api/legacy/company/products/{id}/submit': {
     post: {
       tags: ['Company Products'],
       operationId: 'submitProduct',
@@ -220,13 +220,13 @@ export const productPaths = {
       responses: { '200': { description: 'PENDING_REVIEW', content: json(ref('OwnerProduct')) }, '400': err('Balance kom', 'INSUFFICIENT_FUNDS', 'Insufficient balance'), ...unauth },
     },
   },
-  '/api/company/products/{id}/cancel-submission': {
+  '/api/legacy/company/products/{id}/cancel-submission': {
     post: { tags: ['Company Products'], operationId: 'cancelSubmission', summary: 'Review-er age submit uthiye newa (reserve ferot)', security: bearer, parameters: idParam('Product'), responses: { '200': { description: 'DRAFT', content: json(ref('OwnerProduct')) }, ...unauth } },
   },
-  '/api/company/products/{id}/investors': {
+  '/api/legacy/company/products/{id}/investors': {
     get: { tags: ['Company Products'], operationId: 'productInvestors', summary: 'Kon user koto invest korse', security: bearer, parameters: [...idParam('Product'), ...paging], responses: { '200': { description: 'List', content: json(paged('ProductInvestor')) }, ...unauth } },
   },
-  '/api/company/products/{id}/fund-repayment': {
+  '/api/legacy/company/products/{id}/fund-repayment': {
     post: {
       tags: ['Company Products'],
       operationId: 'fundRepayment',
@@ -239,7 +239,7 @@ export const productPaths = {
     },
   },
 
-  '/api/admin/products': {
+  '/api/legacy/admin/products': {
     get: {
       tags: ['Admin Products'],
       operationId: 'adminListProducts',
@@ -249,7 +249,7 @@ export const productPaths = {
       responses: { '200': { description: 'List', content: json(paged('OwnerProduct')) }, ...unauth },
     },
   },
-  '/api/admin/products/{id}': {
+  '/api/legacy/admin/products/{id}': {
     get: { tags: ['Admin Products'], operationId: 'adminGetProduct', summary: 'Product-er puro hisab (ADMIN, MODERATOR)', security: bearer, parameters: idParam('Product'), responses: { '200': { description: 'Product + finance', content: json(ref('OwnerProduct')) }, ...unauth } },
     patch: {
       tags: ['Admin Products'],
@@ -282,25 +282,25 @@ export const productPaths = {
       },
     },
   },
-  '/api/admin/products/{id}/investors': {
+  '/api/legacy/admin/products/{id}/investors': {
     get: { tags: ['Admin Products'], operationId: 'adminProductInvestors', summary: 'Kon user koto invest korlo', security: bearer, parameters: [...idParam('Product'), ...paging], responses: { '200': { description: 'List', content: json(paged('ProductInvestor')) }, ...unauth } },
   },
-  '/api/admin/products/{id}/approve': {
+  '/api/legacy/admin/products/{id}/approve': {
     post: { tags: ['Admin Products'], operationId: 'adminApproveProduct', summary: 'Approve: PENDING_REVIEW -> OPEN (ADMIN)', security: bearer, parameters: idParam('Product'), responses: { '200': { description: 'OPEN', content: json(ref('OwnerProduct')) }, '409': err('Review-er jonno na', 'INVALID_STATE', 'Product is DRAFT, cannot approve'), ...unauth } },
   },
-  '/api/admin/products/{id}/reject': {
+  '/api/legacy/admin/products/{id}/reject': {
     post: { tags: ['Admin Products'], operationId: 'adminRejectProduct', summary: 'Reject: reserve company-ke ferot (ADMIN)', security: bearer, parameters: idParam('Product'), requestBody: body({ type: 'object', required: ['reason'], properties: { reason: { type: 'string' } } }, { reason: 'Photos missing' }), responses: { '200': { description: 'REJECTED', content: json(ref('OwnerProduct')) }, ...unauth } },
   },
-  '/api/admin/products/{id}/freeze': {
+  '/api/legacy/admin/products/{id}/freeze': {
     post: { tags: ['Admin Products'], operationId: 'adminFreezeProduct', summary: 'Freeze: notun invest ar auto payout bondho (ADMIN)', security: bearer, parameters: idParam('Product'), requestBody: body({ type: 'object', required: ['reason'], properties: { reason: { type: 'string' } } }, { reason: 'Checking documents' }), responses: { '200': { description: 'Frozen', content: json(ref('OwnerProduct')) }, ...unauth } },
   },
-  '/api/admin/products/{id}/unfreeze': {
+  '/api/legacy/admin/products/{id}/unfreeze': {
     post: { tags: ['Admin Products'], operationId: 'adminUnfreezeProduct', summary: 'Unfreeze (ADMIN)', security: bearer, parameters: idParam('Product'), requestBody: body({ type: 'object', required: ['reason'], properties: { reason: { type: 'string' } } }, { reason: 'All good' }), responses: { '200': { description: 'Unfrozen', content: json(ref('OwnerProduct')) }, ...unauth } },
   },
-  '/api/admin/products/{id}/close': {
+  '/api/legacy/admin/products/{id}/close': {
     post: { tags: ['Admin Products'], operationId: 'adminCloseProduct', summary: 'Notun invest bondho: OPEN -> CLOSED (ADMIN)', security: bearer, parameters: idParam('Product'), responses: { '200': { description: 'CLOSED', content: json(ref('OwnerProduct')) }, ...unauth } },
   },
-  '/api/admin/products/{id}/release': {
+  '/api/legacy/admin/products/{id}/release': {
     post: {
       tags: ['Admin Products'],
       operationId: 'adminReleaseFunds',
@@ -312,7 +312,7 @@ export const productPaths = {
       responses: { '200': { description: 'Product + finance', content: json(ref('OwnerProduct')) }, '400': err('Beshi', 'EXCEEDS_RELEASABLE', 'Maximum releasable is 1500 Taka'), ...unauth },
     },
   },
-  '/api/admin/products/{id}/cancel': {
+  '/api/legacy/admin/products/{id}/cancel': {
     post: {
       tags: ['Admin Products'],
       operationId: 'adminCancelProduct',
@@ -324,7 +324,7 @@ export const productPaths = {
       responses: { '200': { description: 'CANCELLED', content: json(ref('OwnerProduct')) }, '409': err('Escrow kom', 'ESCROW_SHORTFALL', 'Escrow is short by 900 Taka. Company must fund repayment first.'), ...unauth },
     },
   },
-  '/api/admin/products/{id}/settle-investments-early': {
+  '/api/legacy/admin/products/{id}/settle-investments-early': {
     post: {
       tags: ['Admin Products'],
       operationId: 'adminBulkSettleProductInvestments',
@@ -351,7 +351,7 @@ export const productPaths = {
     },
   },
 
-  '/api/admin/investments': {
+  '/api/legacy/admin/investments': {
     get: {
       tags: ['Admin Products'],
       operationId: 'adminListAllInvestments',
@@ -368,7 +368,7 @@ export const productPaths = {
       responses: { '200': { description: 'List of investments' }, ...unauth },
     },
   },
-  '/api/admin/investments/{id}': {
+  '/api/legacy/admin/investments/{id}': {
     get: {
       tags: ['Admin Products'],
       operationId: 'adminGetInvestmentDetail',
@@ -379,7 +379,7 @@ export const productPaths = {
       responses: { '200': { description: 'Investment detail with early payout preview' }, ...unauth },
     },
   },
-  '/api/admin/investments/{id}/settle-early': {
+  '/api/legacy/admin/investments/{id}/settle-early': {
     post: {
       tags: ['Admin Products'],
       operationId: 'adminSettleInvestmentEarly',
@@ -421,7 +421,7 @@ export const productPaths = {
       },
     },
   },
-  '/api/admin/investments/{id}/reschedule': {
+  '/api/legacy/admin/investments/{id}/reschedule': {
     patch: {
       tags: ['Admin Products'],
       operationId: 'adminRescheduleInvestment',
@@ -448,7 +448,7 @@ export const productPaths = {
       },
     },
   },
-  '/api/admin/settlement/run': {
+  '/api/legacy/admin/settlement/run': {
     post: {
       tags: ['Admin Products'],
       operationId: 'adminRunSettlement',
@@ -458,10 +458,10 @@ export const productPaths = {
       responses: { '200': { description: 'Result', content: json({ type: 'object', properties: { closedProducts: { type: 'integer' }, paid: { type: 'integer' }, shortfall: { type: 'integer' }, settledProducts: { type: 'integer' }, atRisk: { type: 'integer' } } }, { closedProducts: 0, paid: 2, shortfall: 0, settledProducts: 0, atRisk: 0 }) }, ...unauth },
     },
   },
-  '/api/admin/demo/clock': {
+  '/api/legacy/admin/demo/clock': {
     get: { tags: ['Admin Products'], operationId: 'demoClock', summary: 'Demo clock (ADMIN, DEMO_MODE)', security: bearer, responses: { '200': { description: 'Clock', content: json({ type: 'object', properties: { demoMode: { type: 'boolean' }, offsetDays: { type: 'number' }, now: { type: 'string', format: 'date-time' }, realNow: { type: 'string', format: 'date-time' } } }) }, '404': err('Demo mode off', 'NOT_FOUND', 'Demo mode is off'), ...unauth } },
   },
-  '/api/admin/demo/advance-time': {
+  '/api/legacy/admin/demo/advance-time': {
     post: {
       tags: ['Admin Products'],
       operationId: 'demoAdvanceTime',
@@ -472,10 +472,10 @@ export const productPaths = {
       responses: { '200': { description: 'Clock + settlement result' }, '404': err('Demo mode off', 'NOT_FOUND', 'Demo mode is off'), ...unauth },
     },
   },
-  '/api/admin/demo/reset-time': {
+  '/api/legacy/admin/demo/reset-time': {
     post: { tags: ['Admin Products'], operationId: 'demoResetTime', summary: 'Clock reset (shudhu notun demo shuru korar age)', security: bearer, responses: { '200': { description: 'Clock' }, ...unauth } },
   },
-  '/api/admin/finance/dashboard': {
+  '/api/legacy/admin/finance/dashboard': {
     get: {
       tags: ['Admin Finance'],
       operationId: 'adminDashboard',

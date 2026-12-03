@@ -365,7 +365,7 @@ Central error handler. Error type onujayi response:
 | `PORT` | Server port | `4000` |
 | `SUPABASE_URL` | Supabase project URL | `https://xxx.supabase.co` |
 | `SUPABASE_PUBLISHABLE_KEY` | Supabase publishable key (public, safe) | `sb_publishable_...` |
-| `DATABASE_URL` | Postgres **pooled** URL (port **6543**, runtime query) | `...pooler.supabase.com:6543/postgres?pgbouncer=true&connection_limit=10` |
+| `DATABASE_URL` | Postgres **session pooler** URL (port **5432**, runtime query) | `...pooler.supabase.com:5432/postgres?connection_limit=10` |
 | `DIRECT_URL` | Postgres **session/direct** URL (port **5432**, migration) | `...pooler.supabase.com:5432/postgres` |
 | `REDIS_URL` | Redis (optional). Khali = in-memory cache | `redis://localhost:6379` |
 | `CORS_ORIGIN` | Allowed frontend origin (comma diye ekadhik) / `*` | `https://myapp.com` |
@@ -389,7 +389,7 @@ Central error handler. Error type onujayi response:
 ## 7. Database (Prisma + Supabase)
 
 ### Duto URL keno?
-- `DATABASE_URL` (port **6543**, `pgbouncer=true`): **Transaction pooler**. App-er shob query ei path-e jay. Hajar hajar request-e o Postgres-er connection shesh hoy na.
+- `DATABASE_URL` (port **5432**): **Session pooler**, long-running server-er jonno. `6543?pgbouncer=true` (transaction pooler) e protita query ~5 round trip nay (mapa: 715 ms vs 145 ms); sudhu serverless/onek instance hole use koro. Session pooler-e connection limit ache: instance x `connection_limit` pool size-er moddhe rakho.
 - `DIRECT_URL` (port **5432**): Migration-er jonno (pooler-e DDL/migration thik cholte pare na).
 
 ### Table (ekhon)
@@ -549,7 +549,7 @@ Code ekhon-i **stateless**, tai instance barale scale hoy. Dhap gulo:
 | **1. Redis dao** | `REDIS_URL` set koro: cache, rate-limit, socket sob instance-er moddhe share hobe |
 | **2. Ekadhik instance** | Docker/PM2/Kubernetes-e 5-10+ instance, load balancer (Nginx/ALB) er pichone |
 | **3. Cloudflare/CDN** | Public GET response cache + DDoS protection |
-| **4. DB pooler ar plan** | `DATABASE_URL` pooler-e (6543) thakbe. Supabase compute upgrade, read replica |
+| **4. DB pooler ar plan** | `DATABASE_URL` pooler-e thakbe (instance onek hole connection limit hisab koro). Supabase compute upgrade, read replica |
 | **5. Heavy kaj queue-e** | BullMQ + Redis diye email/notification/report background-e |
 | **6. Socket alada fleet** | Beshi concurrent connection hole socket server API theke alada kora |
 | **7. Monitoring** | Sentry (error), Prometheus/Grafana (metric), slow query alert |

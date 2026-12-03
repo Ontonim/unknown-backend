@@ -1,7 +1,6 @@
 /**
  * Admin-er identity check review: docs/admin/backend-docs/05-investors-kyc.md, A75-A78.
- * Path `/api/admin/kyc` (admin API rule S1). Admin docs ekhono "Draft". Staff login/permission (A1-A15) na howa
- * porjonto purono admin Bearer token (role ADMIN) diye chole.
+ * Path `/api/admin/kyc` (admin API rule S1). Admin docs ekhono "Draft". Staff session diye chole (A1-A6).
  */
 import { Router } from 'express';
 import { z } from 'zod';
@@ -15,6 +14,7 @@ import { ApiError, notFoundError, parse, validationError } from '../vestora/core
 import { iso } from '../vestora/core/format';
 import { signedUrl } from '../vestora/core/storage';
 import { ageInYears } from './schema';
+import { actorOf, permit, reasonOf } from '../staff/core';
 import { toKycState } from './service';
 
 const IMAGE_TTL_SEC = 5 * 60;
@@ -57,12 +57,12 @@ async function review(investorId: string) {
   };
 
   const entries = await prisma.auditLog.findMany({
-    where: { entity: 'KycCheck', entityId: investorId, action: { in: ['kyc.approve', 'kyc.reject'] } },
+    where: { entity: 'KycCheck', entityId: investorId, action: { in: ['kyc.approve', 'kyc.reject', 'kyc.revoke'] } },
     orderBy: { createdAt: 'asc' },
   });
-  const staff = await prisma.user.findMany({
+  const staff = await prisma.staffUser.findMany({
     where: { id: { in: entries.map((e) => e.actorId).filter((id): id is string => !!id) } },
-    select: { id: true, username: true },
+    select: { id: true, name: true },
   });
 
   return {
@@ -79,7 +79,7 @@ async function review(investorId: string) {
     history: entries.map((e) => ({
       status: e.action === 'kyc.approve' ? 'approved' : 'rejected',
       reason: (e.meta as { reason?: string | null } | null)?.reason ?? null,
-      by: { kind: 'admin', id: e.actorId, name: staff.find((s) => s.id === e.actorId)?.username ?? 'Admin', onBehalfOf: null },
+      by: { kind: 'admin', id: e.actorId, name: staff.find((s) => s.id === e.actorId)?.name ?? 'Admin', onBehalfOf: null },
       at: iso(e.createdAt),
     })),
   };
@@ -105,8 +105,8 @@ async function decide(
   await invalidateAuthUser(investorId); // data room shathe shathe khule/bondho hoy
 }
 
-export const adminKycRouter = Router(); // /api/admin/kyc (authenticate adminRouter-e)
-adminKycRouter.use(requireRole('ADMIN'));
+export const adminKycRouter = Router(); // /api/admin/kyc (staffAuth staffAdminRouter-e)
+adminKycRouter.use(requireRole('ADMIN'), permit('kyc.review'));
 
 // A75: queue, purono submit age
 adminKycRouter.get('/', async (req, res) => {
@@ -195,5 +195,27 @@ adminKycRouter.post('/:investorId/reject', async (req, res) => {
     });
     await audit(tx, { actorId: adminId, action: 'kyc.reject', entity: 'KycCheck', entityId: investorId, meta: { reason, redoStep }, ip: req.ip });
   });
+  res.json(await review(investorId));
+});
+
+// A79: approve kora check pore mittha pele: rejected + account freeze ek-i sathe. Notification nai
+adminKycRouter.post('/:investorId/revoke', async (req, res) => {
+  const { investorId } = parse(idParam, req.params);
+  const reason = reasonOf(req);
+  const adminId = req.auth!.id;
+  await prisma.$transaction(async (tx) => {
+    const claimed = await tx.user.updateMany({
+      where: { id: investorId, kycStatus: 'approved' },
+      data: { kycStatus: 'rejected', accountStatus: 'frozen', frozen: { at: iso(new Date()), by: actorOf(req), reason } },
+    });
+    if (claimed.count !== 1) throw new ApiError(409, 'kyc_not_approved', 'This identity check is not approved.');
+    await tx.kycCheck.upsert({
+      where: { userId: investorId },
+      create: { userId: investorId, rejectionReason: 'We need your ID again.', redoStep: 'document' },
+      update: { rejectionReason: 'We need your ID again.', redoStep: 'document', reviewedAt: new Date(), reviewedById: adminId },
+    });
+    await audit(tx, { actorId: adminId, action: 'kyc.revoke', entity: 'KycCheck', entityId: investorId, meta: { reason }, reason, ip: req.ip });
+  });
+  await invalidateAuthUser(investorId);
   res.json(await review(investorId));
 });

@@ -10,6 +10,7 @@ import { errorHandler, notFound } from './middleware/errors';
 import { healthRouter } from './routes/health';
 import { docsRouter } from './docs/router';
 import { authRouter } from './modules/auth/routes';
+import { actAsExchangeRouter } from './modules/auth/actAs';
 import { meRouter } from './modules/profile/routes';
 import { adminRouter } from './modules/admin/routes';
 import { walletRouter } from './modules/wallet/routes';
@@ -28,13 +29,17 @@ import { browseRouter } from './modules/browse/routes';
 import { cryptoWebhookRouter, investorWalletRouter, withdrawalAddressRouter } from './modules/investor-wallet/routes';
 import { v1ErrorHandler, v1Router } from './modules/vestora/router';
 import { v1Cors } from './modules/vestora/core/http';
+import { staffRouter } from './modules/staff/auth';
+import { publicFilesRouter } from './modules/staff/files';
+import { staffAdminRouter, staffCompanyRouter } from './modules/staff/routes';
 
 /** Log-e secret URL jabe na: invite token, signed download link */
 const safeUrl = (url = '') =>
   url
     .replace(/(\/company-invitations\/)[^/?]+/, '$1[redacted]')
     .replace(/(\/statement-files\/)[^/?]+/, '$1[redacted]')
-    .replace(/(\/v1\/files\/[^?]*)\?.*/, '$1?[redacted]');
+    .replace(/(\/v1\/files\/[^?]*)\?.*/, '$1?[redacted]')
+    .replace(/(\/staff\/invites\/)[^/?]+/, '$1[redacted]');
 const logUrl = (req: object) => safeUrl((req as { originalUrl?: string; url?: string }).originalUrl ?? (req as { url?: string }).url);
 
 export function createApp() {
@@ -82,8 +87,14 @@ export function createApp() {
 
   // Shob /api endpoint: general rate limit + route
   app.use('/api', rateLimit);
+  // Admin + company app (docs/admin/backend-docs): nijer session, investor route-er age
+  app.use('/api/staff', staffRouter);
+  app.use('/api/public-files', publicFilesRouter); // logo, product image
+  app.use('/api/admin', staffAdminRouter);
+  app.use('/api/company', staffCompanyRouter);
   // Investor website-er public page (doc 10, endpoint 9-15)
   app.use('/api', publicSiteRouter);
+  app.use('/api/auth/act-as', actAsExchangeRouter); // A81
   app.use('/api/auth', authRouter);
   app.use('/api/me', meRouter);
   app.use('/api/me', accountRouter); // email switch, device, two-step, password (doc 08)
@@ -94,11 +105,11 @@ export function createApp() {
   app.use('/api/wallet', walletRouter);
   app.use('/api/deposits', depositsRouter);
   app.use('/api/withdrawals', withdrawalsRouter);
-  app.use('/api/company', companyRouter);
+  app.use('/api/legacy/company', companyRouter); // purono BDT (age /api/company chilo)
   app.use('/api/legacy/products', productsRouter); // purono BDT marketplace (age /api/products chilo)
   app.use('/api/legacy/investments', investmentsRouter); // purono BDT (age /api/investments chilo)
   app.use('/api/legacy/portfolio', portfolioRouter);
-  app.use('/api/admin', adminRouter);
+  app.use('/api/legacy/admin', adminRouter); // purono BDT (age /api/admin chilo)
   // Investor wallet (doc 05), browse (doc 04), invest ar portfolio (doc 06, 07)
   app.use('/api/wallet', investorWalletRouter);
   app.use('/api/withdrawal-addresses', withdrawalAddressRouter);

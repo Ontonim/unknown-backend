@@ -7,6 +7,7 @@ export const seriesInclude = {
   campaigns: { orderBy: { round: 'asc' } },
   formulas: true,
   manual: true,
+  overrides: true,
   salesRows: {
     orderBy: { period: 'asc' },
     select: {
@@ -30,6 +31,7 @@ type SeriesSource = {
   campaigns: { startsAt: Date }[];
   formulas: { effectiveFrom: Date; type: 'profit_based' | 'revenue_based' | 'manual'; startUnitValue: number; interval: string; maxChangePercent: number }[];
   manual: { period: Date; value: number }[];
+  overrides: { t: Date; o: number; h: number; l: number; c: number }[];
   salesRows: { period: Date; revenueCents: bigint; profitCents: bigint; poolCents: bigint }[];
 };
 
@@ -53,6 +55,7 @@ export function seriesOf(p: SeriesSource, now: number): Series | null {
       poolCents: Number(r.poolCents),
     })),
     manual: new Map(p.manual.map((m) => [m.period.getTime(), m.value])),
+    overrides: new Map(p.overrides.map((o) => [o.t.getTime(), { o: o.o, h: o.h, l: o.l, c: o.c }])),
     investorSharePercent: p.investorSharePercent,
     marginPercent: p.marginPercent,
     now,

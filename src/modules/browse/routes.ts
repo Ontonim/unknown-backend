@@ -207,7 +207,7 @@ const toQuestion = (q: QuestionRow) => ({
   askedBy: q.askedBy,
   askedAt: iso(q.askedAt),
   answer:
-    q.answerBody && q.answeredAt
+    q.answerBody && q.answeredAt && !q.answerHiddenAt
       ? { body: q.answerBody, answeredAt: iso(q.answeredAt), editedAt: q.answerEditedAt && iso(q.answerEditedAt) }
       : null,
 });
