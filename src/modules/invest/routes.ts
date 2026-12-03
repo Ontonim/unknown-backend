@@ -17,7 +17,7 @@ import { effectiveStatus } from '../browse/campaign';
 import { catalog, patchCampaign } from '../browse/catalog';
 import { ApiError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
-import { productViews, RUNNING, toInvestment, toInvestments, type ProductView } from './dto';
+import { portfolioSummary, productViews, RUNNING, toInvestment, toInvestments, type ProductView } from './dto';
 import {
   amountField,
   assertLockDays,
@@ -147,19 +147,7 @@ investRouter.patch('/investments/:id', ...investor, async (req, res) => {
 /* ------------------------------ 47. portfolio ------------------------------- */
 
 investRouter.get('/portfolio/summary', ...investor, async (req, res) => {
-  const userId = req.auth!.id;
-  const now = await clockNow();
-  const [running, paid] = await Promise.all([
-    prisma.listedInvestment.findMany({ where: { userId, status: { in: [...RUNNING] } } }),
-    prisma.listedInvestment.aggregate({ where: { userId, status: 'paid_out' }, _sum: { amountCents: true, payoutCents: true } }),
-  ]);
-  const items = await toInvestments(running, now);
-  res.json({
-    currency: CURRENCY,
-    investedNowCents: items.reduce((n, i) => n + i.amountCents, 0),
-    currentValueCents: items.reduce((n, i) => n + i.currentValueCents, 0),
-    allTimeProfitCents: centsToNumber((paid._sum.payoutCents ?? 0n) - (paid._sum.amountCents ?? 0n)),
-  });
+  res.json(await portfolioSummary(req.auth!.id, await clockNow()));
 });
 
 /* ------------------------------- 48-50. list -------------------------------- */

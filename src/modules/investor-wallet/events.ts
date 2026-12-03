@@ -13,6 +13,7 @@ import { coinToCents, sameAddress, usd } from './chain';
 import { adjustWallet, newReference, type Tx } from './core';
 import type { ProviderEvent } from './provider';
 import { finishWithdrawal } from './withdrawals';
+import { AVAILABLE, OUTSIDE, PENDING, post } from '../invest/ledger';
 
 export type EventOutcome = 'applied' | 'duplicate' | 'ignored';
 
@@ -22,7 +23,7 @@ export async function processEvent(providerName: string, event: ProviderEvent): 
       await tx.providerEvent.create({
         data: { provider: providerName, eventId: event.eventId, type: `${event.type}.${event.status}`, payload: event as Prisma.InputJsonValue },
       });
-      return event.type === 'deposit' ? deposit(tx, event) : withdrawal(tx, event);
+      return event.type === 'deposit' ? deposit(tx, event, providerName) : withdrawal(tx, event);
     });
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
@@ -35,7 +36,7 @@ export async function processEvent(providerName: string, event: ProviderEvent): 
   }
 }
 
-async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>): Promise<EventOutcome> {
+async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>, providerName: string): Promise<EventOutcome> {
   // Address kar: network bhul hole-o investor khuje failed dekhai
   const owners = await tx.depositAddress.findMany({
     where: { address: { equals: e.address, mode: 'insensitive' } },
@@ -46,6 +47,14 @@ async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>): 
   const cents = coinToCents(e.amount);
   if (!owner || cents === null) {
     logger.warn({ eventId: e.eventId, txHash: e.txHash }, 'deposit could not be matched to an investor');
+    // Admin hate melate pare (A85)
+    if (cents !== null) {
+      const key = `${e.network}|${e.asset}|${e.address}|${e.txHash.toLowerCase()}`;
+      await tx.unmatchedDeposit.createMany({
+        data: [{ chainKey: key, status: 'unmatched', asset: e.asset, network: e.network, address: e.address, txHash: e.txHash, onChainAmount: e.amount, amountCents: cents, provider: providerName, paymentId: e.eventId }],
+        skipDuplicates: true,
+      });
+    }
     return 'ignored';
   }
 
@@ -79,6 +88,11 @@ async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>): 
       availableCents: status === 'completed' ? amount : 0n,
     });
     if (!moved) throw new Error(`deposit ${existing.id}: pending balance is smaller than the deposit`);
+    await post(tx, { userId: existing.userId, reference: existing.reference }, [
+      status === 'completed'
+        ? { type: 'deposit', from: PENDING, to: AVAILABLE, amountCents: amount }
+        : { type: 'deposit_reversal', from: PENDING, to: OUTSIDE, amountCents: amount },
+    ]);
     if (status === 'completed') await received(tx, existing.userId, existing.id, amount, existing.asset!);
     return 'applied';
   }
@@ -101,12 +115,15 @@ async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>): 
   });
   if (status !== 'failed' && cents > 0n) {
     await adjustWallet(tx, owner.userId, status === 'pending' ? { pendingCents: cents } : { availableCents: cents });
+    await post(tx, { userId: owner.userId, reference: row.reference }, [
+      { type: 'deposit', from: OUTSIDE, to: status === 'pending' ? PENDING : AVAILABLE, amountCents: cents },
+    ]);
     if (status === 'completed') await received(tx, owner.userId, row.id, cents, e.asset);
   }
   return 'applied';
 }
 
-const received = (tx: Tx, userId: string, transactionId: string, cents: bigint, asset: string) =>
+export const received = (tx: Tx, userId: string, transactionId: string, cents: bigint, asset: string) =>
   notify(tx, {
     userId,
     type: 'deposit_received',

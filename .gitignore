@@ -3,5 +3,5 @@ dist
 storage/
 TEST_CREDENTIALS.local.md
 *.log
-.env
 .end.example
+config.bat

@@ -1,6 +1,5 @@
 /**
- * Investor investment-er choto admin kaj (admin docs 07: A99-A101, A103, A104; docs 04: A54).
- * Puro admin app (staff login, step-up, A97/A98/A102/A105-A107) porer phase-e. Ekhon ADMIN token.
+ * Investment-er taka-r admin kaj (admin docs 07: A99-A101, A103, A104; docs 04: A54). A97/A98/A102: staff/investments.ts.
  *
  * `/adjust` docs-e nai: sales correction (A55-A62) banano hole oi flow eta-i call korbe.
  */
@@ -11,22 +10,20 @@ import { demoMode } from '../../config/env';
 import { prisma } from '../../lib/prisma';
 import { audit } from '../../lib/audit';
 import { clockNow } from '../../lib/clock';
-import { centsToNumber, CURRENCY } from '../../lib/cents';
+import { centsToNumber } from '../../lib/cents';
 import { runIdempotent } from '../../lib/idempotency';
 import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
 import { intervalMs, valueAt, type Series } from '../../lib/unitValue';
 import { requireRole } from '../../middleware/auth';
 import { invalidateCatalog } from '../browse/catalog';
-import { newReference } from '../investor-wallet/core';
 import { adminWalletTestRouter } from '../investor-wallet/test';
 import { ApiError, notFoundError, parse } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { RUNNING, statusAt, toInvestments } from './dto';
-import { AVAILABLE, post, RESERVE } from './ledger';
+import { settleDifference, settlementOf, settlementSummary } from './settle';
 import {
   figuresOf,
   loadProduct,
-  moveUnwithdrawnProfit,
   payIfReady,
   payoutTransaction,
   settleInvestment,
@@ -36,6 +33,8 @@ import {
 } from './payout';
 import type { Window } from './readiness';
 import { cancelInvestment, investmentNotFound } from './service';
+import { actorOf, assertStepUp, permit, stepUp } from '../staff/core';
+import { salesRowDto } from '../staff/sales-rows';
 
 const idParam = z.object({ id: z.string().min(1).max(64) });
 const REASON = 'Write the reason (up to 500 characters).';
@@ -84,8 +83,9 @@ export const adminPlanInvestmentsRouter = Router(); // /api/admin/investments (a
 const payoutBody = z.object({ useLatestData: z.boolean().default(false), reason, dryRun: z.boolean().default(false) });
 
 // A100: atke thaka payout hate chalano
-adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), async (req, res) => {
+adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), permit('payout.run'), async (req, res) => {
   const input = parse(payoutBody, req.body);
+  if (!input.dryRun) await assertStepUp(req);
   const row = await find(req);
   const now = await clockNow();
   const loaded = withSeries(await loadProduct(row.productId, now));
@@ -150,7 +150,7 @@ adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), async (req,
 });
 
 // A101: jekono somoy cancel (active). Notification nai
-adminPlanInvestmentsRouter.post('/:id/cancel', requireRole('ADMIN'), async (req, res) => {
+adminPlanInvestmentsRouter.post('/:id/cancel', requireRole('ADMIN'), permit('investment.cancel'), stepUp, async (req, res) => {
   const input = parse(z.object({ reason }), req.body);
   const { id } = await find(req);
   const adminId = req.auth!.id;
@@ -172,8 +172,9 @@ const adjustBody = z.object({ endUnitValue: unitValue, reason, dryRun: z.boolean
  * Kom peyechile reserve theke jog. Beshi peyechile Available-e ja ache tototuku fera; baki platform bohon kore.
  * Balance kokhono negative hoy na.
  */
-adminPlanInvestmentsRouter.post('/:id/adjust', requireRole('ADMIN'), async (req, res) => {
+adminPlanInvestmentsRouter.post('/:id/adjust', requireRole('ADMIN'), permit('payout.run'), async (req, res) => {
   const input = parse(adjustBody, req.body);
+  if (!input.dryRun) await assertStepUp(req);
   const row = await find(req);
   const adminId = req.auth!.id;
   const now = await clockNow();
@@ -182,84 +183,20 @@ adminPlanInvestmentsRouter.post('/:id/adjust', requireRole('ADMIN'), async (req,
   const plan = async (db: Prisma.TransactionClient | typeof prisma) => {
     const current = await db.listedInvestment.findUniqueOrThrow({ where: { id: row.id } });
     if (current.status !== 'paid_out') throw notPaid();
-    const figures = figuresOf(current, current.startUnitValue, input.endUnitValue);
-    const difference = figures.payoutCents - current.payoutCents!;
     const wallet = await db.investorWallet.findUnique({ where: { userId: current.userId } });
-    const available = wallet?.availableCents ?? 0n;
-    const owed = difference < 0n ? -difference : 0n;
-    const taken = owed < available ? owed : available;
-    return { current, figures, difference, taken, notRecovered: owed - taken };
+    return settlementOf(current, figuresOf(current, current.startUnitValue, input.endUnitValue), wallet?.availableCents ?? 0n);
   };
-  const summary = (p: Awaited<ReturnType<typeof plan>>) => ({
-    currency: CURRENCY,
-    oldPayoutCents: centsToNumber(p.current.payoutCents!),
-    newPayoutCents: centsToNumber(p.figures.payoutCents),
-    differenceCents: centsToNumber(p.difference),
-    takenCents: centsToNumber(p.taken),
-    notRecoveredCents: centsToNumber(p.notRecovered),
-  });
 
   if (input.dryRun) {
-    res.json(summary(await plan(prisma)));
+    res.json(settlementSummary(await plan(prisma)));
     return;
   }
 
   const result = await runIdempotent(req, async (tx) => {
-    // Lock order: investment, tarpor wallet
-    await tx.$queryRaw`SELECT id FROM listed_investments WHERE id = ${row.id} FOR UPDATE`;
-    await tx.$queryRaw`SELECT "userId" FROM investor_wallets WHERE "userId" = ${row.userId} FOR UPDATE`;
-    const p = await plan(tx);
-    const { current, figures, difference } = p;
-    const change = difference > 0n ? difference : -p.taken;
-    if (difference === 0n) return { status: 200, body: summary(p) };
-
-    const entry = { ...summary(p), at: iso(now), by: adminId, cause: 'correction', reason: input.reason };
-    const history = (current.settlements as Prisma.JsonArray | null) ?? [];
-    await tx.listedInvestment.update({
-      where: { id: row.id },
-      data: {
-        endUnitValue: figures.endUnitValue,
-        profitCents: figures.profitCents,
-        transactionFeeCents: figures.transactionFeeCents,
-        payoutCents: figures.payoutCents,
-        settlements: [...history, entry],
-      },
-    });
-    if (change !== 0n) {
-      await tx.investorWallet.update({ where: { userId: row.userId }, data: { availableCents: { increment: change } } });
-      await moveUnwithdrawnProfit(tx, row.userId, change);
-      await tx.walletTransaction.create({
-        data: {
-          userId: row.userId,
-          type: 'payout_adjustment',
-          status: 'completed',
-          amountCents: change,
-          reference: newReference('ADJ'),
-          investmentId: row.id,
-          createdAt: now,
-          completedAt: now,
-        },
-      });
-    }
-    await post(tx, { userId: row.userId, investmentId: row.id, productId: row.productId, at: now, actorId: adminId }, [
-      change > 0n
-        ? { type: 'settlement', from: RESERVE, to: AVAILABLE, amountCents: change }
-        : { type: 'settlement', from: AVAILABLE, to: RESERVE, amountCents: -change },
-      ...(p.notRecovered > 0n
-        ? [
-            {
-              type: 'not_recovered' as const,
-              from: RESERVE,
-              to: AVAILABLE,
-              amountCents: 0n,
-              memoCents: p.notRecovered,
-              note: 'Overpayment that could not be taken back',
-            },
-          ]
-        : []),
-    ]);
-    await audit(tx, { actorId: adminId, action: 'payout.adjust', entity: 'ListedInvestment', entityId: row.id, meta: entry, ip: req.ip });
-    return { status: 200, body: summary(p) };
+    await plan(tx); // paid_out kina
+    const actor = { kind: 'admin', id: adminId, name: req.auth!.username, onBehalfOf: null };
+    const done = await settleDifference(tx, row.id, input.endUnitValue, null, { actor, reason: input.reason, now, ip: req.ip });
+    return { status: 200, body: settlementSummary(done) };
   });
   res.status(result.status).json(result.body);
 });
@@ -270,7 +207,7 @@ const STUCK_AFTER_MS = 2 * 3_600_000;
 const stuckCursor = z.object({ at: z.iso.datetime(), id: z.string() });
 
 export const adminPayoutsRouter = Router(); // /api/admin/payouts
-adminPayoutsRouter.get('/stuck', requireRole('ADMIN'), async (req, res) => {
+adminPayoutsRouter.get('/stuck', requireRole('ADMIN'), permit('investment.read'), async (req, res) => {
   const q = parse(cursorPageQuery, req.query);
   const after = q.cursor ? decodeCursor(q.cursor, stuckCursor) : null;
   const now = await clockNow();
@@ -308,7 +245,7 @@ adminPayoutsRouter.get('/stuck', requireRole('ADMIN'), async (req, res) => {
 /* ------------------------------------ A54 ----------------------------------- */
 
 export const adminSalesRouter = Router(); // /api/admin/products
-adminSalesRouter.post('/:id/sales/:period/release', requireRole('ADMIN'), async (req, res) => {
+adminSalesRouter.post('/:id/sales/:period/release', requireRole('ADMIN'), permit('sales.release'), async (req, res) => {
   const params = parse(z.object({ id: z.string().min(1).max(100), period: z.iso.datetime({ error: 'Use the period start, like 2026-12-01T14:00:00Z.' }) }), req.params);
   const input = parse(z.object({ reason }), req.body);
   const product = await prisma.listedProduct.findFirst({ where: { OR: [{ id: params.id }, { slug: params.id }] }, select: { id: true } });
@@ -319,7 +256,7 @@ adminSalesRouter.post('/:id/sales/:period/release', requireRole('ADMIN'), async 
   const row = await prisma.$transaction(async (tx) => {
     const updated = await tx.salesRow.update({
       where: key,
-      data: existing.releasedAt ? {} : { releasedAt: new Date(), releasedById: req.auth!.id },
+      data: existing.releasedAt ? {} : { releasedAt: new Date(), releasedById: req.auth!.id, releasedBy: actorOf(req) },
     });
     await audit(tx, {
       actorId: req.auth!.id,
@@ -331,16 +268,7 @@ adminSalesRouter.post('/:id/sales/:period/release', requireRole('ADMIN'), async 
     });
     return updated;
   });
-  res.json({
-    period: iso(row.period),
-    interval: row.interval,
-    unitsSold: row.unitsSold,
-    revenueCents: centsToNumber(row.revenueCents),
-    profitCents: centsToNumber(row.profitCents),
-    flag: row.flag,
-    releasedAt: row.releasedAt && iso(row.releasedAt),
-    lockedAt: row.lockedAt && iso(row.lockedAt),
-  });
+  res.json(salesRowDto(row));
 });
 
 /* ------------------------------ A103, A104: test ---------------------------- */
@@ -352,7 +280,7 @@ const testOnly: RequestHandler = (_req, _res, next) => {
 };
 
 export const adminTestRouter = Router(); // /api/admin/test
-adminTestRouter.use(testOnly, requireRole('ADMIN'));
+adminTestRouter.use(testOnly, requireRole('ADMIN'), permit('test.controls'));
 adminTestRouter.use(adminWalletTestRouter); // A105 fake deposit, withdraw shesh kora
 
 const running = (i: ListedInvestment) => {

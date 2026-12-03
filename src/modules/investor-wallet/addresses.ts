@@ -3,6 +3,8 @@ import type { Request } from 'express';
 import type { WithdrawalAddress } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { runIdempotent } from '../../lib/idempotency';
+import { getRules } from '../../lib/settings';
+import { acting } from '../../lib/actAs';
 import { ApiError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { isValidAddress, sameAddress, type Asset, type Network } from './chain';
@@ -66,9 +68,9 @@ export async function addAddress(req: Request, input: { label: string; asset: As
     await assertCodeAllowance(tx, userId);
     const id = crypto.randomUUID();
     const { code, codeHash, codeExpiresAt } = newCode(id);
-    await tx.withdrawalAddress.create({ data: { id, userId, ...input, codeHash, codeExpiresAt } });
+    await tx.withdrawalAddress.create({ data: { id, userId, ...input, codeHash, codeExpiresAt, ...(acting() ? { addedBy: 'support' } : {}) } });
     sendCode = code;
-    return { status: 201, body: { id } };
+    return { status: 201, body: { id, ...(acting() ? { codeChannel: 'admin_authenticator' } : {}) } };
   });
   if (sendCode && !result.replayed) await textCode(userId, sendCode);
   return result;
@@ -93,6 +95,7 @@ export async function confirmAddress(userId: string, id: string, code: string) {
     const { codeAttempts } = await prisma.withdrawalAddress.findUniqueOrThrow({ where: { id } });
     throw wrongCode(codeAttempts);
   }
+  const { addressCoolingOffHours } = await getRules();
   return prisma.$transaction(async (tx) => {
     // Ek user-er confirm ek-ek kore, tai ek-i address dubar save hoy na
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wallet:address:${userId}`}))`;
@@ -100,7 +103,7 @@ export async function confirmAddress(userId: string, id: string, code: string) {
     const confirmedAt = new Date();
     await tx.withdrawalAddress.updateMany({
       where: { id, confirmedAt: null },
-      data: { confirmedAt, readyAt: new Date(confirmedAt.getTime() + COOLING_OFF_MS) },
+      data: { confirmedAt, readyAt: new Date(confirmedAt.getTime() + addressCoolingOffHours * 3_600_000) },
     });
     return toAddress(await tx.withdrawalAddress.findUniqueOrThrow({ where: { id } }));
   });

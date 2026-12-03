@@ -3,6 +3,7 @@
  * Asol provider ar email field asle shudhu `sendEmail` (vestora/core/notify.ts) ar `addressOf` bodlate hobe.
  * Production-e kichu kora hoy na.
  */
+import { actingFor } from '../../lib/actAs';
 import { prisma } from '../../lib/prisma';
 import { env } from '../../config/env';
 import { logger } from '../../lib/logger';
@@ -34,7 +35,7 @@ const addressOf = (username: string) => `${username} (account-e email nai)`;
 
 /** Password bodol, two-step on/off: shobsomoy jay */
 export async function sendSecurityEmail(userId: string, subject: string, text: string): Promise<void> {
-  if (!enabled()) return;
+  if (!enabled() || actingFor(userId)) return;
   try {
     const { username } = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { username: true } });
     sendEmailSafely({ to: addressOf(username), subject, text });

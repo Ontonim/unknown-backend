@@ -5,6 +5,7 @@
 import type { Notification, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { iso } from '../vestora/core/format';
+import { actingFor } from '../../lib/actAs';
 
 export const NOTIFICATION_TYPES = [
   'kyc_approved',
@@ -56,7 +57,10 @@ export function notificationRow(n: NewNotification) {
 }
 
 /** `db` hishebe transaction dile notification oi change-er sathei commit hoy */
-export const notify = (db: Prisma.TransactionClient | typeof prisma, n: NewNotification) => db.notification.create({ data: notificationRow(n) });
+export const notify = async (db: Prisma.TransactionClient | typeof prisma, n: NewNotification) => {
+  if (actingFor(n.userId)) return null; // act-as-er kaj investor jane na
+  return db.notification.create({ data: notificationRow(n) });
+};
 
 /** 51-er shape */
 export const toNotification = (n: Notification) => ({

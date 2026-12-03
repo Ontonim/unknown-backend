@@ -21,7 +21,9 @@ export type Formula = {
   maxChangePercent: number;
 };
 export type SalesPoint = { period: number; revenueCents: number; profitCents: number; poolCents: number };
-export type Period = { start: number; end: number; close: number; capped: boolean };
+/** Hate bodlano candle (A61) */
+export type Override = { o: number; h: number; l: number; c: number };
+export type Period = { start: number; end: number; close: number; capped: boolean; edited?: Override };
 /** `startAt`-e unit value `startValue`; tarpor prottek SESH howa period */
 export type Series = { startAt: number; startValue: number; periods: Period[] };
 
@@ -33,6 +35,8 @@ export function buildSeries(input: {
   rows: SalesPoint[];
   /** manual formula: period shuru -> oi period sesher value */
   manual?: Map<number, number>;
+  /** Admin-er edit: period shuru -> candle. Formula-r hisab-er upore */
+  overrides?: Map<number, Override>;
   investorSharePercent: number;
   marginPercent: number | null;
   now: number;
@@ -74,7 +78,12 @@ export function buildSeries(input: {
       capped = Math.abs(change) > limit;
       value = round6(value * (1 + Math.max(-limit, Math.min(limit, change))));
     }
-    periods.push({ start: cursor, end, close: value, capped });
+    const edited = input.overrides?.get(cursor);
+    if (edited) {
+      value = edited.c;
+      capped = false;
+    }
+    periods.push({ start: cursor, end, close: value, capped, ...(edited ? { edited } : {}) });
     cursor = end;
   }
   return { startAt, startValue: first.startUnitValue, periods };
@@ -110,13 +119,15 @@ export function candlesFor(series: Series | null, range: CandleRange, now: numbe
   const candles: { t: number; o: number; h: number; l: number; c: number }[] = [];
   let index = 0;
   for (let t = Math.max(floorTo(series.startAt, width), last - max * width); t < last; t += width) {
-    const o = valueAt(series, t);
+    while (index < series.periods.length && series.periods[index]!.end <= t) index++;
+    const first = series.periods[index];
+    const o = first?.start === t && first.edited ? first.edited.o : valueAt(series, t);
     let h = o;
     let l = o;
-    while (index < series.periods.length && series.periods[index]!.end <= t) index++;
     for (let i = index; i < series.periods.length && series.periods[i]!.end <= t + width; i++) {
-      h = Math.max(h, series.periods[i]!.close);
-      l = Math.min(l, series.periods[i]!.close);
+      const p = series.periods[i]!;
+      h = Math.max(h, p.close, p.edited?.h ?? p.close);
+      l = Math.min(l, p.close, p.edited?.l ?? p.close);
     }
     candles.push({ t, o, h, l, c: valueAt(series, t + width) });
   }

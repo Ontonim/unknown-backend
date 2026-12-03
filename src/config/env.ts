@@ -33,6 +33,10 @@ const schema = z.object({
   // DEMO: shob SMS code ek-i (6 digit). Sudhu NODE_ENV=development/test-e kaj kore (lib/otp.ts)
   DEMO_OTP: optional.refine((v) => v === undefined || /^\d{6}$/.test(v), 'DEMO_OTP thik 6 ta digit hote hobe'),
 
+  // ---- Admin + company app (invite, reset link) ----
+  ADMIN_APP_URL: z.string().default('http://localhost:3001'),
+  COMPANY_APP_URL: z.string().default('http://localhost:3002'),
+
   // ---- Vestora API (/v1) ----
   WEB_ORIGINS: z.string().default('http://localhost:3000'), // comma diye ekadhik; prothom ta email link-e
   API_PUBLIC_URL: optional, // signed download link-er base (default http://localhost:PORT)

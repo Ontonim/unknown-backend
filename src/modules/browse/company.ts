@@ -77,7 +77,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
 
   const productIds = company.products.map((p) => p.id);
   const from12m = monthStart(now, 11);
-  const [months, [last30]] = await Promise.all([
+  const [months, [last30], listed, [investors], [paid]] = await Promise.all([
     prisma.$queryRaw<{ month: string; revenue: bigint }[]>`
       SELECT to_char(period, 'YYYY-MM') AS month, SUM("revenueCents")::bigint AS revenue
       FROM sales_rows
@@ -87,16 +87,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
       SELECT COALESCE(SUM("revenueCents"), 0)::bigint AS revenue, COUNT(*)::bigint AS rows
       FROM sales_rows
       WHERE "productId" = ANY(${productIds}::text[]) AND period >= ${new Date(now - 30 * DAY_MS).toISOString()}::timestamp AND period <= ${new Date(now).toISOString()}::timestamp`,
-  ]);
-  const revenueRows = months.map((m) => ({ period: new Date(`${m.month}-01T00:00:00Z`), unitsSold: 0, revenueCents: m.revenue, profitCents: 0n }));
-  const mine = (await catalog()).filter((p) => p.companyId === company.id);
-
-  const completed = company.products
-    .flatMap((p) => p.campaigns.filter((c) => c.status === 'completed' && c.closedAt).map((c) => ({ ...c, productName: p.name })))
-    .sort((a, b) => a.closedAt!.getTime() - b.closedAt!.getTime())
-    .map((c, i) => ({ ...c, order: i + 1 }));
-
-  const [[investors], [paid]] = await Promise.all([
+    catalog(),
     // Company-r product-e kono din invest kora alada manush
     prisma.$queryRaw<{ count: bigint }[]>`
       SELECT COUNT(DISTINCT "userId")::bigint AS count FROM listed_investments WHERE "productId" = ANY(${productIds}::text[])`,
@@ -105,6 +96,13 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
       SELECT COALESCE(SUM(GREATEST("payoutCents" - "amountCents", 0)), 0)::bigint AS cents
       FROM listed_investments WHERE status = 'paid_out' AND "productId" = ANY(${productIds}::text[])`,
   ]);
+  const revenueRows = months.map((m) => ({ period: new Date(`${m.month}-01T00:00:00Z`), unitsSold: 0, revenueCents: m.revenue, profitCents: 0n }));
+  const mine = listed.filter((p) => p.companyId === company.id);
+
+  const completed = company.products
+    .flatMap((p) => p.campaigns.filter((c) => c.status === 'completed' && c.closedAt).map((c) => ({ ...c, productName: p.name })))
+    .sort((a, b) => a.closedAt!.getTime() - b.closedAt!.getTime())
+    .map((c, i) => ({ ...c, order: i + 1 }));
 
   return {
     slug: company.slug,

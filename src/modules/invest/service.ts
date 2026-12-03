@@ -8,7 +8,9 @@ import type { Campaign, ListedInvestment, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { AppError } from '../../middleware/errors';
 import { centsToNumber } from '../../lib/cents';
-import { PAYOUT_FEE_PERCENT, type Plan } from '../../lib/payout';
+import { type Plan } from '../../lib/payout';
+import { feesAt, getEmergency, getRules } from '../../lib/settings';
+import { acting, actingFor } from '../../lib/actAs';
 import { DAY_MS, valueAt } from '../../lib/unitValue';
 import { effectiveStatus, spaceLeftCents, type CampaignTimes } from '../browse/campaign';
 import { usd } from '../investor-wallet/chain';
@@ -17,7 +19,6 @@ import { ApiError, notFoundError, validationError } from '../vestora/core/errors
 import { RUNNING, type ProductView } from './dto';
 import { AVAILABLE, poolAccount, post } from './ledger';
 
-export const CANCEL_WINDOW_MS = 15 * 60_000;
 export const LOCK_DAYS: Record<Plan, number[]> = { high_risk: [1], low_risk: [7, 15] };
 /** Plan onujayi wallet-er kon ongshe taka thake */
 export const bucketOf = (plan: string) => (plan === 'low_risk' ? 'lockedLowRiskCents' : 'inHighRiskCents');
@@ -99,17 +100,19 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
     select: { id: true },
   });
   const { now, ...data } = n;
+  const { transactionFeePercent } = await feesAt(now, tx);
+  const { cancelWindowMinutes } = await getRules(tx);
   const investment = await tx.listedInvestment.create({
     data: {
       ...data,
-      feePercent: PAYOUT_FEE_PERCENT,
+      feePercent: transactionFeePercent,
       createdAt: now,
       maturesAt: new Date(now.getTime() + n.lockDays * DAY_MS),
-      cancellableUntil: new Date(now.getTime() + CANCEL_WINDOW_MS),
+      cancellableUntil: new Date(now.getTime() + cancelWindowMinutes * 60_000),
     },
   });
   await tx.listedInvestmentEvent.createMany({
-    data: (['invested', 'started'] as const).map((type) => ({ investmentId: investment.id, type, at: now })),
+    data: (['invested', 'started'] as const).map((type) => ({ investmentId: investment.id, type, at: now, actorId: acting()?.staffId })),
   });
   await tx.campaign.update({
     where: { id: n.campaignId },
@@ -145,7 +148,9 @@ export type InvestRequest = {
 export async function invest(tx: Tx, userId: string, input: InvestRequest, view: ProductView | undefined, now: Date) {
   const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { kycStatus: true, accountStatus: true } });
   if (user.kycStatus !== 'approved') throw kycRequired();
-  if (user.accountStatus === 'frozen') throw accountFrozen();
+  if (user.accountStatus === 'frozen' && !actingFor(userId)) throw accountFrozen();
+  const emergency = await getEmergency(tx);
+  if (emergency.pauseInvestments) throw new ApiError(409, 'campaign_paused', emergency.platformNotice ?? 'Investing is paused for now. Your money is still in your wallet.');
 
   const product = await tx.listedProduct.findFirst({
     where: { slug: input.productSlug, publishedAt: { lte: new Date() } },

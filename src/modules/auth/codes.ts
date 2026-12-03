@@ -7,6 +7,9 @@ import { prisma } from '../../lib/prisma';
 import { generateOtp, hashOtp, otpMatches } from '../../lib/otp';
 import { AppError, rateLimitedError } from '../../middleware/errors';
 import { sendCodeSms } from '../vestora/core/notify';
+import { acting, actingFor } from '../../lib/actAs';
+import { decryptSecret, verifyTotp } from '../staff/totp';
+import { wrongActingCode } from './actAs';
 
 export type CodePurpose = 'login' | 'tfa_enable' | 'tfa_disable' | 'password_reset';
 
@@ -47,7 +50,7 @@ export async function sendSecurityCode(user: { id: string; mobile: string }, pur
       data: { id, userId: user.id, purpose, codeHash: hashOtp(id, purpose, code), expiresAt: new Date(Date.now() + CODE_TTL_MS) },
     });
   });
-  await sendCodeSms(user.mobile, code);
+  if (!actingFor(user.id)) await sendCodeSms(user.mobile, code);
   return id;
 }
 
@@ -78,7 +81,9 @@ export async function redeemCode(
     const now = await prisma.securityCode.findUniqueOrThrow({ where: { id }, select: { usedAt: true } });
     throw now.usedAt ? errors.gone() : dead();
   }
-  if (!otpMatches(row.codeHash, id, row.purpose, code)) {
+  const admin = acting();
+  if (admin ? !verifyTotp(decryptSecret(admin.totpSecret), code) : !otpMatches(row.codeHash, id, row.purpose, code)) {
+    if (admin) await wrongActingCode(admin.id);
     const { attempts } = await prisma.securityCode.findUniqueOrThrow({ where: { id }, select: { attempts: true } });
     throw new AppError(422, 'invalid_otp', "That code isn't right. Check the text message and try again.", {
       attemptsLeft: Math.max(0, CODE_MAX_ATTEMPTS - attempts),

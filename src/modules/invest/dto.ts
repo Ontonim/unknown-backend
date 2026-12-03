@@ -91,6 +91,21 @@ export function toInvestment(i: ListedInvestment, product: ProductView, now: Dat
   };
 }
 
+/** 47: investor ar admin (A68) ek-i songkha dekhe */
+export async function portfolioSummary(userId: string, now: Date) {
+  const [running, paid] = await Promise.all([
+    prisma.listedInvestment.findMany({ where: { userId, status: { in: [...RUNNING] } } }),
+    prisma.listedInvestment.aggregate({ where: { userId, status: 'paid_out' }, _sum: { amountCents: true, payoutCents: true } }),
+  ]);
+  const items = await toInvestments(running, now);
+  return {
+    currency: CURRENCY,
+    investedNowCents: items.reduce((n, i) => n + i.amountCents, 0),
+    currentValueCents: items.reduce((n, i) => n + i.currentValueCents, 0),
+    allTimeProfitCents: centsToNumber((paid._sum.payoutCents ?? 0n) - (paid._sum.amountCents ?? 0n)),
+  };
+}
+
 export async function toInvestments(rows: ListedInvestment[], now: Date) {
   const views = await productViews(rows.map((r) => r.productId), now);
   return rows.map((r) => toInvestment(r, views.get(r.productId)!, now));

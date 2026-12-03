@@ -13,6 +13,7 @@ import { notify } from '../notifications/service';
 import { sendSecurityEmail } from '../notifications/email';
 import { redeemCode, sendSecurityCode } from './codes';
 import { deviceName, endSessions, forgetSession, UNKNOWN_DEVICE } from './sessions';
+import { ACT_AS_PREFIX } from './actAs';
 import { AppError, rateLimitedError } from '../../middleware/errors';
 import type { loginSchema, loginTwoFactorSchema, otpResendSchema, otpVerifySchema, registerSchema, resetPasswordSchema } from './schema';
 
@@ -33,8 +34,7 @@ export const toPublicUser = (u: User) => ({
   kycStatus: u.kycStatus,
   twoFactorEnabled: u.twoFactorEnabled,
   accountStatus: u.accountStatus,
-  // Admin phase porjonto: emergency notice (A110) ar act-as (A80) nai
-  platformNotice: null as string | null,
+  platformNotice: null as string | null, // GET /me bhore (A110, A80)
   actingAs: null as { adminName: string; endsAt: string } | null,
 });
 
@@ -66,7 +66,7 @@ async function createSession(user: User, ctx: Ctx, sessionId: string = randomUUI
 
 /** Password (ar lagle code) mile gele: session, ar age na dekha device hole `new_device` notification */
 async function signIn(user: User, ctx: Ctx) {
-  const known = await prisma.refreshToken.groupBy({ by: ['userAgent'], where: { userId: user.id } });
+  const known = await prisma.refreshToken.groupBy({ by: ['userAgent'], where: { userId: user.id, NOT: { sessionId: { startsWith: ACT_AS_PREFIX } } } });
   const name = deviceName(ctx.userAgent);
   const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
   const session = await createSession(updated, ctx);
@@ -261,6 +261,7 @@ export async function login(input: z.infer<typeof loginSchema>, ctx: Ctx) {
   if (user.status === 'PENDING_OTP') {
     throw new AppError(403, 'OTP_REQUIRED', 'Confirm your phone number first.');
   }
+  if (user.accountStatus === 'closed') throw new AppError(403, 'account_closed', 'This account is closed. Contact us.');
 
   // 59: two-step sign-in chalu thakle token na diye code pathai
   if (user.twoFactorEnabled) {
@@ -327,7 +328,7 @@ export const refreshInvalid = () => new AppError(401, 'REFRESH_INVALID', 'Your s
 export async function refresh(token: string, ctx: Ctx) {
   const invalid = refreshInvalid();
   const row = await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(token) }, include: { user: true } });
-  if (!row) throw invalid;
+  if (!row || row.sessionId.startsWith(ACT_AS_PREFIX)) throw invalid; // act-as session refresh hoy na
 
   // Token reuse detection: ager-i use kora (rotate howa) token abar ashle dhore nite hobe chori hoyeche -> sob session bondho
   if (row.rotatedAt) {

@@ -84,26 +84,26 @@ async function main() {
   let trx = 0;
   const fund = async (who: { token: string }, amount: number) => {
     const d = await ok('POST', '/api/deposits', who.token, { amount, method: 'BKASH', trxId: `E2E${suffix}${++trx}X` }, 201);
-    await ok('POST', `/api/admin/deposits/${d.id}/approve`, admin.token);
+    await ok('POST', `/api/legacy/admin/deposits/${d.id}/approve`, admin.token);
   };
   const wallet = (who: { token: string }) => ok('GET', '/api/wallet', who.token);
   const balanced = async (when: string) => {
-    const s = await ok('GET', '/api/admin/finance/summary', admin.token);
+    const s = await ok('GET', '/api/legacy/admin/finance/summary', admin.token);
     assert.equal(s.balanced, true, `books not balanced ${when}: ${JSON.stringify(s)}`);
   };
 
   console.log('1. Permissions');
-  await fail('POST', '/api/company/apply', u1.token, { name: 'x', address: 'abcde' }, 403, 'FORBIDDEN');
+  await fail('POST', '/api/legacy/company/apply', u1.token, { name: 'x', address: 'abcde' }, 403, 'FORBIDDEN');
   await fail('POST', '/api/legacy/products/x/invest', comp.token, { amount: 100 }, 403, 'FORBIDDEN');
-  await fail('GET', '/api/admin/products', u1.token, undefined, 403, 'FORBIDDEN');
+  await fail('GET', '/api/legacy/admin/products', u1.token, undefined, 403, 'FORBIDDEN');
   log('role guards');
 
   console.log('2. Company approval + funding wallets');
-  await fail('POST', '/api/company/products', comp.token, {}, 422, 'VALIDATION_FAILED');
-  const app = await ok('POST', '/api/company/apply', comp.token, { name: `Apple ${suffix}`, address: 'Mirpur 10, Dhaka' }, 201);
-  await fail('POST', '/api/company/products', comp.token, productBody(), 403, 'COMPANY_NOT_APPROVED');
-  await fail('POST', `/api/admin/companies/${app.id}/approve`, mod.token, undefined, 403, 'FORBIDDEN');
-  await ok('POST', `/api/admin/companies/${app.id}/approve`, admin.token);
+  await fail('POST', '/api/legacy/company/products', comp.token, {}, 422, 'VALIDATION_FAILED');
+  const app = await ok('POST', '/api/legacy/company/apply', comp.token, { name: `Apple ${suffix}`, address: 'Mirpur 10, Dhaka' }, 201);
+  await fail('POST', '/api/legacy/company/products', comp.token, productBody(), 403, 'COMPANY_NOT_APPROVED');
+  await fail('POST', `/api/legacy/admin/companies/${app.id}/approve`, mod.token, undefined, 403, 'FORBIDDEN');
+  await ok('POST', `/api/legacy/admin/companies/${app.id}/approve`, admin.token);
   await fund(comp, 5000);
   await fund(u1, 2000);
   await fund(u2, 500);
@@ -113,19 +113,19 @@ async function main() {
   log('company approved, wallets funded');
 
   console.log('3. Product create -> submit (reserve) -> admin approve');
-  await fail('POST', '/api/company/products', comp.token, productBody({ minInvest: 500, maxInvest: 100 }), 400, 'INVALID_PRODUCT');
-  const prod = await ok('POST', '/api/company/products', comp.token, productBody(), 201);
+  await fail('POST', '/api/legacy/company/products', comp.token, productBody({ minInvest: 500, maxInvest: 100 }), 400, 'INVALID_PRODUCT');
+  const prod = await ok('POST', '/api/legacy/company/products', comp.token, productBody(), 201);
   assert.equal(prod.status, 'DRAFT');
   assert.equal(prod.reserveRequired, 150); // 3000 * 5%
-  const edited = await ok('PATCH', `/api/company/products/${prod.id}`, comp.token, { title: 'Red Apple Premium' });
+  const edited = await ok('PATCH', `/api/legacy/company/products/${prod.id}`, comp.token, { title: 'Red Apple Premium' });
   assert.equal(edited.title, 'Red Apple Premium');
-  await fail('POST', `/api/admin/products/${prod.id}/approve`, admin.token, undefined, 409, 'INVALID_STATE');
-  const sub = await ok('POST', `/api/company/products/${prod.id}/submit`, comp.token);
+  await fail('POST', `/api/legacy/admin/products/${prod.id}/approve`, admin.token, undefined, 409, 'INVALID_STATE');
+  const sub = await ok('POST', `/api/legacy/company/products/${prod.id}/submit`, comp.token);
   assert.equal(sub.status, 'PENDING_REVIEW');
   assert.equal((await wallet(comp)).available, 4850);
-  await fail('PATCH', `/api/company/products/${prod.id}`, comp.token, { title: 'nope nope' }, 409, 'NOT_EDITABLE');
-  await fail('POST', `/api/admin/products/${prod.id}/approve`, mod.token, undefined, 403, 'FORBIDDEN');
-  const opened = await ok('POST', `/api/admin/products/${prod.id}/approve`, admin.token);
+  await fail('PATCH', `/api/legacy/company/products/${prod.id}`, comp.token, { title: 'nope nope' }, 409, 'NOT_EDITABLE');
+  await fail('POST', `/api/legacy/admin/products/${prod.id}/approve`, mod.token, undefined, 403, 'FORBIDDEN');
+  const opened = await ok('POST', `/api/legacy/admin/products/${prod.id}/approve`, admin.token);
   assert.equal(opened.status, 'OPEN');
   const list = await ok('GET', '/api/legacy/products');
   assert.ok(list.items.some((p: Json) => p.id === prod.id), 'visible in marketplace');
@@ -155,7 +155,7 @@ async function main() {
   assert.equal(ps.hold.accruedSoFar, 0);
   assert.equal(ps.hold.payableAtMaturity, 1050);
   assert.equal(ps.accountTotal, 1000);
-  await ok('POST', '/api/admin/demo/advance-time', admin.token, { days: 3 });
+  await ok('POST', '/api/legacy/admin/demo/advance-time', admin.token, { days: 3 });
   ps = await ok('GET', '/api/legacy/portfolio/summary', u1.token);
   assert.equal(ps.hold.accruedSoFar, 450); // 150 x 3
   assert.equal(ps.hold.remaining, 600);
@@ -172,26 +172,26 @@ async function main() {
   log('day 3: 450 jomeche, available unchanged, cannot cash out hold');
 
   console.log('6. Release -> shortfall -> at-risk -> repayment -> auto payout');
-  const rel = await ok('POST', `/api/admin/products/${prod.id}/release`, admin.token, {});
+  const rel = await ok('POST', `/api/legacy/admin/products/${prod.id}/release`, admin.token, {});
   assert.equal(rel.releasedAmount, 1500);
   assert.equal((await wallet(comp)).available, 6350);
   assert.equal(rel.finance.shortfall, 1425); // obligations 1575 - escrow 150(reserve)
-  await fail('POST', `/api/admin/products/${prod.id}/release`, admin.token, { amount: 1 }, 400, 'EXCEEDS_RELEASABLE');
+  await fail('POST', `/api/legacy/admin/products/${prod.id}/release`, admin.token, { amount: 1 }, 400, 'EXCEEDS_RELEASABLE');
   await balanced('after release');
-  await ok('POST', '/api/admin/demo/advance-time', admin.token, { days: 4 }); // day 7: matured
-  const risky = await ok('GET', `/api/admin/products/${prod.id}`, admin.token);
+  await ok('POST', '/api/legacy/admin/demo/advance-time', admin.token, { days: 4 }); // day 7: matured
+  const risky = await ok('GET', `/api/legacy/admin/products/${prod.id}`, admin.token);
   assert.equal(risky.atRisk, true);
   assert.equal(risky.finance.activeInvestments, 2, 'unpaid because escrow short');
   assert.equal((await wallet(u1)).available, 1000);
-  const dash = await ok('GET', '/api/admin/finance/dashboard', admin.token);
+  const dash = await ok('GET', '/api/legacy/admin/finance/dashboard', admin.token);
   assert.ok(dash.atRiskProducts.some((p: Json) => p.id === prod.id));
   await balanced('at risk');
-  await ok('POST', `/api/company/products/${prod.id}/fund-repayment`, comp.token, { amount: 1425 });
-  const t1 = await ok('POST', '/api/admin/settlement/run', admin.token);
+  await ok('POST', `/api/legacy/company/products/${prod.id}/fund-repayment`, comp.token, { amount: 1425 });
+  const t1 = await ok('POST', '/api/legacy/admin/settlement/run', admin.token);
   assert.equal(t1.paid, 2);
   assert.equal((await wallet(u1)).available, 2050);
   assert.equal((await wallet(u2)).available, 525);
-  const t2 = await ok('POST', '/api/admin/settlement/run', admin.token);
+  const t2 = await ok('POST', '/api/legacy/admin/settlement/run', admin.token);
   assert.equal(t2.paid, 0, 'idempotent: no double payout');
   assert.equal((await wallet(u1)).available, 2050);
   const paid = await ok('GET', `/api/legacy/investments/${i1.id}`, u1.token);
@@ -200,10 +200,10 @@ async function main() {
   ps = await ok('GET', '/api/legacy/portfolio/summary', u1.token);
   assert.equal(ps.lifetime.profitEarned, 50);
   assert.equal(ps.hold.runningInvestments, 0);
-  await ok('POST', `/api/admin/products/${prod.id}/close`, admin.token);
-  const t3 = await ok('POST', '/api/admin/settlement/run', admin.token);
+  await ok('POST', `/api/legacy/admin/products/${prod.id}/close`, admin.token);
+  const t3 = await ok('POST', '/api/legacy/admin/settlement/run', admin.token);
   assert.equal(t3.settledProducts, 1);
-  const done = await ok('GET', `/api/admin/products/${prod.id}`, admin.token);
+  const done = await ok('GET', `/api/legacy/admin/products/${prod.id}`, admin.token);
   assert.equal(done.status, 'SETTLED');
   assert.equal(done.escrow, 0);
   assert.equal(done.atRisk, false);
@@ -217,17 +217,17 @@ async function main() {
   let w = await wallet(u1);
   assert.equal(w.available, 1550);
   assert.equal(w.pendingCashOut, 500);
-  await ok('POST', `/api/admin/withdrawals/${wd.id}/pay`, admin.token, { trxId: 'PAYOUT12345' });
-  await fail('POST', `/api/admin/withdrawals/${wd.id}/pay`, admin.token, { trxId: 'PAYOUT12345' }, 409, 'ALREADY_REVIEWED');
+  await ok('POST', `/api/legacy/admin/withdrawals/${wd.id}/pay`, admin.token, { trxId: 'PAYOUT12345' });
+  await fail('POST', `/api/legacy/admin/withdrawals/${wd.id}/pay`, admin.token, { trxId: 'PAYOUT12345' }, 409, 'ALREADY_REVIEWED');
   w = await wallet(u1);
   assert.equal(w.total, 1550);
   await balanced('after cash out');
   log('cash out locks, pays once, books balanced');
 
   console.log('8. Concurrency: 10 parallel invests of 300 with only 1000 balance');
-  const prod2 = await ok('POST', '/api/company/products', comp.token, productBody({ title: 'Mango Box', targetAmount: 2000, durationDays: 5, profitPercent: 4 }), 201);
-  await ok('POST', `/api/company/products/${prod2.id}/submit`, comp.token);
-  await ok('POST', `/api/admin/products/${prod2.id}/approve`, admin.token);
+  const prod2 = await ok('POST', '/api/legacy/company/products', comp.token, productBody({ title: 'Mango Box', targetAmount: 2000, durationDays: 5, profitPercent: 4 }), 201);
+  await ok('POST', `/api/legacy/company/products/${prod2.id}/submit`, comp.token);
+  await ok('POST', `/api/legacy/admin/products/${prod2.id}/approve`, admin.token);
   const results = await Promise.all(Array.from({ length: 10 }, () => call('POST', `/api/legacy/products/${prod2.id}/invest`, u3.token, { amount: 300 })));
   const okCount = results.filter((r) => r.status === 201).length;
   assert.equal(okCount, 3, `expected exactly 3 successes, got ${okCount}`);
@@ -238,13 +238,13 @@ async function main() {
   log('exactly 3 succeeded, balance 100, never negative');
 
   console.log('9. Freeze, cancel + refund');
-  await ok('POST', `/api/admin/products/${prod2.id}/freeze`, admin.token, { reason: 'checking documents' });
+  await ok('POST', `/api/legacy/admin/products/${prod2.id}/freeze`, admin.token, { reason: 'checking documents' });
   await fail('POST', `/api/legacy/products/${prod2.id}/invest`, u3.token, { amount: 100 }, 400, 'PRODUCT_FROZEN');
-  await ok('POST', `/api/admin/products/${prod2.id}/unfreeze`, admin.token, { reason: 'all good' });
-  await ok('POST', `/api/admin/products/${prod2.id}/release`, admin.token, { amount: 900 });
-  await fail('POST', `/api/admin/products/${prod2.id}/cancel`, admin.token, { reason: 'company fraud' }, 409, 'ESCROW_SHORTFALL');
-  await ok('POST', `/api/company/products/${prod2.id}/fund-repayment`, comp.token, { amount: 900 });
-  const cancelled = await ok('POST', `/api/admin/products/${prod2.id}/cancel`, admin.token, { reason: 'company fraud' });
+  await ok('POST', `/api/legacy/admin/products/${prod2.id}/unfreeze`, admin.token, { reason: 'all good' });
+  await ok('POST', `/api/legacy/admin/products/${prod2.id}/release`, admin.token, { amount: 900 });
+  await fail('POST', `/api/legacy/admin/products/${prod2.id}/cancel`, admin.token, { reason: 'company fraud' }, 409, 'ESCROW_SHORTFALL');
+  await ok('POST', `/api/legacy/company/products/${prod2.id}/fund-repayment`, comp.token, { amount: 900 });
+  const cancelled = await ok('POST', `/api/legacy/admin/products/${prod2.id}/cancel`, admin.token, { reason: 'company fraud' });
   assert.equal(cancelled.status, 'CANCELLED');
   assert.equal(cancelled.refundedInvestments, 3);
   assert.equal((await wallet(u3)).available, 1000, 'principal fully refunded');
@@ -254,13 +254,13 @@ async function main() {
   log('frozen blocks invest, cancel needs escrow, refunds principal, books balanced');
 
   console.log('10. Reject returns reserve + audit');
-  const prod3 = await ok('POST', '/api/company/products', comp.token, productBody({ title: 'Banana Farm' }), 201);
+  const prod3 = await ok('POST', '/api/legacy/company/products', comp.token, productBody({ title: 'Banana Farm' }), 201);
   const before = (await wallet(comp)).available;
-  await ok('POST', `/api/company/products/${prod3.id}/submit`, comp.token);
+  await ok('POST', `/api/legacy/company/products/${prod3.id}/submit`, comp.token);
   assert.equal((await wallet(comp)).available, before - 150);
-  await ok('POST', `/api/admin/products/${prod3.id}/reject`, admin.token, { reason: 'photos missing' });
+  await ok('POST', `/api/legacy/admin/products/${prod3.id}/reject`, admin.token, { reason: 'photos missing' });
   assert.equal((await wallet(comp)).available, before);
-  const audits = await ok('GET', '/api/admin/finance/audit?limit=100', admin.token);
+  const audits = await ok('GET', '/api/legacy/admin/finance/audit?limit=100', admin.token);
   for (const a of ['PRODUCT_APPROVED', 'PRODUCT_REJECTED', 'FUNDS_RELEASED', 'PRODUCT_CANCELLED', 'PRODUCT_FROZEN']) {
     assert.ok(audits.items.some((x: Json) => x.action === a), `audit has ${a}`);
   }
@@ -303,7 +303,7 @@ async function main() {
   const dep = await ok('POST', '/api/deposits', u1.token, { amount: 250, method: 'BKASH', trxId: `RT${suffix}1X` }, 201);
   assert.match((await got('adm', 'staff', 'deposit:new')).message, /250/);
   await quiet('u2', 'deposit:new');
-  await ok('POST', `/api/admin/deposits/${dep.id}/approve`, admin.token);
+  await ok('POST', `/api/legacy/admin/deposits/${dep.id}/approve`, admin.token);
   const approved = await got('u1', 'user', 'deposit:approved');
   assert.equal(approved.level, 'success');
   assert.match(approved.message, /250/);
@@ -311,10 +311,10 @@ async function main() {
   await quiet('comp', 'deposit:approved');
   log('staff sees new deposit, only the owner sees approval, others get nothing');
 
-  const prod4 = await ok('POST', '/api/company/products', comp.token, productBody({ title: 'Live Product' }), 201);
-  await ok('POST', `/api/company/products/${prod4.id}/submit`, comp.token);
+  const prod4 = await ok('POST', '/api/legacy/company/products', comp.token, productBody({ title: 'Live Product' }), 201);
+  await ok('POST', `/api/legacy/company/products/${prod4.id}/submit`, comp.token);
   await got('adm', 'staff', 'product:submitted');
-  await ok('POST', `/api/admin/products/${prod4.id}/approve`, admin.token);
+  await ok('POST', `/api/legacy/admin/products/${prod4.id}/approve`, admin.token);
   await got('comp', 'user', 'product:approved');
   await got('u2', 'market', 'product:approved'); // marketplace live
   await ok('POST', `/api/legacy/products/${prod4.id}/invest`, u1.token, { amount: 100 }, 201);
@@ -323,13 +323,13 @@ async function main() {
   await got('adm', 'staff', 'invest:new');
   log('product approved + investment broadcast to owner, staff and marketplace');
 
-  await ok('POST', '/api/admin/demo/advance-time', admin.token, { days: 1 });
+  await ok('POST', '/api/legacy/admin/demo/advance-time', admin.token, { days: 1 });
   await got('u2', 'all', 'clock');
   log('demo clock broadcast to everyone');
 
   for (const sck of [sU1, sU2, sAdm, sComp]) sck.close();
 
-  await ok('POST', '/api/admin/demo/reset-time', admin.token);
+  await ok('POST', '/api/legacy/admin/demo/reset-time', admin.token);
   console.log('\nALL E2E CHECKS PASSED');
   srv.close();
   await prisma.$disconnect();

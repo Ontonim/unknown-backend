@@ -336,7 +336,7 @@ export async function investChecks({ call, expect, approvedInvestor, admin, plai
   const row = list.data.find((x: Json) => x.investmentId === stuck.id);
   assert.deepEqual([row.reason, row.missingPeriods], ['data_missing', [hole.toISOString().replace('.000Z', 'Z')]]);
   const payUrl = `/api/admin/investments/${stuck.id}/payout`;
-  await expect(403, 'FORBIDDEN', 'POST', payUrl, { token: bt, body: { reason: 'x', dryRun: true } });
+  await expect(401, 'unauthenticated', 'POST', payUrl, { token: bt, body: { reason: 'x', dryRun: true } });
   const dry = await expect(200, null, 'POST', payUrl, { token: admin, body: { reason: 'check', dryRun: true, useLatestData: true } });
   assert.equal(dry.body.calculation.payoutCents, 100_000);
   assert.equal((await detail(stuck.id, bt)).status, 'calculating', 'dry run-e kichu bodlay na');
