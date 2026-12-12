@@ -32,6 +32,7 @@ import {
   type LoadedProduct,
 } from './payout';
 import type { Window } from './readiness';
+import { isRoundInvestment } from './round';
 import { cancelInvestment, investmentNotFound } from './service';
 import { actorOf, assertStepUp, permit, stepUp } from '../staff/core';
 import { salesRowDto } from '../staff/sales-rows';
@@ -53,6 +54,8 @@ const adminView = async (row: ListedInvestment) => ({
   productId: row.productId,
   transactionFeePercent: row.feePercent,
   settlements: row.settlements ?? [],
+  // Admin round-er lock kora % shob shomoy dekhe (investor slot shesh howar por)
+  lockedReturnPercent: row.returnPercent,
 });
 
 const calculationDto = (f: Figures, periods: Window['periods']) => ({
@@ -70,6 +73,7 @@ const calculationDto = (f: Figures, periods: Window['periods']) => ({
 
 const isoAll = (times: number[]) => times.map((t) => iso(new Date(t)));
 const notCalculating = () => new ApiError(409, 'not_calculating', 'This investment is not waiting for a payout.');
+const roundManaged = () => new ApiError(409, 'round_investment', 'Funding round payouts use the locked percent and need no sales data.');
 
 function withSeries(loaded: LoadedProduct): LoadedProduct & { series: Series } {
   if (!loaded.series) throw new ApiError(409, 'unit_value_unavailable', 'This product has no unit value yet.');
@@ -87,6 +91,7 @@ adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), permit('pay
   const input = parse(payoutBody, req.body);
   if (!input.dryRun) await assertStepUp(req);
   const row = await find(req);
+  if (isRoundInvestment(row)) throw roundManaged();
   const now = await clockNow();
   const loaded = withSeries(await loadProduct(row.productId, now));
   const window = windowOf(loaded, row);
@@ -176,6 +181,7 @@ adminPlanInvestmentsRouter.post('/:id/adjust', requireRole('ADMIN'), permit('pay
   const input = parse(adjustBody, req.body);
   if (!input.dryRun) await assertStepUp(req);
   const row = await find(req);
+  if (isRoundInvestment(row)) throw roundManaged();
   const adminId = req.auth!.id;
   const now = await clockNow();
   const notPaid = () => new ApiError(409, 'not_paid_out', 'Only a paid-out investment can be corrected.');
@@ -308,6 +314,15 @@ adminTestRouter.post('/investments/:id/pay-out-now', async (req, res) => {
   const row = await find(req);
   running(row);
   const now = await clockNow();
+  if (isRoundInvestment(row)) {
+    // Round: lock kora % diye, ekhuni
+    await prisma.listedInvestment.updateMany({ where: { id: row.id, status: { in: [...RUNNING] }, maturesAt: { gt: now } }, data: { maturesAt: now } });
+    await audit(prisma, { actorId: req.auth!.id, action: 'test.investment.pay_out_now', entity: 'ListedInvestment', entityId: row.id, ip: req.ip });
+    await payIfReady(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } }), await loadProduct(row.productId, now), now);
+    invalidateCatalog();
+    res.json(await adminView(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } })));
+    return;
+  }
   const loaded = withSeries(await loadProduct(row.productId, now));
   const window = windowOf(loaded, row, now);
   const figures = figuresOf(row, window.startUnitValue, input.endUnitValue ?? valueAt(loaded.series, now.getTime()));

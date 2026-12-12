@@ -16,7 +16,7 @@ import { ApiError, notFoundError, parse } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { signedUrl } from '../vestora/core/storage';
 import { countryField } from '../vestora/core/validators';
-import { effectiveStatus, LISTED_STATUSES, spaceLeftCents } from './campaign';
+import { effectiveStatus, isShown, spaceLeftCents } from './campaign';
 import { catalog, categoryLabel, toSummary, type CatalogProduct } from './catalog';
 import { companyDetail, SALES_RANGES, salesSeries } from './company';
 
@@ -80,7 +80,8 @@ browseRouter.get('/products', privateCache, async (req, res) => {
   // category ar country chhara baki filter
   const base = (await catalog()).filter(
     (p) =>
-      LISTED_STATUSES.includes(effectiveStatus(p.campaign, now)) &&
+      // Coming soon, live ar payout baki thaka round (0016)
+      isShown(p.campaign, now) &&
       (!q.plan || p.plans.includes(q.plan)) &&
       (!needle || [p.name, p.company.name, categoryLabel(p.category), p.category].some((v) => v.toLowerCase().includes(needle))),
   );

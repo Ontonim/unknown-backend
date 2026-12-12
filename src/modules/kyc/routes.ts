@@ -33,9 +33,13 @@ async function savePhotos(
   photos: (Photo | null)[],
   write: (keys: (string | null)[]) => ReturnType<typeof saveStep>,
 ) {
-  const keys: (string | null)[] = [];
+  let keys: (string | null)[] = [];
   try {
-    for (const photo of photos) keys.push(photo ? await savePhoto(userId, photo) : null);
+    // Front ar back eksathe likhi
+    const saved = await Promise.allSettled(photos.map((photo) => (photo ? savePhoto(userId, photo) : Promise.resolve(null))));
+    keys = saved.map((s) => (s.status === 'fulfilled' ? s.value : null));
+    const failed = saved.find((s) => s.status === 'rejected');
+    if (failed) throw (failed as PromiseRejectedResult).reason;
     return await write(keys);
   } catch (e) {
     await removePhotos(keys);

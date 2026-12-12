@@ -1,4 +1,5 @@
 /** Wallet-er shared jinish: error, balance bodol, DTO, SMS code */
+import { markInvestor } from '../../lib/live';
 import { randomInt } from 'node:crypto';
 import type { NetworkSetting, Prisma, WalletTransaction } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
@@ -43,6 +44,7 @@ type Delta = {
  * negative hoy na. `false` = jotheshto nai (kichui bodlay na). Transaction history caller ek-i `tx`-e likhbe.
  */
 export async function adjustWallet(tx: Tx, userId: string, delta: Delta): Promise<boolean> {
+  markInvestor(userId); // live: background kaj shesh hole oi investor-er screen bodlay
   await tx.investorWallet.upsert({ where: { userId }, create: { userId }, update: {} });
   const entries = Object.entries(delta).filter(([, v]) => v !== 0n) as [keyof Delta, bigint][];
   if (!entries.length) return true;
@@ -92,7 +94,8 @@ export function toTransaction(t: WalletTransaction) {
 
 /** Provider na thakle DB-te khola thakleo bondho dhora hoy */
 export function openState(s: NetworkSetting) {
-  const live = provider() !== null;
+  const active = provider();
+  const live = active !== null && (!active.supports || active.supports(s.asset, s.network));
   return { depositsOpen: live && s.depositsOpen, withdrawalsOpen: live && s.withdrawalsOpen };
 }
 

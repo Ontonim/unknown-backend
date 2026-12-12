@@ -9,6 +9,8 @@ export const RESERVE = 'reserve_fund';
 export const REVENUE = 'platform_revenue';
 export const PENDING = 'investor_pending';
 export const OUTSIDE = 'outside';
+/** Admin-er hate lekha khoroch (server, beton, marketing): platform theke ber hoye jay */
+export const EXPENSES = 'expenses';
 export const companyAccount = (companyId: string) => `company:${companyId}`;
 export const poolAccount = (productId: string) => `product_pool:${productId}`;
 
@@ -29,7 +31,14 @@ export type LedgerType =
   | 'withdrawal_release'
   | 'withdrawal_fee'
   | 'network_fee'
-  | 'adjustment';
+  | 'adjustment'
+  // Funding round (admin docs 09, "Round money")
+  | 'round_release'
+  | 'round_repayment'
+  | 'round_return'
+  | 'round_loss'
+  | 'round_shortfall'
+  | 'round_debt_repaid';
 
 type Entry = {
   type: LedgerType;

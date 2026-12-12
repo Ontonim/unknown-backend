@@ -58,6 +58,9 @@ export async function cacheSet(key: string, value: unknown, ttlSec: number): Pro
   }
 }
 
+/** The admin inbox and its menu counts (staff/settings): cleared when a queue changes, so the badge moves at once. */
+export const INBOX_CACHE_KEY = 'admin:inbox';
+
 export async function cacheDel(...keys: string[]): Promise<void> {
   try {
     if (redis) {

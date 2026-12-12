@@ -7,7 +7,8 @@ type Db = Prisma.TransactionClient | typeof prisma;
 
 export const DEFAULT_RULES = {
   cancelWindowMinutes: 15,
-  addressCoolingOffHours: 24,
+  addressCoolingOffHours: 0, // 0 = confirm korlei address chalu
+  newAddressEveryHours: 4, // ek user ei koy ghontay ekta notun withdraw address
   dataLateAfterMinutes: 60,
   unusualValueFactor: 3,
   companyPaymentDueDays: 7,

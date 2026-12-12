@@ -14,10 +14,12 @@ import { acting, actingFor } from '../../lib/actAs';
 import { DAY_MS, valueAt } from '../../lib/unitValue';
 import { effectiveStatus, spaceLeftCents, type CampaignTimes } from '../browse/campaign';
 import { usd } from '../investor-wallet/chain';
+import { notify } from '../notifications/service';
 import { accountFrozen, adjustWallet, newReference, type Tx } from '../investor-wallet/core';
 import { ApiError, notFoundError, validationError } from '../vestora/core/errors';
 import { RUNNING, type ProductView } from './dto';
 import { AVAILABLE, poolAccount, post } from './ledger';
+import { isRoundInvestment, isRoundProduct, ROUND_CANCEL_MINUTES, roundTermsAt } from './round';
 
 export const LOCK_DAYS: Record<Plan, number[]> = { high_risk: [1], low_risk: [7, 15] };
 /** Plan onujayi wallet-er kon ongshe taka thake */
@@ -84,6 +86,8 @@ export type NewInvestment = {
   startUnitValue: number;
   now: Date;
   renewedFromId?: string;
+  /** Funding round: lock kora shesh, % ar slot (classic-e nai) */
+  round?: { maturesAt: Date; returnPercent: number; slotHours: number | null; resultReason: string | null };
 };
 
 /**
@@ -99,18 +103,31 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
     where: { userId: n.userId, campaignId: n.campaignId, status: { not: 'cancelled' } },
     select: { id: true },
   });
-  const { now, ...data } = n;
+  const { now, round, ...data } = n;
   const { transactionFeePercent } = await feesAt(now, tx);
   const { cancelWindowMinutes } = await getRules(tx);
   const investment = await tx.listedInvestment.create({
     data: {
       ...data,
-      feePercent: transactionFeePercent,
+      // Round-e lav-e fee nai; cancel shudhu 5 minute
+      feePercent: round ? 0 : transactionFeePercent,
       createdAt: now,
-      maturesAt: new Date(now.getTime() + n.lockDays * DAY_MS),
-      cancellableUntil: new Date(now.getTime() + cancelWindowMinutes * 60_000),
+      maturesAt: round ? round.maturesAt : new Date(now.getTime() + n.lockDays * DAY_MS),
+      cancellableUntil: new Date(now.getTime() + (round ? ROUND_CANCEL_MINUTES : cancelWindowMinutes) * 60_000),
+      ...(round ? { returnPercent: round.returnPercent, slotHours: round.slotHours, resultReason: round.resultReason, autoRenew: false } : {}),
     },
   });
+  if (round && !n.renewedFromId) {
+    // Funding round (0016): invest howar shathe investor-ke
+    const product = await tx.listedProduct.findUniqueOrThrow({ where: { id: n.productId }, select: { name: true } });
+    await notify(tx, {
+      userId: n.userId,
+      type: 'invested',
+      title: `You invested ${usd(n.amountCents)}`,
+      body: `${product.name}. You can cancel within ${ROUND_CANCEL_MINUTES} minutes.`,
+      link: { kind: 'investment', id: investment.id },
+    });
+  }
   await tx.listedInvestmentEvent.createMany({
     data: (['invested', 'started'] as const).map((type) => ({ investmentId: investment.id, type, at: now, actorId: acting()?.staffId })),
   });
@@ -139,7 +156,9 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
 export type InvestRequest = {
   productSlug: string;
   plan: Plan;
-  lockDays: number;
+  lockDays?: number;
+  /** Funding round high_risk */
+  slotHours?: number | null;
   amountCents: number;
   autoRenew: boolean;
 };
@@ -163,8 +182,12 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
   const times = timesOf(campaign);
   const status = effectiveStatus(times, now.getTime());
   if (status === 'paused') throw campaignPaused();
-  if ((status !== 'live' && status !== 'fully_funded') || !view.series) throw campaignClosed();
+  const round = isRoundProduct(product);
+  // Classic bad (0016): shudhu funding round-e invest
+  if ((status !== 'live' && status !== 'fully_funded') || !round) throw campaignClosed();
   if (!product.plans.includes(input.plan)) throw validationError({ plan: 'This product does not offer that plan.' });
+  if (!round) assertLockDays(input.plan, input.lockDays ?? 0);
+  const terms = round ? roundTermsAt(product, campaign, input.plan, input.slotHours, now) : null;
 
   const amountCents = BigInt(input.amountCents);
   if (amountCents < product.minInvestmentCents) {
@@ -183,12 +206,13 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
     productId: product.id,
     campaignId: campaign.id,
     plan: input.plan,
-    lockDays: input.lockDays,
+    lockDays: terms ? terms.lockDays : input.lockDays!,
     amountCents,
-    autoRenew: input.autoRenew,
+    autoRenew: terms ? false : input.autoRenew,
     acceptedRiskAt: now,
-    startUnitValue: valueAt(view.series, now.getTime()),
+    startUnitValue: terms || !view.series ? 1 : valueAt(view.series, now.getTime()),
     now,
+    ...(terms ? { round: { maturesAt: terms.maturesAt, returnPercent: terms.returnPercent, slotHours: terms.slotHours, resultReason: terms.resultReason } } : {}),
   });
 }
 
@@ -224,6 +248,10 @@ export async function cancelInvestment(
 
   const { userId, productId, campaignId, amountCents } = investment;
   const campaign = await lockCampaign(tx, campaignId);
+  // Round-er taka company-te gele pool theke ferot deya jay na
+  if (investment.returnPercent !== null && campaign.releasedCents > 0n) {
+    throw new ApiError(409, 'round_released', "This round's money was already sent to the company.");
+  }
   const back = await adjustWallet(tx, userId, { availableCents: amountCents, [bucketOf(investment.plan)]: -amountCents });
   if (!back) throw new Error(`investment ${id}: invested balance is smaller than the investment`);
 
@@ -262,6 +290,11 @@ export async function cancelInvestment(
 
 /** 46: shudhu running investment-e */
 export async function setAutoRenew(userId: string, id: string, autoRenew: boolean, db: Tx): Promise<ListedInvestment> {
+  // Funding round investment-e auto-renew nai
+  const current = await db.listedInvestment.findFirst({ where: { id, userId } });
+  if (current && autoRenew && isRoundInvestment(current)) {
+    throw validationError({ autoRenew: 'A funding round investment cannot renew.' }, 'A funding round investment cannot renew.');
+  }
   const changed = await db.listedInvestment.updateMany({ where: { id, userId, status: { in: [...RUNNING] } }, data: { autoRenew } });
   const investment = await db.listedInvestment.findFirst({ where: { id, userId } });
   if (!investment) throw investmentNotFound();

@@ -53,7 +53,7 @@ export async function savePhoto(userId: string, photo: Photo): Promise<string> {
 
 /** Purono/baddo photo muche; fail korle request fail hobe na */
 export async function removePhotos(keys: (string | null | undefined)[]) {
-  for (const key of keys) {
-    if (key) await deleteFile(key).catch((err) => logger.warn({ err, key }, 'could not delete kyc photo'));
-  }
+  await Promise.all(
+    keys.filter((key): key is string => !!key).map((key) => deleteFile(key).catch((err) => logger.warn({ err, key }, 'could not delete kyc photo'))),
+  );
 }

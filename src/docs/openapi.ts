@@ -229,16 +229,17 @@ export function buildOpenApi(serverUrl: string) {
         post: {
           tags: ['Auth'],
           operationId: 'login',
-          summary: 'Login (username + password)',
+          summary: 'Login (username ba mobile + password)',
           description:
             'Shob role (USER, COMPANY, MODERATOR, ADMIN) ek-i endpoint diye login kore. Response-e `user.role` dekhe frontend nijer dashboard-e pathabe.\n\n' +
             '**`role` field (optional):** kon portal theke login korche. Jemon admin panel `role: "ADMIN"` pathale, USER-er credentials thik hole-o login hobe na ' +
             '(same `INVALID_CREDENTIALS` error, role leak hoy na).\n\n' +
-            'Rate limit: ek IP + username-e **10 bar/minute**.',
-          requestBody: body(ref('LoginRequest'), { username: 'rahim_uddin', password: 'MyPass1234', role: 'USER' }),
+            '**`identifier`:** username ba mobile number (`01712345678`, `+8801712345678`). Purono `username` field-o chole, tate-o mobile deya jay.\n\n' +
+            'Rate limit: ek IP + username/mobile-e **10 bar/minute**.',
+          requestBody: body(ref('LoginRequest'), { identifier: '01712345678', password: 'MyPass1234', role: 'USER' }),
           responses: {
             '200': { description: 'Login successful', content: json(ref('Session'), sampleSession) },
-            '401': err('Username/password (ba role) bhul', 'INVALID_CREDENTIALS', "That username and password don't match."),
+            '401': err('Username/mobile, password (ba role) bhul', 'INVALID_CREDENTIALS', "Those sign-in details don't match."),
             '403': err('Mobile verify hoy nai (OTP_REQUIRED) / ACCOUNT_SUSPENDED', 'OTP_REQUIRED', 'Confirm your phone number first.'),
             '429': err('Beshi login attempt', 'RATE_LIMITED', 'Too many sign-in attempts. Try again in a minute.'),
           },
@@ -598,9 +599,10 @@ export function buildOpenApi(serverUrl: string) {
         },
         LoginRequest: {
           type: 'object',
-          required: ['username', 'password'],
+          required: ['password'],
           properties: {
-            username: { type: 'string' },
+            identifier: { type: 'string', description: 'Username ba mobile number. identifier ba username, ekta lagbe.' },
+            username: { type: 'string', description: 'Purono naam; username ba mobile duto-i chole.' },
             password: { type: 'string', format: 'password' },
             role: { ...ref('Role'), description: 'Optional: portal-er role. Na mille credentials bhul dhora hoy.' },
           },

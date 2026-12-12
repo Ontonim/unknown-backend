@@ -11,11 +11,13 @@ import { effectiveStatus } from '../browse/campaign';
 import { invalidateCatalog } from '../browse/catalog';
 import { RUNNING } from '../invest/dto';
 import { timesOf } from '../invest/service';
+import { percentInX, RATE_MAX, RATE_MIN, ROUND_SLOTS, roundMoney, slotRatesOf, slotTermsOf, X_MAX, X_MIN } from '../invest/round';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { freeSlug } from './companies';
 import { actorOf, can, diff, isAdmin, mailOwners, offsetOf, page, permit, reasonField, record, tableQuery, type Change } from './core';
 import { ownFiles, publicFileUrl } from './files';
+import { notifyCompany } from '../notifications/company';
 
 type Tx = Prisma.TransactionClient;
 
@@ -48,14 +50,21 @@ export const risksOf = (p: { id: string; risks: string[]; riskIds: string[] }) =
   p.risks.map((text, i) => ({ id: p.riskIds[i] ?? `rsk_${p.id.slice(0, 8)}_${i}`, text }));
 export const newRiskId = () => `rsk_${randomUUID().slice(0, 12)}`;
 
-type Proposed = { targetCapCents?: number | null; startsAt?: string | null; endsAt?: string | null };
+type Proposed = {
+  targetCapCents?: number | null;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  /** Funding round low_risk: approve-er por campaign-e */
+  workEndsAt?: string | null;
+  payoutAt?: string | null;
+};
 export const proposedOf = (p: { proposed: Prisma.JsonValue }) => (p.proposed ?? {}) as Proposed;
 
 export async function productDtos(products: FullProduct[]) {
   const now = await clockNow();
   const ids = products.map((p) => p.id);
   const campaignIds = products.flatMap((p) => p.campaigns.at(-1)?.id ?? []);
-  const [running, autoRenew, watchers, pauses, requests] = await Promise.all([
+  const [running, autoRenew, watchers, pauses, requests, money, debts] = await Promise.all([
     prisma.listedInvestment.groupBy({ by: ['productId'], where: { productId: { in: ids }, status: { in: [...RUNNING] } }, _sum: { amountCents: true }, _count: true }),
     prisma.listedInvestment.groupBy({ by: ['productId'], where: { productId: { in: ids }, status: { in: [...RUNNING] }, autoRenew: true }, _count: true }),
     prisma.watchlistItem.groupBy({ by: ['productId'], where: { productId: { in: ids } }, _count: true }),
@@ -65,6 +74,8 @@ export async function productDtos(products: FullProduct[]) {
       _count: true,
     }),
     prisma.changeRequest.findMany({ where: { productId: { in: ids }, status: 'pending' }, select: { id: true, type: true, status: true, productId: true } }),
+    roundMoneys(products),
+    companyDebts([...new Set(products.map((p) => p.companyId))]),
   ]);
 
   return products.map((p) => {
@@ -79,6 +90,8 @@ export async function productDtos(products: FullProduct[]) {
       name: p.name,
       imageFileId: p.imageFileId,
       imageUrl: p.imageUrl,
+      // Gallery (0016): sorbochcho 6, prothom-ta cover
+      images: imagesOf(p),
       category: p.category,
       description: p.description,
       plans: p.plans,
@@ -113,6 +126,10 @@ export async function productDtos(products: FullProduct[]) {
         : null,
       // Approve-er age `campaign` null; draft-e deya man gulo ekhane
       proposedCampaign: c ? null : { targetCapCents: proposed.targetCapCents ?? null, startsAt: proposed.startsAt ?? null, endsAt: proposed.endsAt ?? null },
+      fundingModel: 'round' as const,
+      round: roundDto(p, c, money.get(p.id) ?? null),
+      // Reserve-er kache company-r dena: ar atkay na (0016), admin approve-er shomoy shotorko
+      companyDebtCents: c2n(debts.get(p.companyId) ?? 0n),
       reviewComments: p.reviewComments ?? [],
       openRequests: requests.filter((r) => r.productId === p.id).map(({ productId: _p, ...r }) => r),
       submittedAt: p.submittedAt && iso(p.submittedAt),
@@ -120,6 +137,69 @@ export async function productDtos(products: FullProduct[]) {
       createdAt: iso(p.createdAt),
     };
   });
+}
+
+/* ---------------------------------- round --------------------------------- */
+
+const c2n = (v: bigint) => centsToNumber(v);
+
+/** Shesh campaign-er round-er taka (admin docs 09, "Round money") */
+async function roundMoneys(products: FullProduct[]) {
+  const out = new Map<string, Awaited<ReturnType<typeof roundMoney>>>();
+  for (const p of products) {
+    const c = p.reviewStatus === 'approved' ? p.campaigns.at(-1) : undefined;
+    if (p.fundingModel !== 'round' || !c) continue;
+    out.set(p.id, await roundMoney(prisma, c, p.plans[0] ?? 'low_risk'));
+  }
+  return out;
+}
+
+async function companyDebts(companyIds: string[]) {
+  const out = new Map<string, bigint>();
+  await Promise.all(companyIds.map(async (id) => out.set(id, await roundDebtCents(prisma, id))));
+  return out;
+}
+
+/** Gallery-r file id ar url; purono product-e shudhu cover */
+export const imagesOf = (p: { imageFileIds: string[]; imageFileId: string | null; imageUrl: string | null }) =>
+  p.imageFileIds.length
+    ? p.imageFileIds.map((fileId) => ({ fileId, url: publicFileUrl(fileId) }))
+    : p.imageUrl
+      ? [{ fileId: p.imageFileId, url: p.imageUrl }]
+      : [];
+
+/** Admin ar company (malik) round-er shob dekhe, slot-er % soho; investor kokhono na */
+function roundDto(p: FullProduct, c: FullProduct['campaigns'][number] | undefined, money: Awaited<ReturnType<typeof roundMoney>> | null) {
+  const proposed = proposedOf(p);
+  const rates = slotRatesOf(p.slotRates);
+  const terms = slotTermsOf(p.slotTerms);
+  return {
+    plan: p.plans[0] ?? null,
+    ownContributionCents: p.ownContributionCents === null ? null : c2n(p.ownContributionCents),
+    fixedReturnPercent: p.fixedReturnPercent,
+    returnMinPercent: p.returnMinPercent,
+    returnMaxPercent: p.returnMaxPercent,
+    slotHours: [...p.slotHours].sort((a, b) => a - b),
+    slotRates: ROUND_SLOTS.filter((s) => rates[s] !== undefined).map((s) => ({ slotHours: s, percent: rates[s]! })),
+    slotTerms: ROUND_SLOTS.filter((s) => terms[s] !== undefined).map((s) => ({ slotHours: s, ...terms[s]! })),
+    workEndsAt: c ? c.workEndsAt && iso(c.workEndsAt) : (proposed.workEndsAt ?? null),
+    payoutAt: c ? c.payoutAt && iso(c.payoutAt) : (proposed.payoutAt ?? null),
+    money:
+      c && money
+        ? {
+            raisedCents: c2n(c.raisedAtCloseCents ?? c.poolCents),
+            releasedAt: c.releasedAt && iso(c.releasedAt),
+            releasedCents: c2n(c.releasedCents),
+            repaidCents: c2n(c.repaidCents),
+            runningCents: c2n(money.runningCents),
+            owedCents: c2n(money.owedCents),
+            cashCents: c2n(money.cashCents),
+            shortCents: c2n(money.shortCents),
+            reserveCents: c2n(c.reserveCents),
+            debtCents: c2n(money.debtCents),
+          }
+        : null,
+  };
 }
 
 export const productDto = async (id: string) => (await productDtos([await findProduct(prisma, id)]))[0]!;
@@ -130,20 +210,44 @@ const text = (max: number) => z.string().trim().max(max);
 const when = z.iso.datetime({ offset: true, error: 'Enter a date and time.' });
 const money = z.number().int().min(0).max(1_000_000_000_000);
 const percent = z.number().min(-100).max(10_000);
+// Draft-e khali field `null` ashe (admin docs 03, A35: shudhu name lage); notun draft-er moto khali man-e rakha hoy
+const blankText = (max: number) => text(max).nullable().transform((v) => v ?? "");
+const blankMoney = money.nullable().transform((v) => v ?? 0);
+const slot = z.union(ROUND_SLOTS.map((h) => z.literal(h)), { error: 'Use 4, 8, 12, 16 or 24 hours.' });
+const rate = z.number({ error: 'Enter a percent.' }).min(RATE_MIN, 'Between -100 and 1000.').max(RATE_MAX, 'Between -100 and 1000.');
+const rangePercent = z.number({ error: 'Enter a percent.' }).min(0, 'Between 0 and 1000.').max(RATE_MAX, 'Between 0 and 1000.');
+const times = z.number({ error: 'Enter a number, like 2 for 2x.' }).min(X_MIN, `Between ${X_MIN}x and ${X_MAX}x.`).max(X_MAX, `Between ${X_MIN}x and ${X_MAX}x.`);
+export const MAX_IMAGES = 6;
 
 export const productFields = z.object({
   name: text(120).min(2, 'Enter the product name.'),
   imageFileId: z.string().max(100).nullable(),
-  category: text(60),
-  description: text(5000),
+  imageFileIds: z.array(z.string().max(100)).max(MAX_IMAGES, `Up to ${MAX_IMAGES} images.`),
+  category: blankText(60),
+  description: blankText(5000),
   plans: z.array(z.enum(['high_risk', 'low_risk'])).max(2),
-  investorSharePercent: z.number().min(1, 'Between 1 and 100.').max(100, 'Between 1 and 100.'),
-  limits: z.object({ minInvestmentCents: money, maxInvestmentCents: money }).partial(),
-  forecast: z.object({ minPercent: percent, maxPercent: percent }).nullable(),
+  investorSharePercent: z.number().min(1, 'Between 1 and 100.').max(100, 'Between 1 and 100.').nullable().transform((v) => v ?? 0),
+  limits: z.object({ minInvestmentCents: blankMoney, maxInvestmentCents: blankMoney }).partial(),
+  forecast: z.object({ minPercent: percent.nullable(), maxPercent: percent.nullable() }).nullable(),
   metrics: z.object({ priceCents: money.nullable(), marginPercent: percent.nullable(), stockInMarket: z.number().int().min(0).max(1_000_000_000).nullable() }).partial(),
   risks: z.array(z.object({ id: z.string().max(60).optional(), text: text(500).min(1, 'Write the risk.') })).max(30),
   documents: z.array(z.object({ fileId: z.string().max(100), title: text(120).min(1, 'Name the document.') })).max(20),
   campaign: z.object({ targetCapCents: money.nullable(), startsAt: when.nullable(), endsAt: when.nullable() }).partial(),
+  // Classic bad (0016): shob notun product funding round
+  fundingModel: z.literal('round', { error: 'Products are funding rounds.' }),
+  round: z
+    .object({
+      ownContributionCents: money.nullable(),
+      fixedReturnPercent: z.number().min(0, 'Between 0 and 1000.').max(RATE_MAX, 'Between 0 and 1000.').nullable(),
+      returnMinPercent: rangePercent.nullable(),
+      returnMaxPercent: rangePercent.nullable(),
+      slotHours: z.array(slot).max(ROUND_SLOTS.length),
+      slotRates: z.array(z.object({ slotHours: slot, percent: rate })).max(ROUND_SLOTS.length),
+      slotTerms: z.array(z.object({ slotHours: slot, minX: times, maxX: times, reason: text(500) })).max(ROUND_SLOTS.length),
+      workEndsAt: when.nullable(),
+      payoutAt: when.nullable(),
+    })
+    .partial(),
 });
 export type ProductInput = Partial<z.output<typeof productFields>>;
 
@@ -152,6 +256,9 @@ export const GATED = [
   'name', 'category', 'plans', 'investorSharePercent',
   'limits.minInvestmentCents', 'limits.maxInvestmentCents', 'forecast.minPercent', 'forecast.maxPercent',
   'campaign.targetCapCents', 'campaign.startsAt', 'campaign.endsAt',
+  // Funding round (slot-er % na: seta live-e bodlano jay, shudhu notun invest-e lage)
+  'fundingModel', 'round.ownContributionCents', 'round.fixedReturnPercent', 'round.returnMinPercent', 'round.returnMaxPercent',
+  'round.slotHours', 'round.workEndsAt', 'round.payoutAt',
 ] as const;
 export type GatedPath = (typeof GATED)[number];
 
@@ -171,6 +278,14 @@ export function gatedValues(p: FullProduct): Record<GatedPath, unknown> {
     'campaign.targetCapCents': c ? Number(c.targetCapCents) : (proposed.targetCapCents ?? null),
     'campaign.startsAt': c ? iso(c.startsAt) : (proposed.startsAt ?? null),
     'campaign.endsAt': c ? iso(c.endsAt) : (proposed.endsAt ?? null),
+    fundingModel: p.fundingModel,
+    'round.ownContributionCents': p.ownContributionCents === null ? null : Number(p.ownContributionCents),
+    'round.fixedReturnPercent': p.fixedReturnPercent,
+    'round.returnMinPercent': p.returnMinPercent,
+    'round.returnMaxPercent': p.returnMaxPercent,
+    'round.slotHours': [...p.slotHours].sort((a, b) => a - b),
+    'round.workEndsAt': c ? c.workEndsAt && iso(c.workEndsAt) : (proposed.workEndsAt ?? null),
+    'round.payoutAt': c ? c.payoutAt && iso(c.payoutAt) : (proposed.payoutAt ?? null),
   };
 }
 
@@ -188,6 +303,14 @@ export function gatedChanges(p: FullProduct, input: ProductInput): Record<string
     'campaign.targetCapCents': input.campaign?.targetCapCents,
     'campaign.startsAt': input.campaign?.startsAt,
     'campaign.endsAt': input.campaign?.endsAt,
+    fundingModel: input.fundingModel,
+    'round.ownContributionCents': input.round?.ownContributionCents,
+    'round.fixedReturnPercent': input.round?.fixedReturnPercent,
+    'round.returnMinPercent': input.round?.returnMinPercent,
+    'round.returnMaxPercent': input.round?.returnMaxPercent,
+    'round.slotHours': input.round?.slotHours && [...new Set(input.round.slotHours)].sort((a, b) => a - b),
+    'round.workEndsAt': input.round?.workEndsAt,
+    'round.payoutAt': input.round?.payoutAt,
   };
   const current = gatedValues(p);
   const norm = (k: string, v: unknown) => (k.endsWith('At') && typeof v === 'string' ? Date.parse(v) : JSON.stringify(v));
@@ -205,7 +328,7 @@ export async function applyTerms(tx: Tx, productId: string, changes: Record<stri
   const errors: Record<string, string> = {};
   if (typeof v.name !== 'string' || v.name.trim().length < 2) errors.name = 'Enter the product name.';
   if (!Array.isArray(v.plans) || !v.plans.length || v.plans.some((x: string) => !['high_risk', 'low_risk'].includes(x))) errors.plans = 'Choose at least one plan.';
-  if (!(v.investorSharePercent >= 1 && v.investorSharePercent <= 100)) errors.investorSharePercent = 'Between 1 and 100.';
+  if (p.fundingModel !== 'round' && !(v.investorSharePercent >= 1 && v.investorSharePercent <= 100)) errors.investorSharePercent = 'Between 1 and 100.';
   if (!(Number.isInteger(v['limits.minInvestmentCents']) && v['limits.minInvestmentCents'] >= 100)) errors['limits.minInvestmentCents'] = 'At least $1.';
   if (!(Number.isInteger(v['limits.maxInvestmentCents']) && v['limits.maxInvestmentCents'] >= v['limits.minInvestmentCents'])) errors['limits.maxInvestmentCents'] = 'Not below the minimum.';
 
@@ -219,7 +342,33 @@ export async function applyTerms(tx: Tx, productId: string, changes: Record<stri
     if (Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) errors['campaign.endsAt'] = 'The end must be after the start.';
     else if ('campaign.endsAt' in changes && endsAt <= now) errors['campaign.endsAt'] = 'The end must be in the future.';
   }
+  const roundChange = Object.keys(changes).some((k) => k === 'fundingModel' || k.startsWith('round.'));
+  if ('fundingModel' in changes) errors.fundingModel = 'The funding model cannot change after approval.';
+  if (p.fundingModel === 'round' && (roundChange || campaignChange || 'plans' in changes)) {
+    Object.assign(errors, roundProblems(roundTermsOf(v), endsAt.toISOString(), now, slotRatesOf(p.slotRates), slotTermsOf(p.slotTerms)));
+    if ('round.workEndsAt' in changes && c.workEndsAt && c.workEndsAt <= now) errors['round.workEndsAt'] = 'The work has already ended.';
+    if ('round.payoutAt' in changes && new Date(v['round.payoutAt']) <= now) errors['round.payoutAt'] = 'The payout must be in the future.';
+  }
   if (Object.keys(errors).length) throw validationError(errors);
+
+  if (roundChange) {
+    await tx.listedProduct.update({
+      where: { id: p.id },
+      data: {
+        ownContributionCents: v['round.ownContributionCents'] === null ? null : BigInt(v['round.ownContributionCents']),
+        fixedReturnPercent: v['round.fixedReturnPercent'],
+        returnMinPercent: v['round.returnMinPercent'],
+        returnMaxPercent: v['round.returnMaxPercent'],
+        slotHours: v['round.slotHours'],
+      },
+    });
+    const payoutAt = v['round.payoutAt'] ? new Date(v['round.payoutAt']) : null;
+    await tx.campaign.update({ where: { id: c.id }, data: { workEndsAt: v['round.workEndsAt'] ? new Date(v['round.workEndsAt']) : null, payoutAt } });
+    // Low risk: shobar payout-er din ek; cholti investment-o notun dine
+    if (payoutAt && 'round.payoutAt' in changes) {
+      await tx.listedInvestment.updateMany({ where: { campaignId: c.id, status: { in: [...RUNNING] }, plan: 'low_risk', returnPercent: { not: null } }, data: { maturesAt: payoutAt } });
+    }
+  }
 
   await tx.listedProduct.update({
     where: { id: p.id },
@@ -251,20 +400,116 @@ export async function applyTerms(tx: Tx, productId: string, changes: Record<stri
   }
 }
 
+/* ------------------------------- round rules ------------------------------ */
+
+type RoundTerms = {
+  plans: string[];
+  fixedReturnPercent: number | null;
+  returnMinPercent: number | null;
+  returnMaxPercent: number | null;
+  slotHours: number[];
+  workEndsAt: string | null;
+  payoutAt: string | null;
+};
+
+const roundTermsOf = (v: Record<GatedPath, any>): RoundTerms => ({
+  plans: v.plans ?? [],
+  fixedReturnPercent: v['round.fixedReturnPercent'] ?? null,
+  returnMinPercent: v['round.returnMinPercent'] ?? null,
+  returnMaxPercent: v['round.returnMaxPercent'] ?? null,
+  slotHours: v['round.slotHours'] ?? [],
+  workEndsAt: v['round.workEndsAt'] ?? null,
+  payoutAt: v['round.payoutAt'] ?? null,
+});
+
+/**
+ * Funding round-er niyom (admin docs 03, "Funding rounds"): ek plan; low risk-e % ar tarikh-er krom
+ * (taka tola shesh < kaj shesh <= payout); high risk-e ontoto ek slot, prottek slot-er %.
+ */
+export function roundProblems(
+  t: RoundTerms,
+  endsAt: string | null | undefined,
+  now: Date,
+  rates: Partial<Record<number, number>>,
+  terms: Partial<Record<number, { minX: number; maxX: number }>> = {},
+) {
+  const f: Record<string, string> = {};
+  if (t.plans.length !== 1) {
+    f.plans = 'A funding round uses one plan: Low risk or High risk.';
+    return f;
+  }
+  if (t.plans[0] === 'low_risk') {
+    if (t.fixedReturnPercent === null || !(t.fixedReturnPercent > 0)) f['round.fixedReturnPercent'] = 'Enter the fixed return.';
+    // Investor range dekhe (0016); ashol % tar moddhe
+    const { returnMinPercent: lo, returnMaxPercent: hi } = t;
+    if (lo === null || hi === null) f['round.returnMinPercent'] = 'Enter the range investors see, like 7% to 10%.';
+    else if (lo > hi) f['round.returnMinPercent'] = 'The lowest must not be above the highest.';
+    else if (t.fixedReturnPercent !== null && (t.fixedReturnPercent < lo || t.fixedReturnPercent > hi)) {
+      f['round.fixedReturnPercent'] = `The return must be inside the range investors see (${lo}% to ${hi}%).`;
+    }
+    const end = endsAt ? Date.parse(endsAt) : NaN;
+    const work = t.workEndsAt ? Date.parse(t.workEndsAt) : NaN;
+    const pay = t.payoutAt ? Date.parse(t.payoutAt) : NaN;
+    if (Number.isNaN(work)) f['round.workEndsAt'] = 'Enter when the work ends.';
+    else if (!Number.isNaN(end) && work <= end) f['round.workEndsAt'] = 'The work must end after funding ends.';
+    if (Number.isNaN(pay)) f['round.payoutAt'] = 'Enter the payout date.';
+    else if (!Number.isNaN(work) && pay < work) f['round.payoutAt'] = 'The payout must be on or after the day the work ends.';
+    else if (pay <= now.getTime()) f['round.payoutAt'] = 'The payout must be in the future.';
+  } else {
+    if (!t.slotHours.length) f['round.slotHours'] = 'Open at least one slot.';
+    else if (t.slotHours.some((h) => rates[h] === undefined)) f['round.slotRates'] = 'Set the result for every open slot.';
+    else if (t.slotHours.some((h) => !terms[h])) f['round.slotTerms'] = 'Set the range investors see for every open slot.';
+    else {
+      const bad = t.slotHours.find((h) => terms[h]!.minX > terms[h]!.maxX || !percentInX(rates[h]!, terms[h]!));
+      if (bad !== undefined) {
+        const r = terms[bad]!;
+        f['round.slotTerms'] = r.minX > r.maxX ? `${bad} hours: the lowest must not be above the highest.` : `${bad} hours: the result must be inside ${r.minX}x to ${r.maxX}x.`;
+      }
+    }
+  }
+  return f;
+}
+
+/** Reserve-er kache ager round-er dena thakle company notun round khulte pare na */
+export async function roundDebtCents(db: Tx | typeof prisma, companyId: string) {
+  const rows = await db.campaign.findMany({ where: { product: { companyId } }, select: { reserveCents: true, reserveRepaidCents: true } });
+  return rows.reduce((n, c) => n + (c.reserveCents > c.reserveRepaidCents ? c.reserveCents - c.reserveRepaidCents : 0n), 0n);
+}
+const ratesJson = (list: { slotHours: number; percent: number }[]) =>
+  Object.fromEntries(list.map((r) => [String(r.slotHours), Math.round(r.percent * 100) / 100]));
+const termsJson = (list: { slotHours: number; minX: number; maxX: number; reason: string }[]) =>
+  Object.fromEntries(list.map((r) => [String(r.slotHours), { minX: Math.round(r.minX * 100) / 100, maxX: Math.round(r.maxX * 100) / 100, reason: r.reason }]));
+
 /** Je field-e approve lage na: description, image, document, metrics, risk */
 async function writeOpenFields(tx: Tx, p: FullProduct, input: ProductInput) {
   const data: Prisma.ListedProductUpdateInput = {};
   if (input.description !== undefined) data.description = input.description;
-  if (input.imageFileId !== undefined) {
+  if (input.imageFileIds !== undefined) {
+    // Gallery: prothom-ta cover (imageFileId/imageUrl-o)
+    const ids = [...new Set(input.imageFileIds)];
+    if (ids.length) await ownFiles(p.companyId, ids, 'product_image', 'imageFileIds');
+    data.imageFileIds = ids;
+    data.imageFileId = ids[0] ?? null;
+    data.imageUrl = ids[0] ? publicFileUrl(ids[0]) : null;
+  } else if (input.imageFileId !== undefined) {
     if (input.imageFileId) await ownFiles(p.companyId, [input.imageFileId], 'product_image', 'imageFileId');
     data.imageFileId = input.imageFileId;
     data.imageUrl = input.imageFileId ? publicFileUrl(input.imageFileId) : null;
+    data.imageFileIds = input.imageFileId ? [input.imageFileId] : [];
   }
   const m = input.metrics;
   if (m) {
     if (m.priceCents !== undefined) data.priceCents = m.priceCents === null ? null : BigInt(m.priceCents);
     if (m.marginPercent !== undefined) data.marginPercent = m.marginPercent;
     if (m.stockInMarket !== undefined) data.stockInMarket = m.stockInMarket;
+  }
+  if (input.round?.slotRates !== undefined) {
+    // Slot-er %: live round-eo bodlano jay; shudhu notun invest-e lage (purono gulo-te lock kora)
+    data.slotRates = ratesJson(input.round.slotRates);
+  }
+  if (input.round?.slotTerms !== undefined) {
+    // Estimate ar karon: slot-er %-er moto, notun invest-e lage
+    data.slotTerms = termsJson(input.round.slotTerms);
   }
   if (input.risks) {
     const known = new Set(risksOf(p).map((r) => r.id));
@@ -301,7 +546,14 @@ async function writeDraft(tx: Tx, p: FullProduct, input: ProductInput) {
     data.forecastMinPercent = input.forecast?.minPercent ?? null;
     data.forecastMaxPercent = input.forecast?.maxPercent ?? null;
   }
-  if (input.campaign) data.proposed = { ...proposedOf(p), ...input.campaign };
+  const r = input.round;
+  if (r?.ownContributionCents !== undefined) data.ownContributionCents = r.ownContributionCents === null ? null : BigInt(r.ownContributionCents);
+  if (r?.fixedReturnPercent !== undefined) data.fixedReturnPercent = r.fixedReturnPercent;
+  if (r?.returnMinPercent !== undefined) data.returnMinPercent = r.returnMinPercent;
+  if (r?.returnMaxPercent !== undefined) data.returnMaxPercent = r.returnMaxPercent;
+  if (r?.slotHours !== undefined) data.slotHours = [...new Set(r.slotHours)].sort((a, b) => a - b);
+  const dates = { ...(r?.workEndsAt !== undefined ? { workEndsAt: r.workEndsAt } : {}), ...(r?.payoutAt !== undefined ? { payoutAt: r.payoutAt } : {}) };
+  if (input.campaign || Object.keys(dates).length) data.proposed = { ...proposedOf(p), ...input.campaign, ...dates };
   await tx.listedProduct.update({ where: { id: p.id }, data });
 }
 
@@ -312,7 +564,8 @@ function problemsOf(p: FullProduct, startsAt: string | null | undefined, now: Da
   if (!p.category) f.category = 'Choose a category.';
   if (!p.description) f.description = 'Write a description.';
   if (!p.plans.length) f.plans = 'Choose at least one plan.';
-  if (!(p.investorSharePercent >= 1 && p.investorSharePercent <= 100)) f.investorSharePercent = 'Between 1 and 100.';
+  // Round-er lav nishchit ba slot-e deya: sales-er share lage na
+  if (p.fundingModel !== 'round' && !(p.investorSharePercent >= 1 && p.investorSharePercent <= 100)) f.investorSharePercent = 'Between 1 and 100.';
   if (p.minInvestmentCents < 100n) f['limits.minInvestmentCents'] = 'At least $1.';
   if (p.maxInvestmentCents < p.minInvestmentCents) f['limits.maxInvestmentCents'] = 'Not below the minimum.';
   if (!p.risks.length) f.risks = 'Add at least one risk.';
@@ -321,6 +574,11 @@ function problemsOf(p: FullProduct, startsAt: string | null | undefined, now: Da
   if (!proposed.endsAt) f['campaign.endsAt'] = 'Enter the end.';
   else if (startsAt && Date.parse(proposed.endsAt) <= Date.parse(startsAt)) f['campaign.endsAt'] = 'The end must be after the start.';
   else if (Date.parse(proposed.endsAt) <= now.getTime()) f['campaign.endsAt'] = 'The end must be in the future.';
+  const terms = {
+    plans: p.plans, fixedReturnPercent: p.fixedReturnPercent, returnMinPercent: p.returnMinPercent, returnMaxPercent: p.returnMaxPercent,
+    slotHours: p.slotHours, workEndsAt: proposed.workEndsAt ?? null, payoutAt: proposed.payoutAt ?? null,
+  };
+  Object.assign(f, roundProblems(terms, proposed.endsAt, now, slotRatesOf(p.slotRates), slotTermsOf(p.slotTerms)));
   return f;
 }
 
@@ -328,9 +586,13 @@ const snapshot = (p: FullProduct) => ({
   ...gatedValues(p),
   description: p.description,
   imageFileId: p.imageFileId,
+  imageFileIds: p.imageFileIds,
   metrics: { priceCents: p.priceCents === null ? null : Number(p.priceCents), marginPercent: p.marginPercent, stockInMarket: p.stockInMarket },
   risks: p.risks,
   documents: p.documents.map((d) => d.title),
+  // Audit-e slot-er % bodlano-o dhora pore
+  'round.slotRates': slotRatesOf(p.slotRates),
+  'round.slotTerms': slotTermsOf(p.slotTerms),
 });
 export const productChanges = (before: FullProduct, after: FullProduct): Change[] => diff(snapshot(before), snapshot(after));
 
@@ -364,7 +626,7 @@ companyProductsStaffRouter.post('/', permit('product.create'), async (req, res) 
   const slug = await freeSlug(`${company.name} ${input.name}`, (slug) => prisma.listedProduct.findUnique({ where: { slug }, select: { id: true } }));
   const id = await prisma.$transaction(async (tx) => {
     const created = await tx.listedProduct.create({
-      data: { slug, companyId: company.id, name: input.name, category: '', description: '', plans: [], investorSharePercent: 0, minInvestmentCents: 0n, maxInvestmentCents: 0n },
+      data: { slug, companyId: company.id, name: input.name, category: '', description: '', plans: [], investorSharePercent: 0, minInvestmentCents: 0n, maxInvestmentCents: 0n, fundingModel: 'round' },
     });
     await writeDraft(tx, await findProduct(tx, created.id), input);
     await record(tx, req, { action: 'product.create', entity: 'ListedProduct', entityId: created.id, label: input.name });
@@ -431,6 +693,7 @@ companyProductsStaffRouter.post('/:id/submit', permit('product.submit'), async (
   const p = await productOf(req);
   if (p.reviewStatus === 'in_review') throw new ApiError(409, 'in_review', 'This product is already being reviewed.');
   if (p.reviewStatus === 'approved') throw new ApiError(409, 'invalid_review_status', 'This product is already approved.');
+  // Reserve-er dena thakleo submit kora jay (0016); admin approve-er shomoy shotorko dekhe
   const problems = problemsOf(p, proposedOf(p).startsAt, await clockNow());
   if (Object.keys(problems).length) throw validationError(problems);
   await prisma.$transaction(async (tx) => {
@@ -478,6 +741,10 @@ adminProductsStaffRouter.post('/:id/approve', permit('product.review'), async (r
   const problems = problemsOf(p, startsAt, now);
   if (Object.keys(problems).length) throw validationError(problems);
   const start = new Date(startsAt);
+  const roundDates =
+    p.plans[0] === 'low_risk'
+      ? { workEndsAt: new Date(proposed.workEndsAt!), payoutAt: new Date(proposed.payoutAt!) }
+      : {};
   const effectiveFrom = new Date(floorTo(start.getTime(), HOUR_MS));
 
   await prisma.$transaction(async (tx) => {
@@ -488,7 +755,7 @@ adminProductsStaffRouter.post('/:id/approve', permit('product.review'), async (r
     if (claimed.count !== 1) throw new ApiError(409, 'already_decided', 'The product changed. Reload and try again.');
     const round = (p.campaigns.at(-1)?.round ?? 0) + 1;
     await tx.campaign.create({
-      data: { productId: p.id, round, status: start <= now ? 'live' : 'scheduled', targetCapCents: BigInt(proposed.targetCapCents!), startsAt: start, endsAt: new Date(proposed.endsAt!) },
+      data: { productId: p.id, round, status: start <= now ? 'live' : 'scheduled', targetCapCents: BigInt(proposed.targetCapCents!), startsAt: start, endsAt: new Date(proposed.endsAt!), ...roundDates },
     });
     await tx.unitValueFormula.upsert({
       where: { productId_effectiveFrom: { productId: p.id, effectiveFrom } },
@@ -496,6 +763,12 @@ adminProductsStaffRouter.post('/:id/approve', permit('product.review'), async (r
       update: {},
     });
     await record(tx, req, { action: 'product.approve', entity: 'ListedProduct', entityId: p.id, label: p.name, companyId: p.companyId, reason: body.reason });
+    await notifyCompany(tx, p.companyId, {
+      type: 'product_approved',
+      title: `${p.name} is approved`,
+      body: start <= now ? 'It is live for investors now.' : `Investors see it as coming soon. It goes live on ${start.toISOString().slice(0, 16).replace('T', ' ')} UTC.`,
+      productId: p.id,
+    });
   });
   invalidateCatalog();
   void mailOwners(p.companyId, `${p.name} is approved`, `${p.name} is approved and published.`);
@@ -523,6 +796,7 @@ adminProductsStaffRouter.post('/:id/request-changes', permit('product.review'), 
     });
     if (claimed.count !== 1) throw new ApiError(409, 'invalid_review_status', 'This product is not waiting for review.');
     await record(tx, req, { action: 'product.request_changes', entity: 'ListedProduct', entityId: p.id, label: p.name, companyId: p.companyId });
+    await notifyCompany(tx, p.companyId, { type: 'changes_requested', title: `Changes needed: ${p.name}`, body: comments.map((c) => c.message).join(' '), productId: p.id });
   });
   void mailOwners(p.companyId, `Changes needed: ${p.name}`, comments.map((c) => `- ${c.field ? `${c.field}: ` : ''}${c.message}`).join('\n'));
   res.json(await productDto(p.id));

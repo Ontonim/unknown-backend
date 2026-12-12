@@ -13,6 +13,8 @@ import { processEvent } from './events';
 import { getEmergency } from '../../lib/settings';
 import { provider } from './provider';
 import { confirmWithdrawal, quoteWithdrawal, releaseExpired, requestWithdrawal } from './withdrawals';
+import { cancelRequest, createRequest, currentRequest, startDeposit, submitTx, toDepositRequest } from '../chain/deposits';
+import { CHAIN_NETWORKS } from '../chain/types';
 
 const investor = [authenticate, requireRole('USER')];
 const idParam = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'We could not find that.') });
@@ -65,7 +67,11 @@ wallet.get('/transactions/:id', ...investor, async (req, res) => {
 
 // 36
 wallet.get('/deposit-options', ...investor, async (_req, res) => {
-  const rows = await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] });
+  const active = provider();
+  // Provider ja chalate pare shudhu ta-i (amader chain: USDT TRC20 ar BEP20)
+  const rows = (await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] })).filter(
+    (s) => !active?.supports || active.supports(s.asset, s.network),
+  );
   const paused = await getEmergency();
   res.json({
     currency: CURRENCY,
@@ -95,6 +101,10 @@ wallet.get('/deposit-address', ...investor, async (req, res) => {
   const setting = await networkSetting(q.asset, q.network);
   const active = provider();
   if (!setting || !active || !openState(setting).depositsOpen) throw depositsPaused();
+  if (active.name === 'chain') {
+    // Investor-er nijer address nai: token, poriman, tarpor address (37a)
+    throw new ApiError(409, 'deposit_request_required', 'Enter the amount first. We then show the address and the exact amount to send.');
+  }
 
   const key = { userId_asset_network: { userId, ...q } };
   let row = await prisma.depositAddress.findUnique({ where: key });
@@ -112,6 +122,55 @@ wallet.get('/deposit-address', ...investor, async (req, res) => {
     minDepositCents: centsToNumber(setting.minDepositCents),
     confirmationsRequired: setting.confirmationsRequired,
   });
+});
+
+// 37a-d: deposit token (TRC20 / BEP20): network -> token; poriman -> address, 10 minute; TXID -> live check
+const chainNetwork = z.enum(CHAIN_NETWORKS, { error: 'Choose TRON or BEP-20.' });
+const tokenField = z.string({ error: 'This deposit page has expired. Start again.' }).min(10).max(400);
+/** Browser-er gopon man ba tar SHA-256: 64 hex */
+const browserHex = z.string({ error: 'This deposit page has expired. Start again.' }).regex(/^[0-9a-f]{64}$/, 'This deposit page has expired. Start again.');
+const chainOnly = () => {
+  if (provider()?.name !== 'chain') throw depositsPaused();
+};
+
+wallet.get('/deposit-requests/current', ...investor, async (req, res) => {
+  const row = await currentRequest(req.auth!.id);
+  res.json({ request: row ? toDepositRequest(row) : null });
+});
+
+// 37a: network bachhle secret token
+wallet.post('/deposit-tokens', ...investor, async (req, res) => {
+  chainOnly();
+  const body = parse(z.object({ network: chainNetwork }), req.body);
+  res.status(201).json(await startDeposit(req.auth!.id, req.auth!.kycStatus, body.network));
+});
+
+// 37b: poriman -> amader address (random), 10 minute
+wallet.post('/deposit-requests', ...investor, async (req, res) => {
+  chainOnly();
+  const body = parse(z.object({ network: chainNetwork, amountCents: amount, token: tokenField, clientProof: browserHex }), req.body);
+  const row = await createRequest(req.auth!.id, req.auth!.kycStatus, body.network, BigInt(body.amountCents), body.token, body.clientProof);
+  res.status(201).json(toDepositRequest(row));
+});
+
+// 37c: TXID dilo -> chain-e live; "checking" hole app abar chalay
+wallet.post('/deposit-requests/:id/submit', ...investor, async (req, res) => {
+  chainOnly();
+  const { id } = parse(idParam, req.params);
+  const body = parse(
+    z.object({
+      token: tokenField,
+      clientSecret: browserHex.optional(),
+      txHash: z.string({ error: 'Paste the transaction ID (TXID).' }).trim().min(1, 'Paste the transaction ID (TXID).').max(100, 'That is too long for a TXID.'),
+    }),
+    req.body,
+  );
+  res.json(await submitTx(req.auth!.id, id, body.token, body.txHash, body.clientSecret));
+});
+
+wallet.delete('/deposit-requests/:id', ...investor, async (req, res) => {
+  await cancelRequest(req.auth!.id, parse(idParam, req.params).id);
+  res.status(204).end();
 });
 
 // 38

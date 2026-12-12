@@ -16,6 +16,8 @@ authRouter.use((_req, res, next) => {
 
 const ctx = (req: Request) => ({ ip: req.ip, userAgent: req.get('user-agent') });
 const bodyField = (req: Request, f: string) => String((req.body as Record<string, unknown> | undefined)?.[f] ?? '').toLowerCase();
+/** Username ba mobile: ek-i number je bhabei lekha hok (017… / +88017…) ek-i bucket */
+const loginKey = (id: string) => normalizeMobile(id.trim()) ?? id.trim();
 
 // Brute-force/abuse protection (IP + target username/mobile)
 const registerLimit = makeLimiter({ prefix: 'reg', points: 10, durationSec: 3600, message: 'Too many sign-ups. Try again later.' });
@@ -31,7 +33,7 @@ const loginLimit = makeLimiter({
   prefix: 'login',
   points: 10,
   durationSec: 60,
-  key: (req) => `${req.ip}:${bodyField(req, 'username')}`,
+  key: (req) => `${req.ip}:${loginKey(bodyField(req, 'identifier') || bodyField(req, 'username'))}`,
   message: 'Too many sign-in attempts. Try again in a minute.',
 });
 const otpVerifyLimit = makeLimiter({
@@ -90,6 +92,14 @@ authRouter.post('/otp/verify', otpVerifyLimit, async (req, res) => {
 authRouter.post('/otp/resend', otpResendLimit, async (req, res) => {
   const body = schema.otpResendSchema.parse(req.body);
   res.json(await svc.resendOtp(body));
+});
+
+// Register form-er live check. Account ache kina bole dey, tai IP dhore minute ar ghonta duto seema
+const checkMinuteLimit = makeLimiter({ prefix: 'avail', points: 30, durationSec: 60 });
+const checkHourLimit = makeLimiter({ prefix: 'availh', points: 200, durationSec: 3600 });
+
+authRouter.post('/availability', checkMinuteLimit, checkHourLimit, async (req, res) => {
+  res.json(await svc.availability(schema.availabilitySchema.parse(req.body)));
 });
 
 authRouter.post('/login', loginLimit, async (req, res) => {

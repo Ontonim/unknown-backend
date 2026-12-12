@@ -23,6 +23,7 @@ import { investRouter } from './modules/invest/routes';
 import { publicSiteRouter } from './modules/public/routes';
 import { kycRouter } from './modules/kyc/routes';
 import { notificationsRouter } from './modules/notifications/routes';
+import { teamLogosRouter, teamsRouter } from './modules/teams/routes';
 import { accountRouter } from './modules/account/routes';
 import { statementFilesRouter, statementsRouter } from './modules/statements/routes';
 import { browseRouter } from './modules/browse/routes';
@@ -32,6 +33,7 @@ import { v1Cors } from './modules/vestora/core/http';
 import { staffRouter } from './modules/staff/auth';
 import { publicFilesRouter } from './modules/staff/files';
 import { staffAdminRouter, staffCompanyRouter } from './modules/staff/routes';
+import { investorLiveRouter, liveAfterWrite, staffLiveRouter } from './modules/live/routes';
 
 /** Log-e secret URL jabe na: invite token, signed download link */
 const safeUrl = (url = '') =>
@@ -57,6 +59,8 @@ export function createApp() {
   // Payment provider webhook: signature kacha body-r upor, tai JSON parser-er age
   app.use('/api/webhooks/crypto', cryptoWebhookRouter);
   app.use(express.json({ limit: '100kb' }));
+  // Shofol write-er por live shongket (modules/live): screen-gulo shathe shathe abar pore
+  app.use(liveAfterWrite);
   app.use(
     pinoHttp({
       logger,
@@ -88,6 +92,9 @@ export function createApp() {
   // Shob /api endpoint: general rate limit + route
   app.use('/api', rateLimit);
   // Admin + company app (docs/admin/backend-docs): nijer session, investor route-er age
+  // Live stream (SSE): investor ar admin/company, nijer login diye
+  app.use('/api/stream', investorLiveRouter);
+  app.use('/api/staff/live', staffLiveRouter);
   app.use('/api/staff', staffRouter);
   app.use('/api/public-files', publicFilesRouter); // logo, product image
   app.use('/api/admin', staffAdminRouter);
@@ -102,6 +109,8 @@ export function createApp() {
   app.use('/api/statement-files', statementFilesRouter); // signed link, login chhara
   app.use('/api/kyc', kycRouter);
   app.use('/api/notifications', notificationsRouter);
+  app.use('/api/teams', teamsRouter); // investor team
+  app.use('/api/team-logos', teamLogosRouter);
   app.use('/api/wallet', walletRouter);
   app.use('/api/deposits', depositsRouter);
   app.use('/api/withdrawals', withdrawalsRouter);

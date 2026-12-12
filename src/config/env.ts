@@ -50,8 +50,27 @@ const schema = z.object({
   DEMO_LOG_CODES: z.enum(['true', 'false']).default('false'),
 
   // ---- Crypto wallet ----
-  CRYPTO_PROVIDER: z.enum(['none', 'test']).default('none'), // test = nokol provider, shudhu non-production
+  // test = nokol provider (shudhu non-production); chain = amader nijer USDT wallet, TRC20 + BEP20 (tron = purono naam, ek-i jinish)
+  CRYPTO_PROVIDER: z.enum(['none', 'test', 'tron', 'chain']).default('none'),
   CRYPTO_WEBHOOK_SECRET: optional,
+  // ---- Tron (CRYPTO_PROVIDER=chain) ----
+  TRON_NETWORK: z.enum(['nile', 'mainnet']).default('nile'), // nile = Tron-er test network, nokol USDT
+  TRONGRID_API_KEY: optional,
+  TRON_USDT_CONTRACT: optional, // na dile oi network-er USDT contract
+  TRON_WATCH_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(20),
+  // ---- BNB Smart Chain (BEP20) ----
+  BSC_NETWORK: z.enum(['testnet', 'mainnet']).default('testnet'),
+  BSC_RPC_URL: optional, // eth_getLogs chalu emon RPC (NodeReal, QuickNode, Ankr): public dataseed-e logs bondho
+  BSC_USDT_CONTRACT: optional, // na dile oi network-er USDT
+  BSC_CONFIRMATIONS: z.coerce.number().int().min(1).max(200).default(15),
+  BSC_LOG_RANGE: z.coerce.number().int().min(10).max(50_000).default(1000), // ek eth_getLogs-e eto block
+  // ---- Payout (server nije withdraw pathay) ----
+  // Key gula encrypted (scripts/set-payout-key.ts); master key alada. Kokhono DB, API ba log-e na.
+  WALLET_MASTER_KEY: optional, // 64 hex (32 byte)
+  TRON_PAYOUT_KEY_ENC: optional,
+  BSC_PAYOUT_KEY_ENC: optional,
+  AUTO_SEND_MAX_CENTS: z.coerce.number().int().min(0).default(500_000), // ek withdraw $5,000 porjonto nije; beshi hole admin hate
+  AUTO_SEND_DAILY_CENTS: z.coerce.number().int().min(0).default(2_000_000), // 24 ghonta-y $20,000 porjonto
 
   // ---- Investment engine ----
   // Demo mode: admin "advance time" button kaj kore (production-e default off)

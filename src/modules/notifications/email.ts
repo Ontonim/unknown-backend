@@ -28,6 +28,19 @@ export const EMAIL_RULE: Record<NotificationType, Switch | 'always' | null> = {
   kyc_rejected: 'always',
   new_device: 'always',
   platform_message: null, // docs-e bola nai
+  // Funding round (0016): shudhu app-er bhitore, email na
+  invested: null,
+  funding_closed: null,
+  product_live: null,
+  // Investor team: shudhu app-er bhitore
+  team_invite: null,
+  team_join_request: null,
+  team_request_approved: null,
+  team_request_rejected: null,
+  team_removed: null,
+  team_role_changed: null,
+  team_leader_changed: null,
+  team_closed: null,
 };
 
 const enabled = () => env.NODE_ENV !== 'production';

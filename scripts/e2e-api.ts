@@ -287,6 +287,21 @@ async function main() {
   const session = (await login({ username: p.username.toUpperCase(), password, role: 'USER' })).body;
   assert.equal(session.user.username, p.username);
 
+  // Mobile number diye-o login: +88017…, 017… (local), ar purono `username` field-e number
+  const local = p.mobile.replace(/^\+88/, '');
+  for (const body of [{ identifier: p.mobile }, { identifier: local }, { identifier: ` ${local.slice(0, 5)}-${local.slice(5)} ` }, { username: local }]) {
+    const viaMobile = await login({ ...body, password, role: 'USER' });
+    assert.equal(viaMobile.status, 200, JSON.stringify(viaMobile.body));
+    assert.equal(viaMobile.body.user.username, p.username);
+  }
+  assert.equal((await login({ identifier: p.username, password, role: 'USER' })).body.user.username, p.username);
+  const wrongPwMobile = await login({ identifier: local, password: 'nope12345', role: 'USER' });
+  assert.equal(wrongPwMobile.status, 401);
+  assert.deepEqual(wrongPwMobile.body, wrongPw.body, 'mobile-e bhul password-o ek-i answer');
+  assert.deepEqual((await login({ identifier: '01999999999', password, role: 'USER' })).body, wrongPw.body, 'ojana number-e ek-i answer');
+  await expect(422, null, 'POST', '/api/auth/login', { body: { password } });
+  log('login: username ba mobile (+88/local/space-dash), ek-i bhul answer');
+
   const rotated = await expect(200, null, 'POST', '/api/auth/refresh', { body: { refreshToken: session.refreshToken } });
   assert.notEqual(rotated.body.refreshToken, session.refreshToken);
   assert.equal(rotated.body.user.kycStatus, 'not_started');
@@ -360,7 +375,7 @@ async function main() {
   const reg2 = `E2E-${run}`;
   const application = {
     company: { name: 'SunHarvest Ltd', country: 'BD', registrationNumber: reg2, website: null, sector: 'energy', annualRevenueBand: '1m_5m', raiseBand: '250k_1m' },
-    contact: { fullName: 'Nadia Karim', jobTitle: 'CEO', email: 'nadia@sunharvest.example', phone: '+8801712345678' },
+    contact: { fullName: 'Nadia Karim', jobTitle: 'CEO', email: `nadia-${run}@sunharvest.example`, phone: '+8801712345678' },
     confirmedAuthorised: true,
     acceptedTerms: true,
   };
@@ -541,6 +556,14 @@ async function main() {
   assert.ok(queue.body.total >= 1);
   const item = queue.body.data.find((x: Json) => x.investorId === kid);
   keys(item, 'investorId fullName country documentType submittedAt waitingHours flags');
+  // Search ar filter (A75): naam diye pawa jay, onno document/desh-e na
+  const name = encodeURIComponent(String(item.fullName).slice(0, 4));
+  assert.ok((await expect(200, null, 'GET', `/api/admin/kyc?limit=100&q=${name}`, { token: admin })).body.data.some((x: Json) => x.investorId === kid));
+  assert.ok((await expect(200, null, 'GET', `/api/admin/kyc?limit=100&q=${kid}`, { token: admin })).body.data.some((x: Json) => x.investorId === kid));
+  const otherDoc = item.documentType === 'passport' ? 'national_id' : 'passport';
+  assert.ok(!(await expect(200, null, 'GET', `/api/admin/kyc?limit=100&documentType=${otherDoc}`, { token: admin })).body.data.some((x: Json) => x.investorId === kid));
+  assert.ok(!(await expect(200, null, 'GET', '/api/admin/kyc?limit=100&q=zzzz-no-such-person', { token: admin })).body.data.length);
+  await expect(422, 'validation_failed', 'GET', '/api/admin/kyc?documentType=selfie', { token: admin });
   const reasons = await expect(200, null, 'GET', '/api/admin/kyc/reject-reasons', { token: admin });
   assert.equal(reasons.body.length, 7);
 

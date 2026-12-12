@@ -1,3 +1,4 @@
+import { audience, withLive } from '../lib/live';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { clockNow } from '../lib/clock';
@@ -12,6 +13,7 @@ import { sendPendingEmails } from '../modules/notifications/email';
 import { runLifecycleTick } from '../modules/staff/requests';
 import { runDataLateTick } from '../modules/staff/content';
 import { runLedgerCheckTick } from '../modules/staff/treasury';
+import { runCompanyNotificationTick } from '../modules/notifications/company';
 
 const BATCH = 200;
 
@@ -177,11 +179,13 @@ async function safeTick() {
   running = true;
   // Duto alada: ekta fail korleo onno-ta chole
   await runSettlementTick().catch((err) => logger.error({ err }, 'settlement tick failed')); // purono BDT marketplace
-  await runLifecycleTick().catch((err) => logger.error({ err }, 'lifecycle tick failed')); // campaign status, request (admin doc 03)
-  await runPayoutTick().catch((err) => logger.error({ err }, 'payout tick failed')); // investor investment (doc 07)
+  // Live: kichu bodlale admin, company (market shune) ar chhoya investor-ra shathe shathe dekhe
+  await withLive('campaigns', [audience.staff, audience.market], runLifecycleTick, (r) => r.changed > 0).catch((err) => logger.error({ err }, 'lifecycle tick failed')); // campaign status, request (admin doc 03)
+  await withLive('investments', [audience.staff, audience.market], runPayoutTick, (r) => r.paid + r.completed + r.calculating > 0).catch((err) => logger.error({ err }, 'payout tick failed')); // investor investment (doc 07)
   await sendClosingSoon().catch((err) => logger.error({ err }, 'closing soon job failed')); // doc 08
+  await runCompanyNotificationTick().catch((err) => logger.error({ err }, 'company notification job failed')); // 0016: daily summary, payout soon
   await runDataLateTick().catch((err) => logger.error({ err }, 'data late job failed')); // admin doc 04
-  await runLedgerCheckTick().catch((err) => logger.error({ err }, 'ledger check failed')); // admin doc 09, ghonta-y
+  await withLive('treasury', [audience.staff], runLedgerCheckTick, (r) => r !== null).catch((err) => logger.error({ err }, 'ledger check failed')); // admin doc 09, ghonta-y
   await sendPendingEmails().catch((err) => logger.error({ err }, 'email job failed')); // demo: console
   running = false;
 }

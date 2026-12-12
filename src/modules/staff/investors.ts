@@ -10,6 +10,7 @@ import { clockNow } from '../../lib/clock';
 import { runIdempotent } from '../../lib/idempotency';
 
 import { invalidateAuthUser } from '../../middleware/auth';
+import { onAccountStopped } from '../teams/service';
 import { endActAs } from '../auth/actAs';
 import { endSessions } from '../auth/sessions';
 import { sendSecurityCode } from '../auth/codes';
@@ -57,20 +58,23 @@ const rowOf = (u: Investor, total: bigint) => ({
   lastSeenAt: (u.lastSeenAt ?? u.lastLoginAt) && iso((u.lastSeenAt ?? u.lastLoginAt)!),
 });
 
-async function investorAdmin(id: string) {
-  const u = await findInvestor(id);
-  const k = u.kycCheck;
-  const [wallet, portfolio, investments, deposits, withdrawals, openActAs, total] = await Promise.all([
+/**
+ * Shob query ek shathe: investor khoja, wallet, portfolio ar count gulo kono tar jonno opekkha kore na,
+ * tai DB-te ek round-trip-er shomoy lage (age 3-4 ta por por chilo). `found` dile sheta-i use hoy.
+ */
+async function investorAdmin(id: string, found?: Promise<Investor>) {
+  const [u, wallet, portfolio, investments, deposits, withdrawals, openActAs] = await Promise.all([
+    found ?? findInvestor(id),
     investorWalletSummary(id),
-    portfolioSummary(id, await clockNow()),
+    clockNow().then((now) => portfolioSummary(id, now)),
     prisma.listedInvestment.count({ where: { userId: id } }),
     prisma.walletTransaction.count({ where: { userId: id, type: 'deposit' } }),
     prisma.cryptoWithdrawal.count({ where: { userId: id, confirmedAt: { not: null } } }),
     prisma.actAsSession.count({ where: { userId: id, endedAt: null, endsAt: { gt: new Date() } } }),
-    totals([id]),
   ]);
+  const k = u.kycCheck;
   return {
-    ...rowOf(u, total.get(id) ?? 0n),
+    ...rowOf(u, BigInt(wallet.totalCents)),
     phone: u.mobile,
     email: u.email,
     address: k?.line1 ? { line1: k.line1, line2: k.line2, city: k.city, postcode: k.postcode, country: k.country } : null,
@@ -92,6 +96,11 @@ const listQuery = tableQuery.extend({
   kycStatus: z.enum(['not_started', 'pending', 'approved', 'rejected']).optional(),
   country: z.string().length(2).optional(),
 });
+
+// List-e wallet shathe-i ane: balance-er jonno alada query lage na
+const listInclude = { kycCheck: true, investorWallet: true } as const;
+type ListUser = Prisma.UserGetPayload<{ include: typeof listInclude }>;
+const walletTotal = (w: ListUser['investorWallet']) => (w ? w.availableCents + w.lockedLowRiskCents + w.inHighRiskCents + w.pendingCents : 0n);
 
 // A67
 adminInvestorsRouter.get('/', permit('investor.read'), async (req, res) => {
@@ -123,7 +132,7 @@ adminInvestorsRouter.get('/', permit('investor.read'), async (req, res) => {
   const dir = q.sort?.startsWith('-') ? ('desc' as const) : ('asc' as const);
   const skip = offsetOf(q.cursor);
   let total: number;
-  let users: Investor[];
+  let users: ListUser[];
   if (sort === 'totalCents') {
     // Balance alada table-e: id shajiye tarpor page
     const all = await prisma.user.findMany({ where, select: { id: true } });
@@ -134,29 +143,32 @@ adminInvestorsRouter.get('/', permit('investor.read'), async (req, res) => {
       .map((u) => u.id)
       .sort((a, b) => sign * Number((sums.get(a) ?? 0n) - (sums.get(b) ?? 0n)) || a.localeCompare(b))
       .slice(skip, skip + q.limit);
-    const found = await prisma.user.findMany({ where: { id: { in: ids } }, include: { kycCheck: true } });
+    const found = await prisma.user.findMany({ where: { id: { in: ids } }, include: listInclude });
     users = ids.map((id) => found.find((u) => u.id === id)!);
   } else {
     [total, users] = await Promise.all([
       prisma.user.count({ where }),
       prisma.user.findMany({
         where,
-        include: { kycCheck: true },
+        include: listInclude,
         orderBy: [sort === 'name' ? { username: dir } : { createdAt: sort === 'joinedAt' ? dir : 'desc' }, { id: 'asc' }],
         skip,
         take: q.limit,
       }),
     ]);
   }
-  const sums = await totals(users.map((u) => u.id));
-  res.json(page(users.map((u) => rowOf(u, sums.get(u.id) ?? 0n)), q, total));
+  res.json(page(users.map((u) => rowOf(u, walletTotal(u.investorWallet))), q, total));
 });
 
 // A68: puro phone/email, tai audit
 adminInvestorsRouter.get('/:id', permit('investor.read'), async (req, res) => {
   const { id } = parse(idParam, req.params);
-  const body = await investorAdmin(id);
-  await record(prisma, req, { action: 'investor.view', entity: 'User', entityId: id, label: body.fullName });
+  const found = findInvestor(id);
+  // Audit ar data ek shathe: investor paoa gelei view likha hoy, baki query-r jonno opekkha na kore
+  const [body] = await Promise.all([
+    investorAdmin(id, found),
+    found.then((u) => record(prisma, req, { action: 'investor.view', entity: 'User', entityId: id, label: u.kycCheck?.fullName ?? u.username })),
+  ]);
   res.json(body);
 });
 
@@ -213,6 +225,7 @@ for (const action of ['freeze', 'unfreeze'] as const) {
           where: { id },
           data: { accountStatus: to, frozen: to === 'frozen' ? { at: iso(new Date()), by: actorOf(req), reason } : Prisma.DbNull },
         });
+        if (to === 'frozen') await onAccountStopped(tx, id, 'frozen'); // team leader hole leadership onnojoner
         await record(tx, req, { action: `investor.${action}`, entity: 'User', entityId: id, label: u.username, reason, changes: [{ field: 'status', before: u.accountStatus, after: to }] });
       });
       await invalidateAuthUser(id);
@@ -233,6 +246,7 @@ adminInvestorsRouter.post('/:id/close', permit('investor.freeze'), async (req, r
     const running = await tx.listedInvestment.count({ where: { userId: id, status: { in: [...RUNNING] } } });
     if (total > 0n || running) throw new ApiError(409, 'not_empty', 'This account still has money or a running investment.');
     await tx.user.update({ where: { id }, data: { accountStatus: 'closed', closedAt: new Date() } });
+    await onAccountStopped(tx, id, 'closed'); // team theke ber
     await record(tx, req, { action: 'investor.close', entity: 'User', entityId: id, label: u.username, reason });
   });
   await endSessions(id);
@@ -265,12 +279,11 @@ adminInvestorsRouter.post('/:id/send-password-reset', permit('investor.edit'), a
 // A73
 adminInvestorsRouter.get('/:id/devices', permit('investor.read'), async (req, res) => {
   const { id } = parse(idParam, req.params);
-  await findInvestor(id);
-  const rows = await prisma.refreshToken.findMany({
+  const [, rows] = await Promise.all([findInvestor(id), prisma.refreshToken.findMany({
     where: { userId: id, revokedAt: null, expiresAt: { gt: new Date() }, NOT: { sessionId: { startsWith: 'actas-' } } },
     orderBy: { lastActiveAt: 'desc' },
     take: 100,
-  });
+  })]);
   res.json(rows.map((r) => ({ id: r.sessionId, name: deviceName(r.userAgent), location: null, lastActiveAt: iso(r.lastActiveAt), current: false })));
 });
 
@@ -288,8 +301,8 @@ const noteDto = (n: { id: string; body: string; by: Prisma.JsonValue; createdAt:
 
 adminInvestorsRouter.get('/:id/notes', permit('investor.read'), async (req, res) => {
   const { id } = parse(idParam, req.params);
-  await findInvestor(id);
-  res.json((await prisma.investorNote.findMany({ where: { userId: id }, orderBy: { createdAt: 'desc' } })).map(noteDto));
+  const [, notes] = await Promise.all([findInvestor(id), prisma.investorNote.findMany({ where: { userId: id }, orderBy: { createdAt: 'desc' } })]);
+  res.json(notes.map(noteDto));
 });
 
 adminInvestorsRouter.post('/:id/notes', permit('investor.edit'), async (req, res) => {

@@ -6,9 +6,11 @@ import { Router } from 'express';
 import { z } from 'zod';
 import type { KycStep, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
+import { cacheDel, INBOX_CACHE_KEY } from '../../lib/cache';
 import { audit } from '../../lib/audit';
 import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
 import { invalidateAuthUser, requireRole } from '../../middleware/auth';
+import { onAccountStopped } from '../teams/service';
 import { notify } from '../notifications/service';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
@@ -30,14 +32,18 @@ export const REJECT_REASONS = [
   { reasonCode: 'address_incomplete', reason: 'We need a full address, including the postcode.', redoStep: 'address' },
 ] as const satisfies readonly { reasonCode: string; reason: string; redoStep: KycStep }[];
 
+const emptyAsUndefined = (v: unknown) => (v === null || v === '' ? undefined : v);
 const queueQuery = cursorPageQuery.extend({
   status: z.enum(['pending', 'approved', 'rejected']).default('pending'),
   limit: z.coerce.number().int().min(1).max(100).default(25),
+  // Search: naam, username, mobile ba investor id; filter: document ar desh
+  q: z.preprocess(emptyAsUndefined, z.string().trim().max(100).optional()),
+  documentType: z.preprocess(emptyAsUndefined, z.enum(['passport', 'national_id', 'driving_licence']).optional()),
+  country: z.preprocess(emptyAsUndefined, z.string().trim().toUpperCase().length(2).optional()),
 });
 const queueCursor = z.object({ at: z.iso.datetime(), id: z.string() });
 const idParam = z.object({ investorId: z.string().min(1).max(64) });
 
-const emptyAsUndefined = (v: unknown) => (v === null || v === '' ? undefined : v);
 const rejectSchema = z.object({
   reasonCode: z.preprocess(emptyAsUndefined, z.enum(REJECT_REASONS.map((r) => r.reasonCode), { error: 'Unknown reason code.' }).optional()),
   reason: z.preprocess(emptyAsUndefined, z.string().trim().min(1).max(200, 'Use 200 characters or fewer.').optional()),
@@ -46,7 +52,14 @@ const rejectSchema = z.object({
 const approveSchema = z.object({ reason: z.preprocess(emptyAsUndefined, z.string().trim().max(500).optional()) });
 
 async function review(investorId: string) {
-  const user = await prisma.user.findUnique({ where: { id: investorId }, include: { kycCheck: true } });
+  // Investor ar tar decision history ek shathe ana hoy
+  const [user, entries] = await Promise.all([
+    prisma.user.findUnique({ where: { id: investorId }, include: { kycCheck: true } }),
+    prisma.auditLog.findMany({
+      where: { entity: 'KycCheck', entityId: investorId, action: { in: ['kyc.approve', 'kyc.reject', 'kyc.revoke'] } },
+      orderBy: { createdAt: 'asc' },
+    }),
+  ]);
   const check = user?.kycCheck;
   if (!user || !check) throw notFoundError('This investor has no identity check.');
 
@@ -56,12 +69,9 @@ async function review(investorId: string) {
     return { url: link.url, expiresAt: iso(link.expiresAt) };
   };
 
-  const entries = await prisma.auditLog.findMany({
-    where: { entity: 'KycCheck', entityId: investorId, action: { in: ['kyc.approve', 'kyc.reject', 'kyc.revoke'] } },
-    orderBy: { createdAt: 'asc' },
-  });
-  const staff = await prisma.staffUser.findMany({
-    where: { id: { in: entries.map((e) => e.actorId).filter((id): id is string => !!id) } },
+  const actorIds = entries.map((e) => e.actorId).filter((id): id is string => !!id);
+  const staff = actorIds.length === 0 ? [] : await prisma.staffUser.findMany({
+    where: { id: { in: actorIds } },
     select: { id: true, name: true },
   });
 
@@ -102,7 +112,7 @@ async function decide(
     await tx.kycCheck.update({ where: { userId: investorId }, data: { reviewedAt: new Date(), reviewedById: adminId } });
     await after(tx);
   });
-  await invalidateAuthUser(investorId); // data room shathe shathe khule/bondho hoy
+  await Promise.all([invalidateAuthUser(investorId), cacheDel(INBOX_CACHE_KEY)]); // data room ar inbox badge shathe shathe
 }
 
 export const adminKycRouter = Router(); // /api/admin/kyc (staffAuth staffAdminRouter-e)
@@ -111,7 +121,24 @@ adminKycRouter.use(requireRole('ADMIN'), permit('kyc.review'));
 // A75: queue, purono submit age
 adminKycRouter.get('/', async (req, res) => {
   const q = parse(queueQuery, req.query);
-  const where: Prisma.KycCheckWhereInput = { submittedAt: { not: null }, user: { kycStatus: q.status } };
+  const has = (value: string) => ({ contains: value, mode: 'insensitive' as const });
+  const digits = q.q?.replace(/[\s-]/g, '');
+  const where: Prisma.KycCheckWhereInput = {
+    submittedAt: { not: null },
+    user: { kycStatus: q.status },
+    ...(q.documentType ? { documentType: q.documentType } : {}),
+    ...(q.country ? { country: q.country } : {}),
+    ...(q.q
+      ? {
+          OR: [
+            { userId: q.q },
+            { fullName: has(q.q) },
+            { user: { username: has(q.q.toLowerCase()) } },
+            ...(digits && /^\+?\d{3,}$/.test(digits) ? [{ user: { mobile: { contains: digits.replace(/^0/, '') } } }] : []),
+          ],
+        }
+      : {}),
+  };
   const after = q.cursor ? decodeCursor(q.cursor, queueCursor) : null;
   const [rows, total] = await Promise.all([
     prisma.kycCheck.findMany({
@@ -146,8 +173,14 @@ adminKycRouter.get('/reject-reasons', (_req, res) => {
 // A76: photo-r link shoho; protibar audit
 adminKycRouter.get('/:investorId', async (req, res) => {
   const { investorId } = parse(idParam, req.params);
-  const body = await review(investorId);
-  await audit(prisma, { actorId: req.auth!.id, action: 'kyc.view_images', entity: 'KycCheck', entityId: investorId, ip: req.ip });
+  // Audit ar review ek shathe; audit shudhu check thakle (404-e photo dekhano hoy na, tai likhar kichu nei)
+  const exists = prisma.kycCheck.findUnique({ where: { userId: investorId }, select: { userId: true } });
+  const [body] = await Promise.all([
+    review(investorId),
+    exists.then((found) =>
+      found ? audit(prisma, { actorId: req.auth!.id, action: 'kyc.view_images', entity: 'KycCheck', entityId: investorId, ip: req.ip }) : null,
+    ),
+  ]);
   res.json(body);
 });
 
@@ -209,6 +242,7 @@ adminKycRouter.post('/:investorId/revoke', async (req, res) => {
       data: { kycStatus: 'rejected', accountStatus: 'frozen', frozen: { at: iso(new Date()), by: actorOf(req), reason } },
     });
     if (claimed.count !== 1) throw new ApiError(409, 'kyc_not_approved', 'This identity check is not approved.');
+    await onAccountStopped(tx, investorId, 'frozen'); // team leader hole leadership onnojoner
     await tx.kycCheck.upsert({
       where: { userId: investorId },
       create: { userId: investorId, rejectionReason: 'We need your ID again.', redoStep: 'document' },
@@ -216,6 +250,6 @@ adminKycRouter.post('/:investorId/revoke', async (req, res) => {
     });
     await audit(tx, { actorId: adminId, action: 'kyc.revoke', entity: 'KycCheck', entityId: investorId, meta: { reason }, reason, ip: req.ip });
   });
-  await invalidateAuthUser(investorId);
+  await Promise.all([invalidateAuthUser(investorId), cacheDel(INBOX_CACHE_KEY)]);
   res.json(await review(investorId));
 });

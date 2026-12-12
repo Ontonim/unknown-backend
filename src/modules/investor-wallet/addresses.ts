@@ -1,4 +1,7 @@
-/** Saved withdrawal address (doc 05: 41-43). Notun address SMS code diye confirm, tarpor 24 ghonta cooling off. */
+/**
+ * Saved withdrawal address (doc 05: 41-43). Notun address SMS code diye confirm; rule `addressCoolingOffHours` (ekhon 0)
+ * por chalu. Ek user `newAddressEveryHours` (4) ghontay ekta-i notun address confirm korte pare (mucha gula-o gona hoy).
+ */
 import type { Request } from 'express';
 import type { WithdrawalAddress } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
@@ -8,6 +11,7 @@ import { acting } from '../../lib/actAs';
 import { ApiError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { isValidAddress, sameAddress, type Asset, type Network } from './chain';
+import { addressBlockedUntil, waitText } from './gap';
 import {
   assertCodeAllowance,
   assertNotFrozen,
@@ -52,6 +56,25 @@ async function assertNotSaved(db: Tx, userId: string, asset: string, network: st
   }
 }
 
+/** Shesh confirm kora address (mucha shoho): mucha-jog kore niyom eranor upay nai */
+async function assertAddressGap(db: Tx, userId: string) {
+  const { newAddressEveryHours } = await getRules(db);
+  if (newAddressEveryHours <= 0) return;
+  const last = await db.withdrawalAddress.findFirst({
+    where: { userId, confirmedAt: { not: null } },
+    orderBy: { confirmedAt: 'desc' },
+    select: { confirmedAt: true },
+  });
+  const until = addressBlockedUntil(last?.confirmedAt ?? null, newAddressEveryHours);
+  if (until) {
+    throw new ApiError(
+      429,
+      'address_added_recently',
+      `You can add one new address every ${newAddressEveryHours} hours. Try again in ${waitText(until)}.`,
+    );
+  }
+}
+
 /** 42 */
 export async function addAddress(req: Request, input: { label: string; asset: Asset; network: Network; address: string }) {
   const userId = req.auth!.id;
@@ -65,6 +88,7 @@ export async function addAddress(req: Request, input: { label: string; asset: As
     const setting = await networkSetting(input.asset, input.network, tx);
     if (!setting || !openState(setting).withdrawalsOpen) throw withdrawalsPaused();
     await assertNotSaved(tx, userId, input.asset, input.network, input.address);
+    await assertAddressGap(tx, userId);
     await assertCodeAllowance(tx, userId);
     const id = crypto.randomUUID();
     const { code, codeHash, codeExpiresAt } = newCode(id);
@@ -100,6 +124,7 @@ export async function confirmAddress(userId: string, id: string, code: string) {
     // Ek user-er confirm ek-ek kore, tai ek-i address dubar save hoy na
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wallet:address:${userId}`}))`;
     await assertNotSaved(tx, userId, a.asset, a.network, a.address);
+    await assertAddressGap(tx, userId);
     const confirmedAt = new Date();
     await tx.withdrawalAddress.updateMany({
       where: { id, confirmedAt: null },

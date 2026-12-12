@@ -12,6 +12,8 @@ import type { Plan } from '../../lib/payout';
 import { iso } from '../vestora/core/format';
 import { effectiveStatus, type CampaignTimes } from './campaign';
 import { seriesInclude, seriesOf } from './series';
+import { publicFileUrl } from '../staff/files';
+import { slotTermsOf } from '../invest/round';
 
 const TTL_MS = 30_000;
 /** Er cheye purono data kokhono dekhano hoy na: tokhon load-er opekkha */
@@ -38,6 +40,46 @@ function cardEstimate(series: Series | null, plans: Plan[], forecast: { minPerce
   return { minPercent: percent(e.poorCents), maxPercent: percent(e.goodCents), basis: e.basis };
 }
 
+/**
+ * Funding round-er ja investor dekhe (admin docs 03, "Funding rounds").
+ * High risk slot-er % gopon: ekhane kokhono na.
+ */
+function roundInfo(
+  p: {
+    ownContributionCents: bigint | null;
+    returnMinPercent: number | null;
+    returnMaxPercent: number | null;
+    slotHours: number[];
+    slotTerms: Parameters<typeof slotTermsOf>[0];
+  },
+  c: { workEndsAt: Date | null; payoutAt: Date | null; releasedAt: Date | null },
+  plans: Plan[],
+) {
+  const plan = plans[0] ?? 'low_risk';
+  const terms = slotTermsOf(p.slotTerms);
+  const hours = plan === 'high_risk' ? [...p.slotHours].sort((a, b) => a - b) : [];
+  return {
+    model: 'round' as const,
+    plan,
+    ownContributionCents: p.ownContributionCents === null ? null : centsToNumber(p.ownContributionCents),
+    // Low risk: ashol % gopon (0016), investor shudhu range dekhe
+    returnRange:
+      plan === 'low_risk' && p.returnMinPercent !== null && p.returnMaxPercent !== null
+        ? { minPercent: p.returnMinPercent, maxPercent: p.returnMaxPercent }
+        : null,
+    slotHours: hours,
+    // High risk: prottek slot-er estimate x-e; % ar karon gopon
+    slots: hours.flatMap((h) => {
+      const t = terms[h as keyof typeof terms];
+      return t ? [{ slotHours: h, minX: t.minX, maxX: t.maxX }] : [];
+    }),
+    workEndsAt: c.workEndsAt && iso(c.workEndsAt),
+    payoutAt: c.payoutAt && iso(c.payoutAt),
+    releasedAt: c.releasedAt && iso(c.releasedAt),
+  };
+}
+export type RoundInfo = ReturnType<typeof roundInfo>;
+
 async function load() {
   const now = Date.now();
   const rows = await prisma.listedProduct.findMany({
@@ -61,6 +103,7 @@ async function load() {
         ? null
         : { minPercent: p.forecastMinPercent, maxPercent: p.forecastMaxPercent };
     const series = seriesOf(p, now);
+    const round = p.fundingModel === 'round';
 
     const last30 = p.salesRows.filter((r) => r.period.getTime() >= now - 30 * DAY_MS);
     const newest = p.salesRows.at(-1);
@@ -74,12 +117,16 @@ async function load() {
       slug: p.slug,
       name: p.name,
       imageUrl: p.imageUrl,
+      // Gallery (0016): prothom-ta cover
+      images: p.imageFileIds.length ? p.imageFileIds.map(publicFileUrl) : p.imageUrl ? [p.imageUrl] : [],
       category: p.category,
       company: { slug: p.company.slug, name: p.company.name, logoUrl: p.company.logoUrl, countries: p.company.countries },
       companyId: p.companyId,
       plans,
       campaign,
-      estimate: cardEstimate(series, plans, forecast, now),
+      // Round-e unit value-er estimate nai: `funding` dekhay
+      estimate: round ? null : cardEstimate(series, plans, forecast, now),
+      funding: round ? roundInfo(p, latest, plans) : null,
       forecast,
       series,
       lateAfter: lastPeriod + 3 * width,
@@ -154,10 +201,12 @@ export function toSummary(p: CatalogProduct, watched: boolean, now = Date.now())
     slug: p.slug,
     name: p.name,
     imageUrl: p.imageUrl,
+    images: p.images,
     category: p.category,
     company: p.company,
     plans: p.plans,
     estimate: p.estimate,
+    funding: p.funding,
     unitsSold30d: p.metrics.unitsSold30d ?? 0,
     campaign: {
       status: effectiveStatus(p.campaign, now),

@@ -18,8 +18,17 @@ import { ASSETS, NETWORKS } from './chain';
 import { openState, toTransaction } from './core';
 import { provider } from './provider';
 import { finishWithdrawal, sendToProvider } from './withdrawals';
+import { autoSend, type AutoSendResult } from '../chain/payout';
+import type { CryptoProvider } from './provider';
 import { assertStepUp, permit, stepUp } from '../staff/core';
 import type { Request } from 'express';
+
+/** Approve-er por pathano: amader chain-e server nije (payout key), onno provider-e tader kache */
+async function dispatch(id: string, active: CryptoProvider, by: string): Promise<AutoSendResult | null> {
+  if (active.name === 'chain') return autoSend(id, by);
+  await sendToProvider(id, active);
+  return null;
+}
 
 const REVIEW_STATES = ['awaiting_review', 'on_hold', 'approved', 'rejected', 'sent', 'completed', 'failed'] as const;
 const DAY_MS = 86_400_000;
@@ -190,8 +199,8 @@ adminCryptoWithdrawalsRouter.post('/:id/approve', stepUp, async (req, res) => {
     return { status: 200, body: { id } };
   });
   // Commit-er por pathai: DB-te "approved" lekha chhara taka kokhono jay na
-  if (!result.replayed) await sendToProvider(id, active);
-  res.json(await toAdminWithdrawal(await find(id)));
+  const send = result.replayed ? null : await dispatch(id, active, req.staff!.id);
+  res.json({ ...(await toAdminWithdrawal(await find(id))), send });
 });
 
 const batchBody = z.object({
@@ -213,8 +222,8 @@ adminCryptoWithdrawalsRouter.post('/approve-batch', async (req, res) => {
         continue;
       }
       await prisma.$transaction((tx) => approve(tx, req, id, reason ?? null));
-      await sendToProvider(id, active);
-      results.push({ id, ok: true });
+      const send = await dispatch(id, active, req.staff!.id);
+      results.push({ id, ok: true, ...(send && !send.sent ? { code: `not_sent_${send.reason}` } : {}) });
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       results.push({ id, ok: false, code: e.code });
@@ -298,9 +307,9 @@ const settingBody = z.object({
   reason: z.string({ error: 'Write the reason.' }).trim().min(1, 'Write the reason.').max(500),
   depositsOpen: z.boolean().optional(),
   withdrawalsOpen: z.boolean().optional(),
-  // Doc: minimum $20-er niche na
-  minDepositCents: cents(2000).optional(),
-  minWithdrawalCents: cents(2000).optional(),
+  // Shobcheye kom $0.10 (test-e chhoto taka pathanor jonno); asol launch-e admin $20 boshabe
+  minDepositCents: cents(10).optional(),
+  minWithdrawalCents: cents(10).optional(),
   networkFeeCents: cents(0).optional(),
   confirmationsRequired: z.number().int().min(0).max(10_000).nullable().optional(),
   typicalMinutes: z.number().int().min(1).max(10_000).optional(),

@@ -11,6 +11,7 @@ import { addSeconds, iso, newId } from '../core/format';
 import { limit, noStore } from '../core/http';
 import { sendEmailSafely } from '../core/notify';
 import { countryField, emailField, mustAccept, phoneField, requiredText, SECTORS } from '../core/validators';
+import { emailTakenReason, websiteTakenReason } from './duplicates';
 
 export const REVENUE_BANDS = ['under_1m', '1m_5m', '5m_20m', 'over_20m'] as const;
 export const RAISE_BANDS = ['250k_1m', '1m_3m', '3m_5m', 'over_5m'] as const;
@@ -73,6 +74,18 @@ async function verifyCaptcha(token: string | undefined, ip: string | undefined) 
 export const applicationsRouter = Router();
 applicationsRouter.use(noStore);
 
+// Form-e likhte likhte: ek bare ek field. POST, jate email URL ba log-e na jay
+const availabilitySchema = z.union([
+  z.strictObject({ email: emailField }),
+  z.strictObject({ website: z.url({ protocol: /^https?$/ }).max(300) }),
+]);
+
+applicationsRouter.post('/availability', limit('application-check', 60, 60), async (req, res) => {
+  const body = parse(availabilitySchema, req.body);
+  const message = 'email' in body ? await emailTakenReason(body.email) : await websiteTakenReason(body.website);
+  res.json({ available: message === null, message });
+});
+
 // 15. POST /companies/applications
 applicationsRouter.post('/', limit('application', 5, 3600), async (req, res) => {
   const body = parse(applicationSchema, req.body);
@@ -97,6 +110,7 @@ applicationsRouter.post('/', limit('application', 5, 3600), async (req, res) => 
   const application = await prisma.$transaction(async (tx) => {
     // Ek company-r duto parallel submit: ekta-i dhukbe
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`vs:app:${company.country}:${registrationNumber}`}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`vs:app:email:${contact.email}`}))`;
     const now = new Date();
     // Admin "aro tothyo" cheyechilo (A19): ek-i email theke abar ele ager-ta notun tothyo niye "received"
     const waiting = await tx.vCompanyApplication.findFirst({
@@ -125,6 +139,17 @@ applicationsRouter.post('/', limit('application', 5, 3600), async (req, res) => 
     if (recent) {
       throw new ApiError(409, 'duplicate_application', 'We already received an application for this company.', {
         fields: { 'company.registrationNumber': 'An application with this number was sent in the last 30 days.' },
+      });
+    }
+    const emailReason = await emailTakenReason(contact.email, tx);
+    const websiteReason = company.website ? await websiteTakenReason(company.website, tx) : null;
+    const reason = emailReason ?? websiteReason;
+    if (reason) {
+      throw new ApiError(409, 'duplicate_application', reason, {
+        fields: {
+          ...(emailReason ? { 'contact.email': emailReason } : {}),
+          ...(websiteReason ? { 'company.website': websiteReason } : {}),
+        },
       });
     }
     const year = now.getUTCFullYear();

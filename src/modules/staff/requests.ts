@@ -8,6 +8,8 @@ import { effectiveStatus } from '../browse/campaign';
 import { invalidateCatalog } from '../browse/catalog';
 import { lockCampaign, timesOf } from '../invest/service';
 import { sendToMany } from '../notifications/jobs';
+import { notifyCompany } from '../notifications/company';
+import { usd } from '../investor-wallet/chain';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { checkCorrection, previewCorrection, runCorrection, type Correction } from './corrections';
@@ -370,6 +372,34 @@ adminRequestsRouter.post('/:id/reject', async (req, res) => {
 /* ------------------------------- system job ------------------------------- */
 
 /** Doc 03 "What the system does on its own" ar request expiry / 24 ghonta reminder. Protita tick-e */
+/**
+ * Notification (0016, shudhu app-e): coming soon theke live hole "Notify me" deya (watchlist) investor ar company;
+ * funding shesh hole invest kora investor ar company (koto uthlo).
+ */
+async function announce(
+  tx: Prisma.TransactionClient,
+  p: { id: string; slug: string; name: string; companyId: string },
+  c: { id: string; poolCents: bigint },
+  before: string,
+  after: string,
+) {
+  const link = { kind: 'product' as const, id: p.slug };
+  if (before === 'scheduled' && (after === 'live' || after === 'fully_funded')) {
+    const watchers = await tx.watchlistItem.findMany({ where: { productId: p.id }, select: { userId: true } });
+    await sendToMany(tx, watchers.map((w) => w.userId), { type: 'product_live', title: `${p.name.slice(0, 40)} is live`, body: 'You asked us to tell you. You can invest now.', link }, `product_live:${c.id}`);
+    await notifyCompany(tx, p.companyId, { type: 'product_live', title: `${p.name} is live`, body: 'Investors can invest now.', productId: p.id }, `product_live:${c.id}`);
+  }
+  if (after === 'closed' && before !== 'closed') {
+    const investors = await tx.listedInvestment.findMany({ where: { campaignId: c.id, status: { not: 'cancelled' } }, distinct: ['userId'], select: { userId: true } });
+    await sendToMany(
+      tx, investors.map((i) => i.userId),
+      { type: 'funding_closed', title: `${p.name.slice(0, 40)}: funding closed`, body: 'You can follow each step on your investment page.', link },
+      `funding_closed:${c.id}`,
+    );
+    await notifyCompany(tx, p.companyId, { type: 'funding_closed', title: `${p.name}: funding closed`, body: `${usd(c.poolCents)} was raised from ${investors.length} investors.`, productId: p.id }, `funding_closed:${c.id}`);
+  }
+}
+
 export async function runLifecycleTick() {
   const now = await clockNow();
   const system: Actor = { kind: 'system', id: 'lifecycle', name: 'System', onBehalfOf: null };
@@ -382,7 +412,7 @@ export async function runLifecycleTick() {
         { status: { in: ['live', 'fully_funded'] } },
       ],
     },
-    include: { product: { select: { name: true, companyId: true } } },
+    include: { product: { select: { id: true, slug: true, name: true, companyId: true } } },
   });
   let changed = 0;
   for (const row of candidates) {
@@ -405,6 +435,7 @@ export async function runLifecycleTick() {
         { action: 'campaign.status', entity: 'Campaign', entityId: c.id, label: row.product.name, companyId: row.product.companyId, changes: [{ field: 'status', before: c.status, after: status }] },
         system,
       );
+      await announce(tx, row.product, c, c.status, status);
       return 1;
     });
   }

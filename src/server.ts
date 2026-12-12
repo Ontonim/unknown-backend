@@ -12,6 +12,7 @@ import { startScheduler, stopScheduler } from './jobs/settlement';
 import { startVestoraCleanup, stopVestoraCleanup } from './modules/vestora/cleanup';
 import { startWalletCleanup, stopWalletCleanup } from './modules/investor-wallet/cleanup';
 import { catalog } from './modules/browse/catalog';
+import { startChainWatcher, stopChainWatcher } from './modules/chain/watcher';
 
 const app = createApp();
 const server = http.createServer(app);
@@ -27,6 +28,7 @@ server.listen(env.PORT, () => {
   startScheduler(); // maturity auto-payout
   startVestoraCleanup(); // meyad shesh session/registration muche
   startWalletCleanup(); // confirm na kora withdraw-er hold ferot
+  startChainWatcher(); // CRYPTO_PROVIDER=chain: TRC20 + BEP20 chain theke deposit/withdraw milano
   void catalog().catch((err) => logger.warn({ err }, 'catalog warm-up failed'));
 });
 
@@ -38,6 +40,7 @@ async function shutdown(signal: string) {
   stopScheduler();
   stopVestoraCleanup();
   stopWalletCleanup();
+  stopChainWatcher();
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   server.close(async () => {

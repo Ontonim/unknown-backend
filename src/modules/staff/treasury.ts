@@ -9,18 +9,24 @@ import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
 import { runIdempotent } from '../../lib/idempotency';
+import { cacheGetOrSet } from '../../lib/cache';
+import { liveVersion } from '../../lib/live';
 import { getRules } from '../../lib/settings';
 import { DAY_MS, intervalMs, type Interval } from '../../lib/unitValue';
 import { RUNNING } from '../invest/dto';
-import { AVAILABLE, companyAccount, OUTSIDE, PENDING, poolAccount, RESERVE, REVENUE } from '../invest/ledger';
+import { AVAILABLE, companyAccount, EXPENSES, OUTSIDE, PENDING, poolAccount, RESERVE, REVENUE } from '../invest/ledger';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { mailAdmins, offsetOf, page, permit, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
 import { mapLimit } from '../../lib/concurrency';
+import { companyLedgers, companyRounds, roundExposureCents } from './rounds';
+import { chainOn } from '../chain';
+import { CHAIN_NETWORKS } from '../chain/types';
+import { claimReserveTx, markReserveUnmatched, verifyReserveTx } from '../chain/reserve';
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
-const MANUAL = ['reserve_top_up', 'reserve_withdrawal', 'revenue_transfer', 'company_sent', 'company_received'];
+const MANUAL = ['reserve_top_up', 'reserve_withdrawal', 'revenue_transfer', 'company_sent', 'company_received', 'expense'];
 
 /* ---------------------------------- balance -------------------------------- */
 
@@ -87,17 +93,19 @@ async function entryDtos(rows: PlatformLedgerEntry[]) {
 
 /** Due period-er investor share (browse/company.ts-er "paidToInvestorsCents" niyom) */
 export async function companyFunding(companyId: string, now: Date) {
-  const [{ companyPaymentDueDays }, products, entries] = await Promise.all([
+  // Shob query ek shathe (protita Supabase query ~150 ms). Sales row ekhon porjonto ana hoy; due na hoya gulo niche bad jay
+  const [{ companyPaymentDueDays }, products, entries, rows, rounds] = await Promise.all([
     getRules(),
     prisma.listedProduct.findMany({ where: { companyId }, select: { id: true, name: true, investorSharePercent: true }, orderBy: { createdAt: 'asc' } }),
     prisma.platformLedgerEntry.findMany({ where: { companyId }, orderBy: [{ at: 'desc' }, { id: 'desc' }] }),
+    prisma.salesRow.findMany({
+      where: { product: { companyId }, period: { lte: now } },
+      orderBy: { period: 'asc' },
+      select: { productId: true, period: true, interval: true, profitCents: true },
+    }),
+    companyRounds(companyId),
   ]);
   const due = companyPaymentDueDays * DAY_MS;
-  const rows = await prisma.salesRow.findMany({
-    where: { productId: { in: products.map((p) => p.id) }, period: { lte: new Date(now.getTime() - due) } },
-    orderBy: { period: 'asc' },
-    select: { productId: true, period: true, interval: true, profitCents: true },
-  });
   const reversed = new Set(entries.flatMap((e) => e.reversesId ?? []));
   const live = entries.filter((e) => !reversed.has(e.id) && (e.type === 'company_sent' || e.type === 'company_received'));
   const sum = (type: string, productId?: string) =>
@@ -142,16 +150,28 @@ export async function companyFunding(companyId: string, now: Date) {
     outstandingCents: centsToNumber(totalDue > received ? totalDue - received : 0n),
     oldestDueAt: oldest ? iso(new Date(oldest.end + due)) : null,
     byProduct,
-    entries: await entryDtos(entries.filter((e) => e.type === 'company_sent' || e.type === 'company_received')),
+    // Funding round (admin docs 09, "Round money"): pathano, ferot, baki ar reserve-er dena
+    rounds,
+    roundDebtCents: rounds.reduce((n, r) => n + r.debtCents, 0),
+    // Shob round mile: positive = admin company-ke debe, negative = company admin-ke debe (0016)
+    balanceCents: rounds.reduce((n, r) => n + r.balanceCents, 0),
+    entries: await entryDtos(entries.filter((e) => ROUND_ENTRY_TYPES.includes(e.type))),
   };
 }
+
+const ROUND_ENTRY_TYPES = ['company_sent', 'company_received', 'round_release', 'round_repayment', 'round_debt_repaid'];
 
 export async function companiesBehind(now: Date) {
   const companies = await prisma.listedCompany.findMany({ select: { id: true, name: true } });
   const fundings = await mapLimit(companies, 3, async (c) => ({ c, f: await companyFunding(c.id, now) }));
   return fundings
-    .filter(({ f }) => f.outstandingCents > 0)
-    .map(({ c, f }) => ({ companyId: c.id, name: c.name, outstandingCents: f.outstandingCents, oldestDueAt: f.oldestDueAt }));
+    .filter(({ f }) => f.outstandingCents > 0 || f.roundDebtCents > 0)
+    .map(({ c, f }) => ({ companyId: c.id, name: c.name, outstandingCents: f.outstandingCents + f.roundDebtCents, oldestDueAt: f.oldestDueAt }));
+}
+
+/** Protiti company-r hisab bhari (company prati ~5 query): live change porjonto ek-i uttor */
+export async function cachedCompaniesBehind(now: Date) {
+  return (await cacheGetOrSet(`companies:behind:${liveVersion()}`, 30, () => companiesBehind(now))).data;
 }
 
 /* --------------------------------- treasury -------------------------------- */
@@ -165,12 +185,17 @@ adminTreasuryRouter.get('/', permit('treasury.read'), async (_req, res) => {
   const group = (prefix: string) => [...check.nets].filter(([a]) => a.startsWith(prefix));
   const total = (list: [string, bigint][]) => list.reduce((n, [, c]) => n + c, 0n);
   const pools = group('product_pool:').filter(([, c]) => c !== 0n);
-  const [products, costs, rules, behind] = await Promise.all([
+  const [products, costs, rules, behind, exposure, ledgers, flows, paidOut] = await Promise.all([
     prisma.listedProduct.findMany({ where: { id: { in: pools.map(([a]) => a.slice('product_pool:'.length)) } }, select: { id: true, name: true, company: { select: { name: true } } } }),
     prisma.platformLedgerEntry.groupBy({ by: ['type', 'fromAccount'], where: { type: { in: ['low_risk_protection', 'not_recovered', 'settlement'] } }, _sum: { memoCents: true, amountCents: true } }),
     getRules(),
-    companiesBehind(now),
+    cachedCompaniesBehind(now),
+    roundExposureCents(),
+    companyLedgers(),
+    prisma.platformLedgerEntry.groupBy({ by: ['type'], where: { type: { in: ['invest', 'invest_cancel', 'round_release', 'round_repayment', 'company_sent', 'company_received'] } }, _sum: { amountCents: true } }),
+    prisma.listedInvestment.aggregate({ where: { status: 'paid_out' }, _sum: { payoutCents: true } }),
   ]);
+  const flow = (type: string) => flows.find((f) => f.type === type)?._sum.amountCents ?? 0n;
   const cost = (type: string, pick: 'memoCents' | 'amountCents', from?: string) =>
     centsToNumber(costs.filter((c) => c.type === type && (!from || c.fromAccount === from)).reduce((n, c) => n + (c._sum[pick] ?? 0n), 0n));
   res.json({
@@ -183,6 +208,21 @@ adminTreasuryRouter.get('/', permit('treasury.read'), async (_req, res) => {
       frozenInProductsCents: centsToNumber(total(pools)),
       netSentToCompaniesCents: centsToNumber(total(group('company:'))),
     },
+    // Admin-er wallet alada alada bhage (0016): kon taka kothay
+    adminWallet: {
+      fundingRaisedCents: centsToNumber(flow('invest') - flow('invest_cancel')),
+      paidToInvestorsCents: centsToNumber(paidOut._sum.payoutCents ?? 0n),
+      paidToCompaniesCents: centsToNumber(flow('round_release') + flow('company_sent')),
+      receivedFromCompaniesCents: centsToNumber(flow('round_repayment') + flow('company_received')),
+      reserveFundCents: centsToNumber(net(RESERVE)),
+      investorWalletsCents: centsToNumber(net(AVAILABLE) + net(PENDING)),
+      runningInvestmentsCents: centsToNumber(total(pools)),
+      platformRevenueCents: centsToNumber(net(REVENUE)),
+      companiesOweCents: ledgers.reduce((n, c) => n + (c.balanceCents < 0 ? -c.balanceCents : 0), 0),
+      adminOwesCompaniesCents: ledgers.reduce((n, c) => n + (c.balanceCents > 0 ? c.balanceCents : 0), 0),
+      debtToReserveCents: ledgers.reduce((n, c) => n + c.debtCents, 0),
+    },
+    companies: ledgers,
     products: products.map((p) => ({ productId: p.id, name: p.name, companyName: p.company.name, frozenCents: centsToNumber(net(poolAccount(p.id))) })),
     platformCosts: {
       lowRiskProtectionCents: cost('low_risk_protection', 'memoCents'),
@@ -191,6 +231,11 @@ adminTreasuryRouter.get('/', permit('treasury.read'), async (_req, res) => {
     },
     companiesBehind: behind,
     reserveLow: net(RESERVE) < BigInt(rules.reserveAlertBelowCents),
+    // Company ar kichu na dile chalu round-e reserve-ke koto dite hobe
+    roundExposureCents: centsToNumber(exposure),
+    reserveShort: net(RESERVE) < exposure,
+    // Crypto chalu: reserve-e jog shudhu TXID diye (chain-e dekha)
+    reserveByTx: chainOn(),
     checks: { balanced: check.balanced, differenceCents: check.differenceCents, checkedAt: check.checkedAt },
   });
 });
@@ -226,7 +271,7 @@ adminTreasuryRouter.get('/ledger', permit('treasury.read'), async (req, res) => 
 type Manual = { type: string; from: string; to: string; amountCents: bigint; reference?: string | null; companyId?: string; productId?: string | null; meta?: Prisma.InputJsonObject; reversesId?: string };
 
 /** Platform-er account (reserve, revenue) kokhono shunno-r niche jay na. Lock: ek shathe duto khoroch atke */
-async function writeManual(tx: Prisma.TransactionClient, req: Request, e: Manual, reason: string | null) {
+export async function writeManual(tx: Prisma.TransactionClient, req: Request, e: Manual, reason: string | null) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('treasury'))`;
   if (e.from === RESERVE || e.from === REVENUE) {
     const balance = (await accountNets(tx)).get(e.from) ?? 0n;
@@ -256,19 +301,59 @@ async function sendEntry(req: Request, make: (tx: Prisma.TransactionClient) => P
 const amount = z.number({ error: 'Enter an amount in cents.' }).int().positive('Enter an amount.').max(1_000_000_000_000);
 const moveBody = z.object({ amountCents: amount, reference: z.string().trim().min(1, 'Add a reference.').max(200), reason: reasonField });
 
-// A117-A119
-for (const [path, type, from, to] of [
-  ['/reserve/top-up', 'reserve_top_up', OUTSIDE, RESERVE],
-  ['/reserve/withdraw', 'reserve_withdrawal', RESERVE, OUTSIDE],
-] as const) {
-  adminTreasuryRouter.post(path, permit('treasury.manage'), stepUp, async (req, res) => {
+/**
+ * A117: reserve-e jog. Crypto chalu thakle TXID lagbe: amader treasury
+ * address-e ashole USDT eseche kina chain-e dekhe, poriman-o chain theke.
+ * Tai reserve wallet-er taka chara bare na. Crypto bondho (dev): ager moto
+ * shudhu ledger.
+ */
+const topUpBody = z.object({
+  network: z.enum(CHAIN_NETWORKS, { error: 'Choose TRON or BEP-20.' }),
+  txHash: z.string().trim().min(1, 'Paste the transaction ID.').max(100),
+  reason: reasonField,
+});
+
+adminTreasuryRouter.post('/reserve/top-up', permit('treasury.manage'), stepUp, async (req, res) => {
+  if (!chainOn()) {
     const input = parse(moveBody, req.body);
     const result = await sendEntry(req, (tx) =>
-      writeManual(tx, req, { type, from, to, amountCents: BigInt(input.amountCents), reference: input.reference }, input.reason),
+      writeManual(tx, req, { type: 'reserve_top_up', from: OUTSIDE, to: RESERVE, amountCents: BigInt(input.amountCents), reference: input.reference }, input.reason),
     );
     res.status(result.status).json(result.body);
+    return;
+  }
+  const input = parse(topUpBody, req.body);
+  // Chain-e dekha transaction-er baire (network call)
+  const found = await verifyReserveTx(prisma, input.network, input.txHash);
+  const result = await sendEntry(req, async (tx) => {
+    await claimReserveTx(tx, found);
+    const row = await writeManual(
+      tx,
+      req,
+      {
+        type: 'reserve_top_up',
+        from: OUTSIDE,
+        to: RESERVE,
+        amountCents: found.cents,
+        reference: found.chainKey,
+        meta: { network: found.network, txHash: found.txHash, from: found.from, to: found.to, wallet: found.walletLabel },
+      },
+      input.reason,
+    );
+    await markReserveUnmatched(tx, found.chainKey, row.id);
+    return row;
   });
-}
+  res.status(result.status).json(result.body);
+});
+
+// A118
+adminTreasuryRouter.post('/reserve/withdraw', permit('treasury.manage'), stepUp, async (req, res) => {
+  const input = parse(moveBody, req.body);
+  const result = await sendEntry(req, (tx) =>
+    writeManual(tx, req, { type: 'reserve_withdrawal', from: RESERVE, to: OUTSIDE, amountCents: BigInt(input.amountCents), reference: input.reference }, input.reason),
+  );
+  res.status(result.status).json(result.body);
+});
 
 adminTreasuryRouter.post('/revenue/transfer', permit('treasury.manage'), stepUp, async (req, res) => {
   const input = parse(moveBody.extend({ to: z.enum(['reserve_fund', 'outside'], { error: 'Choose reserve_fund or outside.' }) }), req.body);
@@ -276,6 +361,68 @@ adminTreasuryRouter.post('/revenue/transfer', permit('treasury.manage'), stepUp,
     writeManual(tx, req, { type: 'revenue_transfer', from: REVENUE, to: input.to, amountCents: BigInt(input.amountCents), reference: input.reference }, input.reason),
   );
   res.status(result.status).json(result.body);
+});
+
+/* --------------------------------- expenses -------------------------------- */
+
+export const EXPENSE_CATEGORIES = ['servers', 'salaries', 'marketing', 'legal', 'bank_and_network_fees', 'office', 'other'] as const;
+
+const expenseBody = z.object({
+  amountCents: amount,
+  category: z.enum(EXPENSE_CATEGORIES, { error: 'Choose a category.' }),
+  paidFrom: z.enum([REVENUE, RESERVE], { error: 'Choose where the money came from.' }).default(REVENUE),
+  spentAt: z.iso.datetime({ error: 'Enter the date it was paid.' }),
+  reference: z.string().trim().max(200).nullish(),
+  reason: reasonField,
+});
+
+/** Khoroch: platform-er aay (ba reserve) theke "expenses" account-e. Ulto kora jay (A123) */
+adminTreasuryRouter.post('/expenses', permit('treasury.manage'), stepUp, async (req, res) => {
+  const input = parse(expenseBody, req.body);
+  if (Date.parse(input.spentAt) > Date.now() + 60_000) throw validationError({ spentAt: 'The date cannot be in the future.' });
+  const result = await sendEntry(req, (tx) =>
+    writeManual(
+      tx, req,
+      {
+        type: 'expense', from: input.paidFrom, to: EXPENSES, amountCents: BigInt(input.amountCents), reference: input.reference ?? null,
+        meta: { category: input.category, spentAt: input.spentAt },
+      },
+      input.reason,
+    ),
+  );
+  res.status(result.status).json(result.body);
+});
+
+adminTreasuryRouter.get('/expenses', permit('treasury.read'), async (req, res) => {
+  const q = parse(tableQuery.extend({ from: z.iso.datetime().optional(), to: z.iso.datetime().optional() }), req.query);
+  const where: Prisma.PlatformLedgerEntryWhereInput = {
+    type: 'expense',
+    ...(q.from || q.to ? { at: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {}),
+  };
+  const [rows, total, reversals] = await Promise.all([
+    prisma.platformLedgerEntry.findMany({ where, orderBy: [{ at: 'desc' }, { id: 'desc' }], skip: offsetOf(q.cursor), take: q.limit }),
+    prisma.platformLedgerEntry.count({ where }),
+    prisma.platformLedgerEntry.findMany({ where: { type: 'reversal', fromAccount: EXPENSES }, select: { reversesId: true } }),
+  ]);
+  const reversed = new Set(reversals.flatMap((r) => r.reversesId ?? []));
+  const all = await prisma.platformLedgerEntry.findMany({ where, select: { id: true, amountCents: true, meta: true } });
+  const byCategory = new Map<string, bigint>();
+  for (const e of all) {
+    if (reversed.has(e.id)) continue;
+    const category = String((e.meta as { category?: string } | null)?.category ?? 'other');
+    byCategory.set(category, (byCategory.get(category) ?? 0n) + e.amountCents);
+  }
+  const body = page(
+    (await entryDtos(rows)).map((e) => ({ ...e, reversed: reversed.has(e.id) })),
+    q,
+    total,
+  );
+  res.json({
+    ...body,
+    categories: EXPENSE_CATEGORIES,
+    byCategory: [...byCategory].map(([category, cents]) => ({ category, cents: centsToNumber(cents) })).sort((a, b) => b.cents - a.cents),
+    totalCents: centsToNumber([...byCategory.values()].reduce((n, c) => n + c, 0n)),
+  });
 });
 
 // A123
@@ -380,7 +527,7 @@ companyFundingRouter.get('/', permit('company.funding.read'), async (req, res) =
 /* ----------------------------------- job ----------------------------------- */
 
 const KEY = 'ledger_check';
-export type LedgerCheck = { balanced: boolean; differenceCents: number; reserveLow: boolean; checkedAt: string };
+export type LedgerCheck = { balanced: boolean; differenceCents: number; reserveLow: boolean; reserveShort?: boolean; checkedAt: string };
 
 export async function lastLedgerCheck(): Promise<LedgerCheck | null> {
   const row = await prisma.appSetting.findUnique({ where: { key: KEY } });
@@ -394,10 +541,12 @@ export async function runLedgerCheckTick(force = false) {
   const check = await checkLedger();
   const { reserveAlertBelowCents } = await getRules();
   const reserve = check.nets.get(RESERVE) ?? 0n;
+  const exposure = await roundExposureCents();
   const result: LedgerCheck = {
     balanced: check.balanced,
     differenceCents: check.differenceCents,
     reserveLow: reserve < BigInt(reserveAlertBelowCents),
+    reserveShort: reserve < exposure,
     checkedAt: check.checkedAt,
   };
   const value = JSON.stringify(result);
@@ -405,6 +554,9 @@ export async function runLedgerCheckTick(force = false) {
   if (!check.balanced) {
     const lines = check.differences.slice(0, 20).map((d) => `${d.account}: ${d.differenceCents} cents`);
     await mailAdmins('The ledger check found a difference', lines.join('\n'));
+  }
+  if (result.reserveShort && !last?.reserveShort) {
+    await mailAdmins('The reserve fund cannot cover the open rounds', `Reserve ${reserve} cents. If companies pay nothing more, open funding rounds need ${exposure} cents.`);
   }
   if (result.reserveLow && !last?.reserveLow) {
     await mailAdmins('The reserve fund is low', `Balance ${reserve} cents, limit ${reserveAlertBelowCents} cents.`);

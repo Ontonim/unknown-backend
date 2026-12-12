@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
-import { cacheGetOrSet } from '../../lib/cache';
+import { cacheGetOrSet, INBOX_CACHE_KEY } from '../../lib/cache';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
 import { DEFAULT_RULES, feesAt, getEmergency, getRules, saveEmergency, saveRules } from '../../lib/settings';
 import { effectiveStatus } from '../browse/campaign';
@@ -13,7 +13,7 @@ import { notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { actorOf, diff, mailAdmins, offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from './core';
 import { salesStatus } from './sales';
-import { companiesBehind, lastLedgerCheck } from './treasury';
+import { cachedCompaniesBehind, lastLedgerCheck } from './treasury';
 
 const HOUR = 3_600_000;
 
@@ -71,6 +71,7 @@ const whole = (min: number, max: number) => z.number().int().min(min).max(max);
 const rulesBody = z.object({
   cancelWindowMinutes: whole(0, 1440),
   addressCoolingOffHours: whole(0, 720),
+  newAddressEveryHours: whole(0, 168).optional(),
   dataLateAfterMinutes: whole(1, 10_080),
   unusualValueFactor: z.number().min(1.1).max(100),
   companyPaymentDueDays: whole(0, 365),
@@ -183,7 +184,7 @@ async function inboxItems(): Promise<Item[]> {
 }
 
 /** Menu badge protite 30 second-e chay: 20 second cache */
-const cachedInbox = async () => (await cacheGetOrSet('admin:inbox', 20, inboxItems)).data.map((i) => ({ ...i, since: new Date(i.since) }));
+const cachedInbox = async () => (await cacheGetOrSet(INBOX_CACHE_KEY, 20, inboxItems)).data.map((i) => ({ ...i, since: new Date(i.since) }));
 const countsOf = (items: Item[]) => ({
   all: items.length,
   ...(Object.fromEntries(TYPES.map((t) => [t, items.filter((i) => i.type === t).length])) as Record<Item['type'], number>),
@@ -210,36 +211,40 @@ adminInboxRouter.post('/company_pause/:productId/seen', permit('dashboard.read')
   res.status(204).end();
 });
 
-async function dashboard() {
+export async function dashboard() {
   const now = await clockNow();
-  const today = new Date(Math.floor(now.getTime() / (24 * HOUR)) * 24 * HOUR);
-  const items = await inboxItems();
-  const counts = countsOf(items);
+  // "Aj" Bangladesh-er midnight theke (UTC+6, DST nai): dashboard shob shomoy Bangladesh time-e dekhay
+  const BD = 6 * HOUR;
+  const today = new Date(Math.floor((now.getTime() + BD) / (24 * HOUR)) * 24 * HOUR - BD);
   const sumToday = async (type: 'deposit' | 'withdrawal') =>
     (await prisma.walletTransaction.aggregate({ where: { type, status: type === 'deposit' ? 'completed' : { not: 'failed' }, createdAt: { gte: today } }, _sum: { amountCents: true } }))._sum.amountCents ?? 0n;
-  const [invested, investorCount, deposits, withdrawals, unanswered, confirming, campaigns, behind, check] = await Promise.all([
+  // Shob ek shathe: Supabase-e protita query ~150 ms, tai ekta-r por ekta chalale dashboard dhir hoy
+  const liveCampaigns = async () => {
+    const campaigns = await prisma.campaign.findMany({
+      where: { status: { in: ['scheduled', 'live', 'paused', 'fully_funded'] }, endsAt: { gt: now } },
+      include: { product: { select: { id: true, name: true, company: { select: { name: true } } } } },
+      orderBy: { endsAt: 'asc' },
+    });
+    const live = campaigns
+      .map((c) => ({ c, status: effectiveStatus(timesOf(c), now.getTime()) }))
+      .filter((x) => ['live', 'paused', 'fully_funded'].includes(x.status));
+    const statuses = await Promise.all(live.map(({ c }) => salesStatus(c.productId, now)));
+    const dataLate = live.flatMap(({ c }, i) => (statuses[i]!.late ? [{ productId: c.productId, name: c.product.name, lateSince: statuses[i]!.expectedBy }] : []));
+    return { live, dataLate };
+  };
+  const [items, invested, investorCount, deposits, withdrawals, unanswered, confirming, { live, dataLate }, behind, check] = await Promise.all([
+    cachedInbox(),
     prisma.listedInvestment.aggregate({ where: { status: { in: [...RUNNING] } }, _sum: { amountCents: true } }),
     prisma.user.count({ where: { role: 'USER', status: 'ACTIVE', accountStatus: { not: 'closed' } } }),
     sumToday('deposit'),
     sumToday('withdrawal'),
     prisma.listingQuestion.count({ where: { answeredAt: null, hiddenAt: null, askedAt: { lt: new Date(now.getTime() - 48 * HOUR) } } }),
     prisma.walletTransaction.count({ where: { type: 'deposit', status: 'pending', createdAt: { lt: new Date(Date.now() - HOUR) } } }),
-    prisma.campaign.findMany({
-      where: { status: { in: ['scheduled', 'live', 'paused', 'fully_funded'] }, endsAt: { gt: now } },
-      include: { product: { select: { id: true, name: true, company: { select: { name: true } } } } },
-      orderBy: { endsAt: 'asc' },
-    }),
-    companiesBehind(now),
+    liveCampaigns(),
+    cachedCompaniesBehind(now),
     lastLedgerCheck(),
   ]);
-  const live = campaigns
-    .map((c) => ({ c, status: effectiveStatus(timesOf(c), now.getTime()) }))
-    .filter((x) => ['live', 'paused', 'fully_funded'].includes(x.status));
-  const dataLate = [];
-  for (const { c } of live) {
-    const status = await salesStatus(c.productId, now);
-    if (status.late) dataLate.push({ productId: c.productId, name: c.product.name, lateSince: status.expectedBy });
-  }
+  const counts = countsOf(items);
   const oldest = items.filter((i) => i.type !== 'company_pause').sort((a, b) => a.since.getTime() - b.since.getTime())[0];
   return {
     currency: CURRENCY,

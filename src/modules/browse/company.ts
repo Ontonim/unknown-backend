@@ -4,8 +4,9 @@ import { centsToNumber } from '../../lib/cents';
 import { DAY_MS, floorTo } from '../../lib/unitValue';
 import { notFoundError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
-import { effectiveStatus, LISTED_STATUSES } from './campaign';
+import { isShown } from './campaign';
 import { catalog, toSummary, type CatalogProduct } from './catalog';
+import { publicTrustOf } from '../staff/trust';
 
 const day = (t: number) => new Date(t).toISOString().slice(0, 10);
 const month = (t: number) => new Date(t).toISOString().slice(0, 7);
@@ -70,7 +71,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
     where: { slug },
     include: {
       documents: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] },
-      products: { where: { publishedAt: { lte: new Date(now) } }, select: { id: true, name: true, campaigns: true } },
+      products: { where: { publishedAt: { lte: new Date(now) } }, select: { id: true, name: true, plans: true, campaigns: true } },
     },
   });
   if (!company) throw notFoundError('We could not find that company.');
@@ -100,7 +101,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
   const mine = listed.filter((p) => p.companyId === company.id);
 
   const completed = company.products
-    .flatMap((p) => p.campaigns.filter((c) => c.status === 'completed' && c.closedAt).map((c) => ({ ...c, productName: p.name })))
+    .flatMap((p) => p.campaigns.filter((c) => c.status === 'completed' && c.closedAt).map((c) => ({ ...c, productName: p.name, plan: p.plans[0] ?? 'low_risk' })))
     .sort((a, b) => a.closedAt!.getTime() - b.closedAt!.getTime())
     .map((c, i) => ({ ...c, order: i + 1 }));
 
@@ -123,7 +124,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
     revenue12m: bucket(revenueRows, from12m, month, nextMonth).map((p) => ({ month: p.period, revenueCents: centsToNumber(p.revenue) })),
     // Company page-e "scheduled"-o dekhay (admin docs 03)
     liveCampaigns: mine
-      .filter((p) => [...LISTED_STATUSES, 'scheduled'].includes(effectiveStatus(p.campaign, now)))
+      .filter((p) => isShown(p.campaign, now))
       .sort((a, b) => a.campaign.endsAt - b.campaign.endsAt)
       .map((p) => toSummary(p, watched.has(p.id), now)),
     trackRecord: completed
@@ -137,7 +138,20 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
         actualPercent: c.actualPercent!,
         closedAt: iso(c.closedAt!),
       })),
+    // Shesh howa funding round (0016): website-er list theke sore ekhane
+    pastRounds: completed
+      .filter((c) => c.raisedAtCloseCents !== null)
+      .reverse()
+      .map((c) => ({
+        productName: c.productName,
+        plan: c.plan,
+        raisedCents: centsToNumber(c.raisedAtCloseCents!),
+        actualPercent: c.actualPercent,
+        closedAt: iso(c.closedAt!),
+      })),
     documents: company.documents.map((d) => ({ id: d.id, title: d.title, type: d.type, sizeBytes: d.sizeBytes })),
     following: false, // follow korar endpoint docs-e nai
+    // Trust profile (0014): legal, contact, leadership, admin-er verification check. Tax ID kokhono na.
+    ...publicTrustOf(company),
   };
 }

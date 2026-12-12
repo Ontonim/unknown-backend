@@ -61,7 +61,7 @@ async function price(db: Tx, userId: string, amountCents: bigint, addressId: str
   const setting = await networkSetting(address.asset, address.network, db);
   if (!setting || !openState(setting).withdrawalsOpen) throw withdrawalsPaused();
   if (address.readyAt! > new Date()) {
-    throw new ApiError(409, 'address_cooling_off', "You can't withdraw to this address yet. New addresses are ready 24 hours after you add them.");
+    throw new ApiError(409, 'address_cooling_off', "You can't withdraw to this address yet. It isn't ready.");
   }
   const wallet = await db.investorWallet.findUnique({ where: { userId } });
   const profitPart = wallet && wallet.unwithdrawnProfitCents < amountCents ? wallet.unwithdrawnProfitCents : wallet ? amountCents : 0n;

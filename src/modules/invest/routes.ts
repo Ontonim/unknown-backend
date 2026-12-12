@@ -31,6 +31,7 @@ import {
   productNotFound,
   setAutoRenew,
 } from './service';
+import { investmentSteps, roundProfitCents } from './round';
 
 export const investRouter = Router();
 const investor = [authenticate, requireRole('USER')];
@@ -52,22 +53,42 @@ async function refreshCampaign(campaignId: string) {
 
 const digits = (v: unknown) => (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v);
 // App `fields.amount`-e dekhay, tai query-r `amountCents`-er error oi naame
-const estimateQuery = z.object({ plan: planField, lockDays: z.preprocess(digits, lockDaysField), amount: z.preprocess(digits, amountField) });
+const estimateQuery = z.object({
+  plan: planField,
+  lockDays: z.preprocess(digits, lockDaysField.optional()),
+  amount: z.preprocess(digits, amountField),
+});
 
 investRouter.get('/products/:slug/estimate', ...investor, async (req, res) => {
   if (req.auth!.kycStatus !== 'approved') throw kycRequired();
   const q = parse(estimateQuery, { ...req.query, amount: req.query.amountCents });
-  assertLockDays(q.plan, q.lockDays);
   const product = (await catalog()).find((p) => p.slug === String(req.params.slug));
   if (!product) throw productNotFound();
   const now = await clockNow();
   if (effectiveStatus(product.campaign, now.getTime()) !== 'live') throw campaignClosed();
   if (!product.plans.includes(q.plan)) throw validationError({ plan: 'This product does not offer that plan.' });
 
+  // Funding round: low risk-e nishchit hisab; high risk-er fol slot shesh howar age jana jay na
+  const round = product.funding;
+  if (round) {
+    if (round.plan !== 'low_risk' || round.returnRange === null || !round.payoutAt) {
+      throw new ApiError(409, 'estimate_unavailable', 'The result is shown when your slot ends.');
+    }
+    // Ashol % gopon (0016): range-er dui matha, majhe expected
+    const at = (percent: number) => centsToNumber(BigInt(q.amount) + roundProfitCents(BigInt(q.amount), percent));
+    const { minPercent, maxPercent } = round.returnRange;
+    res.json({
+      currency: CURRENCY, amountCents: q.amount, returnsAt: round.payoutAt,
+      goodCents: at(maxPercent), expectedCents: at((minPercent + maxPercent) / 2), poorCents: at(minPercent), basis: 'range',
+    });
+    return;
+  }
+  assertLockDays(q.plan, q.lockDays ?? 0);
+
   const estimate = estimateReturns({
     series: product.series,
     plan: q.plan as Plan,
-    lockDays: q.lockDays,
+    lockDays: q.lockDays!,
     amountCents: BigInt(q.amount),
     forecast: product.forecast,
     now: now.getTime(),
@@ -76,7 +97,7 @@ investRouter.get('/products/:slug/estimate', ...investor, async (req, res) => {
   res.json({
     currency: CURRENCY,
     amountCents: q.amount,
-    returnsAt: iso(new Date(now.getTime() + q.lockDays * DAY_MS)),
+    returnsAt: iso(new Date(now.getTime() + q.lockDays! * DAY_MS)),
     goodCents: centsToNumber(estimate.goodCents),
     expectedCents: centsToNumber(estimate.expectedCents),
     poorCents: centsToNumber(estimate.poorCents),
@@ -89,7 +110,8 @@ investRouter.get('/products/:slug/estimate', ...investor, async (req, res) => {
 const investBody = z.object({
   productSlug: z.string({ error: 'Choose a product.' }).min(1, 'Choose a product.').max(100),
   plan: planField,
-  lockDays: lockDaysField,
+  lockDays: lockDaysField.optional(),
+  slotHours: z.number({ error: 'Choose a slot.' }).int('Choose a slot.').nullish(),
   amountCents: amountField,
   autoRenew: z.boolean({ error: 'Choose on or off.' }).default(false),
   acceptedRisk: z.literal(true, { error: 'Tick the box to confirm you understand the risk.' }),
@@ -97,7 +119,6 @@ const investBody = z.object({
 
 investRouter.post('/investments', ...investor, async (req, res) => {
   const body = parse(investBody, req.body);
-  assertLockDays(body.plan, body.lockDays);
   const userId = req.auth!.id;
   const now = await clockNow();
   // Transaction-er age load (cache). Product na paoa gele-o replay cholte hobe, tai error bhitore
@@ -191,6 +212,14 @@ async function mine(id: unknown, userId: string) {
 
 investRouter.get('/investments/:id', ...investor, async (req, res) => {
   res.json(await one(await mine(req.params.id, req.auth!.id), await clockNow()));
+});
+
+/** Round investment-er dhap (0016): investor shudhu dhap dekhe, admin/company-r taka na */
+investRouter.get('/investments/:id/progress', ...investor, async (req, res) => {
+  const row = await mine(req.params.id, req.auth!.id);
+  if (row.returnPercent === null) return void res.json({ steps: [] });
+  const campaign = await prisma.campaign.findUniqueOrThrow({ where: { id: row.campaignId } });
+  res.json({ steps: await investmentSteps(prisma, row, campaign, await clockNow()) });
 });
 
 /** Eki muhurter event ei krome */

@@ -48,6 +48,10 @@ export type SendRequest = { id: string; asset: string; network: string; address:
 
 export type CryptoProvider = {
   name: string;
+  /** true = taka admin nije wallet-e (TronLink) sign kore pathay; approve-er por "approved" theke jay, sign-er opekkhay */
+  manualSigning?: boolean;
+  /** Kon coin/network chalate pare. Na thakle shob */
+  supports?(asset: string, network: string): boolean;
   createDepositAddress(userId: string, asset: Asset, network: Network): Promise<{ address: string; memo: string | null }>;
   /**
    * `id` provider-er idempotency key: ek id dubar pathaleo ekbar-i taka jay.
@@ -90,7 +94,36 @@ function testProvider(secret: string): CryptoProvider {
   };
 }
 
+/**
+ * Amader nijer USDT wallet, TRC20 ar BEP20 (modules/chain). Deposit = token + TXID (chain theke mele);
+ * withdraw admin Confirm-er por server payout key diye pathay (chain/payout.ts, approve route theke). Webhook nai.
+ */
+function chainProvider(): CryptoProvider {
+  return {
+    name: 'chain',
+    supports: (asset, network) => asset === 'USDT' && (network === 'TRC20' || network === 'BEP20'),
+    async createDepositAddress() {
+      // Investor-er nijer address nai: deposit token + request diye mele
+      throw new Error('chain deposits use deposit requests, not per-investor addresses');
+    },
+    async sendWithdrawal(w) {
+      // Pathano chain/payout.ts-er autoSend kore (approve route); ekhane kichu na
+      return { accepted: true, providerRef: `chain:${w.id}` };
+    },
+    verifyWebhook() {
+      return null;
+    },
+  };
+}
+
 function load(): CryptoProvider | null {
+  if (env.CRYPTO_PROVIDER === 'tron' || env.CRYPTO_PROVIDER === 'chain') {
+    if (env.TRON_NETWORK === 'nile' && env.NODE_ENV === 'production') logger.warn('TRON_NETWORK=nile: test network, asol taka na');
+    if (env.BSC_NETWORK === 'testnet' && env.NODE_ENV === 'production') logger.warn('BSC_NETWORK=testnet: test network, asol taka na');
+    if (!env.TRONGRID_API_KEY) logger.warn('TRONGRID_API_KEY nai: TronGrid kom request dey, deposit dhorte deri hote pare');
+    if (!env.BSC_RPC_URL) logger.warn('BSC_RPC_URL nai: public RPC-te eth_getLogs bondho, BEP20 deposit watcher kaj korbe na (Submit kaj kore)');
+    return chainProvider();
+  }
   if (env.CRYPTO_PROVIDER !== 'test') return null;
   if (env.NODE_ENV === 'production') {
     logger.error('CRYPTO_PROVIDER=test production-e chole na: deposit ar withdraw bondho');

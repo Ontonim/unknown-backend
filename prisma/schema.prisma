@@ -74,9 +74,12 @@ model User {
   withdrawalAddresses  WithdrawalAddress[]
   withdrawalQuotes     WithdrawalQuote[]
   cryptoWithdrawals    CryptoWithdrawal[]
+  tronDepositRequests  TronDepositRequest[]
   listedInvestments    ListedInvestment[]
   securityCodes        SecurityCode[]
   notificationSettings NotificationSettings?
+  teamMember           TeamMember?
+  teamJoinRequests     TeamJoinRequest[]
 
   // admin user list: cursor pagination + filter
   @@index([createdAt(sort: Desc), id(sort: Desc)])
@@ -204,6 +207,24 @@ model Notification {
   @@map("notifications")
 }
 
+/// Company dashboard-er notification bell (0016). Shudhu app-er bhitore, email na.
+model CompanyNotification {
+  id        String    @id @default(uuid())
+  companyId String
+  type      String // product_approved | changes_requested | product_live | daily_investments | funding_closed | company_paid | company_received | payout_soon | debt_created
+  title     String
+  body      String    @default("")
+  productId String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  dedupeKey String?
+
+  @@unique([companyId, dedupeKey])
+  @@index([companyId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([companyId, readAt])
+  @@map("company_notifications")
+}
+
 enum KycDocumentType {
   passport
   national_id
@@ -283,17 +304,37 @@ model ListedCompany {
   valuationCents BigInt?
   createdAt      DateTime @default(now())
 
-  products  ListedProduct[]
-  documents ListedDocument[]
-
-  @@map("listed_companies")
-  status             String    @default("active") // "active" | "suspended"
+  products           ListedProduct[]
+  documents          ListedDocument[]
+  status             String           @default("active") // "active" | "suspended"
   registrationNumber String?
   website            String?
   logoFileId         String?
   applicationId      String?
   suspendedAt        DateTime?
   suspensionReason   String?
+
+  // Trust profile (0014): ashol company-r legal, contact, leadership ar verification info
+  legalName          String? // registered legal name (brand name theke alada hote pare)
+  tagline            String? // ek line-e company ki kore
+  legalStructure     String? // private_limited | public_limited | partnership | sole_proprietorship | llp | other
+  tradeLicenseNumber String?
+  taxId              String? // TIN/BIN: investor dekhe na, shudhu "verified" check
+  addressLine        String?
+  city               String?
+  postalCode         String?
+  hqCountry          String? // ISO 3166-1 alpha-2
+  contactEmail       String?
+  contactPhone       String?
+  socialLinks        Json     @default("{}") // { linkedin, facebook, instagram, youtube, x }
+  leaders            Json     @default("[]") // [{ name, role, linkedinUrl }]
+  certifications     String[] @default([])
+  annualRevenueCents BigInt? // company-r nijer report kora shesh bochhorer revenue
+  auditor            String?
+  bankName           String?
+  trustChecks        String[] @default([]) // admin-only: registration | tax | address | owner_identity | bank_account | financials | site_visit
+
+  @@map("listed_companies")
 }
 
 model ListedProduct {
@@ -317,29 +358,42 @@ model ListedProduct {
   publishedAt          DateTime? // null = investor dekhe na
   createdAt            DateTime  @default(now())
 
-  company     ListedCompany      @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  campaigns   Campaign[]
-  salesRows   SalesRow[]
-  formulas    UnitValueFormula[]
-  manual      ManualUnitValue[]
-  updates     ListingUpdate[]
-  questions   ListingQuestion[]
-  documents   ListedDocument[]
-  watchers    WatchlistItem[]
-  investments ListedInvestment[]
-
-  @@index([companyId])
-  @@map("listed_products")
-  reviewStatus     String    @default("draft") // draft | in_review | changes_requested | approved
+  company          ListedCompany      @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  campaigns        Campaign[]
+  salesRows        SalesRow[]
+  formulas         UnitValueFormula[]
+  manual           ManualUnitValue[]
+  updates          ListingUpdate[]
+  questions        ListingQuestion[]
+  documents        ListedDocument[]
+  watchers         WatchlistItem[]
+  investments      ListedInvestment[]
+  reviewStatus     String             @default("draft") // draft | in_review | changes_requested | approved
   reviewComments   Json?
   proposed         Json? // approve-er age campaign.targetCapCents, startsAt, endsAt
   imageFileId      String?
-  riskIds          String[]  @default([]) // risks[i]-er id
+  riskIds          String[]           @default([]) // risks[i]-er id
   submittedAt      DateTime?
   approvedAt       DateTime?
   dataLateMailedAt DateTime?
 
+  // Funding round (admin docs 03, "Funding rounds"). classic = age-r model
+  fundingModel         String   @default("round") // round (classic bad, 0016)
+  ownContributionCents BigInt? // company-r nijer taka, investor-ke dekhano hoy
+  fixedReturnPercent   Float? // low_risk round: raised taka-r upor nishchit %
+  slotHours            Int[]    @default([]) // high_risk round: 4 | 8 | 12 | 16 | 24
+  slotRates            Json? // { "4": 5, "8": -20 } gopon; investor shudhu slot shesh hole dekhe
+  // 0016: investor-ke dekhano range (ashol % gopon, range-er moddhe)
+  returnMinPercent     Float? // low_risk: dekhano range, jemon 7
+  returnMaxPercent     Float? // low_risk: jemon 10
+  slotTerms            Json? // high_risk: { "4": { "minX": 0, "maxX": 2, "reason": "..." } }; reason gopon, payout-e dekhe
+  imageFileIds         String[] @default([]) // sorbochcho 6, prothom-ta cover (imageFileId/imageUrl)
+  // Approve-er age round-er tarikh (proposed-er pashe): workEndsAt, payoutAt
+
   overrides CandleOverride[]
+
+  @@index([companyId])
+  @@map("listed_products")
 }
 
 /// Ek product-er ek round. Investor-ra shesh round dekhe. Somoy onujayi status `modules/browse/campaign.ts`-e.
@@ -361,12 +415,21 @@ model Campaign {
 
   product     ListedProduct      @relation(fields: [productId], references: [id], onDelete: Restrict)
   investments ListedInvestment[]
-
-  @@unique([productId, round])
-  @@map("campaigns")
   pausedAt    DateTime?
   pausedBy    Json?
   pauseReason String?
+
+  // Funding round
+  workEndsAt         DateTime? // low_risk: company kaj shesh korbe
+  payoutAt           DateTime? // low_risk: shobai ei din payout pay
+  releasedAt         DateTime? // pool theke company-ke pathano
+  releasedCents      BigInt    @default(0)
+  repaidCents        BigInt    @default(0) // company pool-e ferot dilo
+  reserveCents       BigInt    @default(0) // ghatti-te reserve dilo
+  reserveRepaidCents BigInt    @default(0) // tar moddhe company reserve-ke ferot dilo; baki = dena
+
+  @@unique([productId, round])
+  @@map("campaigns")
 }
 
 /// Company-r deya sales data (admin docs 04). Unit value, estimate, metrics, chart sob ekhan theke.
@@ -385,12 +448,12 @@ model SalesRow {
   releasedById  String?
   lockedAt      DateTime? // kono payout prothom jokhon ei period use korlo
 
-  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  product    ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  enteredBy  Json?
+  releasedBy Json?
 
   @@id([productId, period])
   @@map("sales_rows")
-  enteredBy  Json?
-  releasedBy Json?
 }
 
 /// `effectiveFrom` theke ei formula (admin docs 04, "Unit value formula")
@@ -403,11 +466,11 @@ model UnitValueFormula {
   maxChangePercent Float         @default(2)
 
   product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  setBy   Json?
+  reason  String?
 
   @@id([productId, effectiveFrom])
   @@map("unit_value_formulas")
-  setBy  Json?
-  reason String?
 }
 
 /// `manual` formula-r period sesher unit value
@@ -432,10 +495,10 @@ model ListingUpdate {
   hiddenAt  DateTime? // admin lukiyeche
 
   product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  author  Json?
 
   @@index([productId, postedAt(sort: Desc), id(sort: Desc)])
   @@map("listing_updates")
-  author Json?
 }
 
 model ListingQuestion {
@@ -450,13 +513,13 @@ model ListingQuestion {
   answerEditedAt DateTime?
   hiddenAt       DateTime?
 
-  product ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
-  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product        ListedProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user           User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  answerBy       Json?
+  answerHiddenAt DateTime?
 
   @@index([productId, askedAt(sort: Desc), id(sort: Desc)])
   @@map("listing_questions")
-  answerBy       Json?
-  answerHiddenAt DateTime?
 }
 
 /// Product ba company document (private file)
@@ -472,11 +535,11 @@ model ListedDocument {
 
   product ListedProduct? @relation(fields: [productId], references: [id], onDelete: Cascade)
   company ListedCompany? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  fileId  String?
 
   @@index([productId])
   @@index([companyId])
   @@map("listed_documents")
-  fileId String?
 }
 
 model WatchlistItem {
@@ -654,13 +717,19 @@ model CryptoWithdrawal {
   codeExpiresAt   DateTime
   codeAttempts    Int             @default(0)
   providerRef     String?
-  txHash          String?
+  txHash          String?         @unique
   holdNote        String?
   decidedById     String?
   decidedAt       DateTime?
   rejectionReason String?
   requestedAt     DateTime        @default(now())
   confirmedAt     DateTime?
+  // Tron (0017): admin TronLink-e sign kore; chain-e mile gele completed
+  signingById     String?
+  signingAt       DateTime?
+  fromAddress     String?
+  broadcastAt     DateTime?
+  chainNote       String?
 
   user User @relation(fields: [userId], references: [id], onDelete: Restrict)
 
@@ -689,7 +758,6 @@ model IdempotencyKey {
   statusCode  Int      @default(0)
   response    Json?
   createdAt   DateTime @default(now())
-
 
   @@id([userId, key])
   @@index([createdAt])
@@ -733,6 +801,10 @@ model ListedInvestment {
   settlements         Json? // porer correction-er itihash (admin docs 07)
   renewedFromId       String?                @unique
   renewedToId         String?                @unique
+  // Funding round: invest-er muhurte lock howa man
+  slotHours           Int? // high_risk round slot
+  returnPercent       Float? // low_risk: nishchit %, high_risk: gopon slot fol (maturity-r age investor dekhe na)
+  resultReason        String? // high_risk: lav/loss-er karon, invest-er muhurte lock; payout-er por investor dekhe
 
   user     User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
   product  ListedProduct           @relation(fields: [productId], references: [id], onDelete: Restrict)
@@ -949,19 +1021,14 @@ model CompanyProfile {
 
 /// Admin/Moderator-er shob important action-er record
 model AuditLog {
-  id        String   @id @default(uuid())
-  actorId   String?
-  action    String // e.g. DEPOSIT_APPROVED
-  entity    String // e.g. DepositRequest
-  entityId  String?
-  meta      Json?
-  ip        String?
-  createdAt DateTime @default(now())
-
-  @@index([createdAt(sort: Desc), id(sort: Desc)])
-  @@index([entity, entityId])
-  @@index([actorId, createdAt(sort: Desc)])
-  @@map("audit_logs")
+  id          String   @id @default(uuid())
+  actorId     String?
+  action      String // e.g. DEPOSIT_APPROVED
+  entity      String // e.g. DepositRequest
+  entityId    String?
+  meta        Json?
+  ip          String?
+  createdAt   DateTime @default(now())
   // admin docs 01 (AuditEntry)
   actorKind   String?
   actorName   String?
@@ -973,7 +1040,11 @@ model AuditLog {
   device      String?
   requestId   String?
 
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([entity, entityId])
+  @@index([actorId, createdAt(sort: Desc)])
   @@index([companyId, createdAt(sort: Desc)])
+  @@map("audit_logs")
 }
 
 /**
@@ -1594,23 +1665,23 @@ model VCompanyApplication {
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 
-  company     VCompany?         @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  opportunity VOpportunity?     @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
-  invitations VInvitation[]
-  diligence   VDiligenceCheck[]
-
-  @@index([country, registrationNumber, createdAt])
-  @@index([companyId, createdAt(sort: Desc)])
-  @@index([status, decidedAt])
-  @@map("vestora_company_applications")
+  company         VCompany?         @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  opportunity     VOpportunity?     @relation(fields: [opportunityId], references: [id], onDelete: Restrict)
+  invitations     VInvitation[]
+  diligence       VDiligenceCheck[]
   // admin app (docs 02): /v1-er `status` theke alada
-  adminStatus     String    @default("received") // received | waiting_for_company | approved | rejected | duplicate
+  adminStatus     String            @default("received") // received | waiting_for_company | approved | rejected | duplicate
   infoRequest     Json?
   rejectionReason String?
   duplicateOfId   String?
   listedCompanyId String?
   decidedBy       Json?
   adminDecidedAt  DateTime?
+
+  @@index([country, registrationNumber, createdAt])
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([status, decidedAt])
+  @@map("vestora_company_applications")
 }
 
 model VInvitation {
@@ -1726,20 +1797,23 @@ model StaffUser {
 }
 
 model StaffSession {
-  id               String    @id @default(uuid())
-  staffId          String
-  portal           String
-  accessHash       String    @unique
-  accessExpiresAt  DateTime
-  refreshHash      String    @unique
-  usedRefresh      String[]  @default([])
-  stepUpHash       String?
-  stepUpExpiresAt  DateTime?
-  userAgent        String?
-  ip               String?
-  createdAt        DateTime  @default(now())
-  lastActiveAt     DateTime  @default(now())
-  revokedAt        DateTime?
+  id                    String    @id @default(uuid())
+  staffId               String
+  portal                String
+  accessHash            String    @unique
+  accessExpiresAt       DateTime
+  refreshHash           String    @unique
+  usedRefresh           String[]  @default([])
+  stepUpHash            String?
+  stepUpExpiresAt       DateTime?
+  // Wallet page-er alada authenticator unlock (10 minute)
+  walletUnlockHash      String?
+  walletUnlockExpiresAt DateTime?
+  userAgent             String?
+  ip                    String?
+  createdAt             DateTime  @default(now())
+  lastActiveAt          DateTime  @default(now())
+  revokedAt             DateTime?
 
   staff StaffUser @relation(fields: [staffId], references: [id], onDelete: Cascade)
 
@@ -1884,19 +1958,21 @@ model ActAsSession {
 
 /// Provider peyeche kintu kono investor-er sathe mele ni (ba abar report)
 model UnmatchedDeposit {
-  id            String   @id @default(uuid())
-  chainKey      String   @unique
-  status        String // "unmatched" | "wrong_network"
-  asset         String
-  network       String
-  address       String
-  txHash        String
-  onChainAmount String
-  amountCents   BigInt
-  provider      String
-  paymentId     String
-  matchedTxId   String?
-  receivedAt    DateTime @default(now())
+  id              String   @id @default(uuid())
+  chainKey        String   @unique
+  status          String // "unmatched" | "wrong_network"
+  asset           String
+  network         String
+  address         String
+  txHash          String
+  onChainAmount   String
+  amountCents     BigInt
+  provider        String
+  paymentId       String
+  matchedTxId     String?
+  claimedByUserId String? // 0018: Submit-e ei TXID dabi korechilo, kintu mile ni
+  claimNote       String?
+  receivedAt      DateTime @default(now())
 
   @@index([txHash])
   @@map("unmatched_deposits")
@@ -1926,4 +2002,207 @@ model FeeSetting {
 
   @@index([effectiveFrom])
   @@map("fee_settings")
+}
+
+/// Amader USDT wallet: Tron (0017) ar BEP20 (0018). Ekhane SHUDHU address; payout key encrypted server env-e (chain/keys.ts).
+/// hot = investor-ke dekhano ar withdraw pathano; cold = sindhuk, investor kokhono dekhe na.
+model TreasuryWallet {
+  id             String    @id @default(uuid())
+  label          String
+  address        String    @unique
+  network        String    @default("TRC20") // TRC20 | BEP20
+  kind           String    @default("hot") // hot | cold
+  status         String    @default("pending") // pending (24 ghonta) | active | disabled
+  depositsOn     Boolean   @default(true)
+  activatesAt    DateTime
+  addedById      String
+  addReason      String?
+  disabledById   String?
+  disabledAt     DateTime?
+  disableReason  String?
+  scanInFromMs   BigInt? // scan cursor: Tron-e ms, BEP20-e block number
+  scanOutFromMs  BigInt?
+  usdtUnits      String? // kacha (Tron 6 decimal, BEP20 18)
+  gasUnits       String?   @map("trxSun") // TRX sun ba BNB wei
+  balanceAt      DateTime?
+  lastTransferAt DateTime?
+  createdAt      DateTime  @default(now())
+
+  requests  TronDepositRequest[]
+  transfers TreasuryTransfer[]
+
+  @@index([kind, status])
+  @@index([network, kind, status])
+  @@map("treasury_wallets")
+}
+
+/// Investor-er deposit: ei wallet-e ei hubohu poriman ei shomoyer moddhe = ei investor
+model TronDepositRequest {
+  id              String    @id @default(uuid())
+  userId          String
+  walletId        String
+  address         String
+  asset           String
+  network         String
+  amountCents     BigInt
+  exactCents      BigInt
+  status          String    @default("open") // open | paid | expired | cancelled
+  expiresAt       DateTime
+  txHash          String?
+  transactionId   String?
+  paidAt          DateTime?
+  // 0018: secret token-er hash; investor-er deya TXID ar na mele karon
+  tokenHash       String?
+  submittedTxHash String?
+  failCode        String?
+  failNote        String?
+  checkedAt       DateTime?
+  submitTries     Int       @default(0)
+  // 0019: browser-er gopon maner hash; 8-12 okkhorer reference (admin khoje)
+  clientProofHash String?
+  refCode         String?   @unique
+  createdAt       DateTime  @default(now())
+
+  user   User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  wallet TreasuryWallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@index([walletId, exactCents, createdAt(sort: Desc)])
+  @@index([walletId, amountCents, expiresAt(sort: Desc)])
+  @@index([userId, status])
+  @@index([status, expiresAt])
+  @@map("tron_deposit_requests")
+}
+
+/// Chain-e dekha protita USDT asha/jaoa (watcher). Ek transfer ekbar-i kaj kore
+model TreasuryTransfer {
+  id          String   @id @default(uuid())
+  walletId    String
+  direction   String // in | out
+  txHash      String
+  fromAddress String
+  toAddress   String
+  units       String
+  amountCents BigInt
+  blockAt     DateTime
+  kind        String // deposit | unmatched | withdrawal | internal | unknown
+  refId       String?
+  createdAt   DateTime @default(now())
+
+  wallet TreasuryWallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@unique([walletId, direction, txHash, fromAddress, toAddress, units])
+  @@index([blockAt(sort: Desc), id(sort: Desc)])
+  @@index([txHash])
+  @@map("treasury_transfers")
+}
+
+/**
+ * =====================================================================
+ * Investor team (0020). Plan: TEAM_FEATURE_PLAN.md, dhap 1. Taka-r kichu nai.
+ * =====================================================================
+ */
+
+enum TeamStatus {
+  active
+  closed
+}
+
+enum TeamRole {
+  leader
+  moderator
+  member
+}
+
+/// Member list ke dekhbe
+enum TeamVisibility {
+  public
+  members
+  private
+}
+
+/// request: investor -> team, invite: team -> investor
+enum TeamJoinKind {
+  request
+  invite
+}
+
+enum TeamJoinStatus {
+  pending
+  approved
+  rejected
+  cancelled
+  expired
+}
+
+model InvestorTeam {
+  id               String         @id @default(uuid())
+  name             String
+  slug             String         @unique // team-er username, link /t/<slug>
+  description      String         @default("")
+  logoKey          String? // storage key
+  logoType         String? // image/png ...
+  status           TeamStatus     @default(active)
+  memberVisibility TeamVisibility @default(members)
+  memberCount      Int            @default(1) // team row lock kore bodlay
+  createdAt        DateTime       @default(now())
+  closedAt         DateTime?
+
+  members  TeamMember[]
+  requests TeamJoinRequest[]
+  events   TeamEvent[]
+
+  @@index([status, createdAt])
+  @@map("investor_teams")
+}
+
+/// userId primary key: ek investor ek shomoye ekta-i team-e. Migration-e aro: ek team-e ek leader
+model TeamMember {
+  userId     String    @id
+  teamId     String
+  role       TeamRole  @default(member)
+  joinedAt   DateTime  @default(now())
+  promotedAt DateTime? // moderator howar shomoy
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team InvestorTeam @relation(fields: [teamId], references: [id], onDelete: Restrict)
+
+  @@index([teamId, role, joinedAt])
+  @@map("team_members")
+}
+
+/// Migration-e aro: UNIQUE (teamId, userId, kind) WHERE status = 'pending'
+model TeamJoinRequest {
+  id          String         @id @default(uuid())
+  teamId      String
+  userId      String
+  kind        TeamJoinKind
+  status      TeamJoinStatus @default(pending)
+  createdById String
+  decidedById String?
+  decidedAt   DateTime?
+  expiresAt   DateTime // 24 ghonta
+  createdAt   DateTime       @default(now())
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team InvestorTeam @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([teamId, status, createdAt(sort: Desc)])
+  @@index([userId, status])
+  @@map("team_join_requests")
+}
+
+/// Team-er itihash: created, joined, left, removed, role_changed, leader_changed, updated, closed
+model TeamEvent {
+  id      String   @id @default(uuid())
+  teamId  String
+  type    String
+  userId  String?
+  actorId String? // null = system
+  meta    Json?
+  at      DateTime @default(now())
+
+  team InvestorTeam @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@index([teamId, at(sort: Desc)])
+  @@map("team_events")
 }

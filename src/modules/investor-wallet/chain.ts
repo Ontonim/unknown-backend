@@ -8,7 +8,7 @@ export type Network = (typeof NETWORKS)[number];
 
 const BASE58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
-function base58Decode(text: string): Buffer | null {
+export function base58Decode(text: string): Buffer | null {
   let n = 0n;
   for (const ch of text) {
     const i = BASE58.indexOf(ch);

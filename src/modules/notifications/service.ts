@@ -22,11 +22,24 @@ export const NOTIFICATION_TYPES = [
   'campaign_resumed',
   'renew_skipped',
   'platform_message',
+  // Funding round (0016)
+  'invested',
+  'funding_closed',
+  'product_live',
+  // Investor team (0020)
+  'team_invite',
+  'team_join_request',
+  'team_request_approved',
+  'team_request_rejected',
+  'team_removed',
+  'team_role_changed',
+  'team_leader_changed',
+  'team_closed',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 
 /** Tap korle app kon screen khulbe */
-export type NotificationLink = { kind: 'product' | 'investment' | 'transaction'; id: string } | { kind: 'kyc' | 'security' | 'none' };
+export type NotificationLink = { kind: 'product' | 'investment' | 'transaction' | 'team'; id: string } | { kind: 'kyc' | 'security' | 'none' };
 
 /** Doc 08: link id = letter, number, _ - . , max 100. Onno kichu hole app "none" dhore */
 export const LINK_ID = /^[A-Za-z0-9_.-]{1,100}$/;

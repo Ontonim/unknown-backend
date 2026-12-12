@@ -52,6 +52,8 @@ export function toInvestment(i: ListedInvestment, product: ProductView, now: Dat
   if (status === 'paid_out') {
     currentUnitValue = i.endUnitValue!;
     currentValueCents = i.payoutCents!;
+  } else if (i.returnPercent !== null) {
+    // Funding round: payout-er age taka ja deya hoyeche tai (lock kora % slot shesh howar age gopon)
   } else if (status !== 'cancelled' && product.series) {
     // Der-e asha sales row-o hisab-e: shuru ar ekhon ek-i series theke
     startUnitValue = valueAt(product.series, i.createdAt.getTime());
@@ -88,6 +90,25 @@ export function toInvestment(i: ListedInvestment, product: ProductView, now: Dat
         : null,
     renewedFromId: i.renewedFromId,
     renewedToId: i.renewedToId,
+    round: roundView(i, now),
+  };
+}
+
+/**
+ * Funding round investment (admin docs 07, "Round payouts"). Low risk-er % shuru theke jana;
+ * high risk slot-er % shudhu slot shesh hole (ba pay hole), tar age `null`.
+ */
+function roundView(i: ListedInvestment, now: Date) {
+  if (i.returnPercent === null) return null;
+  const paid = i.status === 'paid_out';
+  // Low risk-er ashol % gopon payout porjonto (0016); high risk slot shesh hole
+  const known = paid || (i.plan === 'high_risk' && i.status !== 'cancelled' && i.maturesAt <= now);
+  return {
+    slotHours: i.slotHours,
+    returnPercent: known ? i.returnPercent : null,
+    resultAt: iso(i.maturesAt),
+    // Lav ba loss-er karon: payout-er por
+    reason: paid ? i.resultReason : null,
   };
 }
 

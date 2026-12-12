@@ -31,6 +31,17 @@ export async function opsChecks(
   assert.equal((await get(url)).wallet.availableCents, 0);
   assert.ok(await prisma.auditLog.findFirst({ where: { action: 'investor.view', entityId: person.id } }));
   await get('/api/admin/investors?sort=-totalCents&limit=5');
+  // Page by position: offset ar ager page-er cursor
+  const pageOne = await get('/api/admin/investors?limit=1');
+  assert.equal(pageOne.offset, 0);
+  assert.equal(pageOne.prevCursor, null);
+  if (pageOne.nextCursor) {
+    const second = await get(`/api/admin/investors?limit=1&cursor=${pageOne.nextCursor}`);
+    assert.equal(second.offset, 1);
+    assert.equal((await get(`/api/admin/investors?limit=1&cursor=${second.prevCursor}`)).data[0].id, pageOne.data[0].id);
+  }
+  assert.equal((await get(`/api/admin/investors?kycStatus=approved&q=${person.id}`)).total, 1);
+  assert.equal((await get(`/api/admin/investors?kycStatus=pending&q=${person.id}`)).total, 0);
 
   // A93
   const adjust = (amountCents: number, confirm = amountCents) => ({ amountCents, confirmAmountCents: confirm, reason: 'Test credit.' });

@@ -13,6 +13,7 @@ import {
   actorOf, diff, mail, offsetOf, page, permit, reasonField, reasonOf, record, sortOf, tableQuery,
 } from './core';
 import { ownFiles, publicFileUrl } from './files';
+import { LEGAL_STRUCTURES, SOCIALS, TRUST_CHECKS, trustOf } from './trust';
 
 type Tx = Prisma.TransactionClient;
 
@@ -255,22 +256,26 @@ async function profileOf(c: ListedCompany) {
     documents: documents.map((d) => ({ fileId: d.fileId ?? d.id, title: d.title })),
     registrationNumber: c.registrationNumber,
     website: c.website,
+    ...trustOf(c),
     createdAt: iso(c.createdAt),
   };
 }
 
-export async function companyAdminDto(c: ListedCompany) {
+/** `CompanyProfile` (A28): the profile plus how many products it lists and what they raised. */
+async function companyProfileDto(c: ListedCompany) {
   const [profile, productCount, raised] = await Promise.all([
     profileOf(c),
     prisma.listedProduct.count({ where: { companyId: c.id } }),
     prisma.listedInvestment.aggregate({ where: { product: { companyId: c.id }, status: { not: 'cancelled' } }, _sum: { amountCents: true } }),
   ]);
+  return { ...profile, productCount, raisedCents: Number(raised._sum.amountCents ?? 0n) };
+}
+
+export async function companyAdminDto(c: ListedCompany) {
   return {
-    ...profile,
+    ...(await companyProfileDto(c)),
     status: c.status,
     applicationId: c.applicationId,
-    productCount,
-    raisedCents: Number(raised._sum.amountCents ?? 0n),
     suspendedAt: c.suspendedAt && iso(c.suspendedAt),
     suspensionReason: c.suspensionReason,
   };
@@ -283,6 +288,7 @@ async function findCompany(id: string) {
 }
 
 const text = (max: number) => z.string().trim().max(max);
+const webUrl = z.url({ protocol: /^https?$/, error: 'Enter a full web address, starting with https://' }).max(300);
 const profileFields = z.object({
   name: text(120).min(2, 'Enter the company name.'),
   logoFileId: z.string().max(100).nullable(),
@@ -295,11 +301,32 @@ const profileFields = z.object({
   valuationCents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
   website: z.url({ protocol: /^https?$/, error: 'Enter a full web address.' }).max(300).nullable(),
   documents: z.array(z.object({ fileId: z.string().max(100), title: text(120).min(1, 'Name the document.') })).max(20),
+  // trust profile
+  legalName: text(160).nullable(),
+  tagline: text(140).nullable(),
+  legalStructure: z.enum(LEGAL_STRUCTURES, { error: 'Choose a legal structure.' }).nullable(),
+  tradeLicenseNumber: text(64).nullable(),
+  taxId: text(64).nullable(),
+  address: z.object({
+    line: text(200).nullable(),
+    city: text(80).nullable(),
+    postalCode: text(20).nullable(),
+    country: countryField.nullable(),
+  }),
+  contactEmail: z.email('Enter an email address, like hello@company.com.').max(254).nullable(),
+  contactPhone: z.string().trim().regex(/^\+?[0-9][0-9 ()-]{6,19}$/, 'Enter the number with its country code, like +8801712345678.').nullable(),
+  socialLinks: z.object(Object.fromEntries(SOCIALS.map((k) => [k, webUrl.optional()])) as Record<(typeof SOCIALS)[number], z.ZodOptional<typeof webUrl>>),
+  leaders: z.array(z.object({ name: text(100).min(1, 'Enter a name.'), role: text(80).min(1, 'Enter a role.'), linkedinUrl: webUrl.nullable() })).max(12),
+  certifications: z.array(text(80).min(1)).max(20),
+  annualRevenueCents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable(),
+  auditor: text(120).nullable(),
+  bankName: text(120).nullable(),
 });
 const adminOnlyFields = z.object({
   verified: z.boolean(),
   slug: z.string().regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, 'Use small letters, numbers and dashes.').max(60),
   registrationNumber: text(64).min(2).nullable(),
+  trustChecks: z.array(z.enum(TRUST_CHECKS)).max(TRUST_CHECKS.length),
 });
 const profilePatch = profileFields.partial();
 const adminPatch = profileFields.extend(adminOnlyFields.shape).partial();
@@ -307,8 +334,18 @@ type CompanyPatch = z.output<typeof adminPatch>;
 
 /** logo, document ar slug check kore Prisma data banay; `documents` alada lekha hoy */
 async function writeProfile(tx: Tx, companyId: string, input: CompanyPatch) {
-  const { documents, logoFileId, slug, valuationCents, ...rest } = input;
+  const { documents, logoFileId, slug, valuationCents, annualRevenueCents, address, socialLinks, leaders, trustChecks, ...rest } = input;
   const data: Prisma.ListedCompanyUpdateInput = { ...rest };
+  if (annualRevenueCents !== undefined) data.annualRevenueCents = annualRevenueCents === null ? null : BigInt(annualRevenueCents);
+  if (address) {
+    data.addressLine = address.line;
+    data.city = address.city;
+    data.postalCode = address.postalCode;
+    data.hqCountry = address.country;
+  }
+  if (socialLinks) data.socialLinks = Object.fromEntries(Object.entries(socialLinks).filter(([, v]) => v));
+  if (leaders) data.leaders = leaders;
+  if (trustChecks) data.trustChecks = [...new Set(trustChecks)];
   if (slug !== undefined) {
     if (await tx.listedCompany.findFirst({ where: { slug, id: { not: companyId } }, select: { id: true } })) {
       throw validationError({ slug: 'Another company uses this address.' });
@@ -470,7 +507,7 @@ adminCompaniesStaffRouter.post('/:id/owner', async (req, res) => {
 export const companyProfileRouter = Router(); // /api/company/profile
 
 companyProfileRouter.get('/', async (req, res) => {
-  res.json(await profileOf(await findCompany(req.company!.id)));
+  res.json(await companyProfileDto(await findCompany(req.company!.id)));
 });
 
 companyProfileRouter.patch('/', permit('company.profile.edit'), async (req, res) => {
@@ -479,7 +516,7 @@ companyProfileRouter.patch('/', permit('company.profile.edit'), async (req, res)
     throw forbidden('Only an admin can change that.');
   }
   const { reason, ...input } = parse((req.staff!.kind === 'admin' ? adminPatch : profilePatch).extend({ reason: reasonField.nullish() }), body);
-  res.json(await profileOf(await updateCompany(req, req.company!.id, input, 'company.profile.edit', reason ?? null)));
+  res.json(await companyProfileDto(await updateCompany(req, req.company!.id, input, 'company.profile.edit', reason ?? null)));
 });
 
 /* ------------------------------ A30-A33: team ----------------------------- */

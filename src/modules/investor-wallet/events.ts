@@ -5,6 +5,7 @@
  *  - obostha pichone jay na (completed-er por asha "pending" ignore)
  *  - $20-er kom ba bhul coin/network: `failed`, balance bodlay na, ferot-o na
  */
+import { audience, withLive } from '../../lib/live';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
@@ -18,6 +19,11 @@ import { AVAILABLE, OUTSIDE, PENDING, post } from '../invest/ledger';
 export type EventOutcome = 'applied' | 'duplicate' | 'ignored';
 
 export async function processEvent(providerName: string, event: ProviderEvent): Promise<EventOutcome> {
+  // Commit-er por je investor-er taka bodleche take ar admin-der live shongket
+  return withLive('wallet', [audience.staff], () => applyEvent(providerName, event));
+}
+
+async function applyEvent(providerName: string, event: ProviderEvent): Promise<EventOutcome> {
   try {
     return await prisma.$transaction(async (tx) => {
       await tx.providerEvent.create({

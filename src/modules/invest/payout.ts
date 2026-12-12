@@ -8,6 +8,7 @@
  *     Server bondho thakle chalu howar por baki shob ekshathe pay hoy.
  *  3. Shob investment pay howa closed campaign "completed" (company-r track record).
  */
+import { markInvestor } from '../../lib/live';
 import type { ListedInvestment } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
@@ -22,9 +23,11 @@ import { seriesInclude, seriesOf } from '../browse/series';
 import { usd } from '../investor-wallet/chain';
 import { adjustWallet, newReference, type Tx } from '../investor-wallet/core';
 import { notify } from '../notifications/service';
+import { notifyCompany } from '../notifications/company';
 import { RUNNING } from './dto';
 import { AVAILABLE, poolAccount, post, RESERVE, REVENUE } from './ledger';
 import { assessWindow, type Window } from './readiness';
+import { coverShortfall, isRoundInvestment, roundEntries, roundFigures } from './round';
 import { bucketOf, closeIfEnded, lockCampaign, openInvestment, timesOf } from './service';
 
 const BATCH = 200;
@@ -76,7 +79,9 @@ export function figuresOf(i: ListedInvestment, startUnitValue: number, endUnitVa
 
 const resultLine = (f: Figures) =>
   f.profitCents > 0n
-    ? `Profit ${usd(f.profitCents)}, fee ${usd(f.transactionFeeCents)}.`
+    ? f.transactionFeeCents > 0n
+      ? `Profit ${usd(f.profitCents)}, fee ${usd(f.transactionFeeCents)}.`
+      : `Profit ${usd(f.profitCents)}. No fee.`
     : f.profitCents < 0n
       ? `Loss ${usd(-f.profitCents)}. No fee.`
       : 'No profit or loss. No fee.';
@@ -102,6 +107,23 @@ export async function settleInvestment(
   const { loaded, figures: f, periods, now } = input;
   const actorId = input.actorId ?? null;
 
+  // Round: claim-er age (investment tokhono running) ghatti thakle reserve theke
+  const before = await tx.listedInvestment.findUnique({ where: { id } });
+  const round = before !== null && isRoundInvestment(before);
+  if (round && (before.status === 'active' || before.status === 'calculating')) {
+    const campaign = await lockCampaign(tx, before.campaignId);
+    const covered = await coverShortfall(tx, before, f, campaign, before.plan, now);
+    if (covered > 0n) {
+      // Company-r hisab-e dena (admin-ke dite hobe)
+      await notifyCompany(tx, loaded.product.companyId, {
+        type: 'debt_created',
+        title: `${loaded.product.name}: the reserve fund paid ${usd(covered)}`,
+        body: 'The money paid back was not enough, so the reserve fund paid investors. You owe this to the admin.',
+        productId: loaded.product.id,
+      });
+    }
+  }
+
   const claimed = await tx.listedInvestment.updateMany({
     where: { id, status: { in: [...RUNNING] } },
     data: {
@@ -116,7 +138,9 @@ export async function settleInvestment(
   });
   if (claimed.count !== 1) return null;
   // Claim-er por porle auto-renew-er shesh obostha
-  const investment = await tx.listedInvestment.findUniqueOrThrow({ where: { id } });
+  const found = await tx.listedInvestment.findUniqueOrThrow({ where: { id } });
+  // Round investment kokhono renew hoy na
+  const investment = round ? { ...found, autoRenew: false } : found;
   const { userId, productId, campaignId, amountCents } = investment;
 
   // Lock order: shob campaign age (id onujayi), tarpor wallet
@@ -145,7 +169,7 @@ export async function settleInvestment(
   // Platform ledger (admin docs 09)
   const pool = poolAccount(productId);
   const loss = f.profitCents < 0n ? -f.profitCents : 0n;
-  await post(tx, { userId, investmentId: id, productId, at: now, actorId }, [
+  await post(tx, { userId, investmentId: id, productId, at: now, actorId }, round ? roundEntries(investment, f, pool, AVAILABLE) : [
     { type: 'payout_amount', from: pool, to: AVAILABLE, amountCents: amountCents - loss },
     { type: 'payout_profit', from: RESERVE, to: AVAILABLE, amountCents: f.profitCents > 0n ? f.profitCents : 0n },
     { type: 'payout_loss', from: pool, to: RESERVE, amountCents: loss },
@@ -181,6 +205,17 @@ export async function settleInvestment(
       type: 'renewed',
       title: `${name.slice(0, 51)} renewed`,
       body: `${usd(f.payoutCents)} is working again for ${investment.lockDays === 1 ? '24 hours' : `${investment.lockDays} days`}.`,
+      link,
+    });
+  } else if (round) {
+    // Funding round (0016): koto pelo, lav na loss; high risk-e karon soho
+    const high = investment.plan === 'high_risk';
+    const why = high && investment.resultReason ? ` Why: ${investment.resultReason}` : '';
+    await notify(tx, {
+      userId,
+      type: 'payout',
+      title: high ? `Slot ended: ${usd(f.payoutCents)} paid` : `${name.slice(0, 35)} paid out ${usd(f.payoutCents)}`,
+      body: `${resultLine(f)}${why}`,
       link,
     });
   } else {
@@ -281,7 +316,12 @@ export async function completeCampaign(tx: Tx, campaignId: string, { product, se
       raisedAtCloseCents: campaign.raisedAtCloseCents ?? amount,
       actualPercent: round2((Number((paid._sum.payoutCents ?? 0n) - amount) / Number(amount)) * 100),
       estimatedPercentAtOpen:
-        campaign.estimatedPercentAtOpen ?? (estimate ? round2(Number(estimate.expectedCents - 100_000n) / 1000) : null),
+        campaign.estimatedPercentAtOpen ??
+        (product.fundingModel === 'round'
+          ? product.fixedReturnPercent
+          : estimate
+            ? round2(Number(estimate.expectedCents - 100_000n) / 1000)
+            : null),
     },
   });
   await audit(tx, { action: 'campaign.completed', entity: 'Campaign', entityId: campaignId });
@@ -308,6 +348,11 @@ export type PayOutcome = 'paid' | 'renewed' | 'calculating' | 'skipped';
 
 /** Normal niyom: data puro thakle pay, na hole calculating */
 export async function payIfReady(i: ListedInvestment, loaded: LoadedProduct, now: Date): Promise<PayOutcome> {
+  // Funding round: sales data lage na, lock kora % diye
+  if (isRoundInvestment(i)) {
+    const paid = await prisma.$transaction((tx) => settleInvestment(tx, i.id, { loaded, figures: roundFigures(i), periods: [], now }), payoutTransaction);
+    return paid ? 'paid' : 'skipped';
+  }
   const { series } = loaded;
   const window = series ? windowOf({ ...loaded, series }, i) : null;
   if (!window || window.missing.length || window.flagged.length) {
@@ -358,6 +403,7 @@ export async function runPayoutTick(): Promise<PayoutTickResult> {
     for (const i of due) {
       try {
         const outcome = await payIfReady(i, await productOf(i.productId), now);
+        if (outcome !== 'skipped') markInvestor(i.userId);
         if (outcome === 'calculating') result.calculating++;
         else if (outcome !== 'skipped') {
           result.paid++;

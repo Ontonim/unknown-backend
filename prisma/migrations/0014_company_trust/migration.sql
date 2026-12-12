@@ -1,0 +1,20 @@
+-- Company trust profile: legal, contact, leadership and admin verification checks
+ALTER TABLE "listed_companies"
+ADD COLUMN "legalName" TEXT,
+ADD COLUMN "tagline" TEXT,
+ADD COLUMN "legalStructure" TEXT,
+ADD COLUMN "tradeLicenseNumber" TEXT,
+ADD COLUMN "taxId" TEXT,
+ADD COLUMN "addressLine" TEXT,
+ADD COLUMN "city" TEXT,
+ADD COLUMN "postalCode" TEXT,
+ADD COLUMN "hqCountry" TEXT,
+ADD COLUMN "contactEmail" TEXT,
+ADD COLUMN "contactPhone" TEXT,
+ADD COLUMN "socialLinks" JSONB NOT NULL DEFAULT '{}',
+ADD COLUMN "leaders" JSONB NOT NULL DEFAULT '[]',
+ADD COLUMN "certifications" TEXT[] DEFAULT ARRAY[]::TEXT[],
+ADD COLUMN "annualRevenueCents" BIGINT,
+ADD COLUMN "auditor" TEXT,
+ADD COLUMN "bankName" TEXT,
+ADD COLUMN "trustChecks" TEXT[] DEFAULT ARRAY[]::TEXT[];

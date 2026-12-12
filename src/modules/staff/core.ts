@@ -70,7 +70,8 @@ export const staffAuth: RequestHandler = async (req, res, next) => {
     throw unauthenticated();
   }
   if (now - session.lastActiveAt.getTime() > 60_000) {
-    await prisma.staffSession.update({ where: { id: session.id }, data: { lastActiveAt: new Date() } });
+    // Request-ke ataka na: shudhu idle timeout-er jonno, minute-e ekbar
+    void prisma.staffSession.update({ where: { id: session.id }, data: { lastActiveAt: new Date() } }).catch(() => {});
   }
   req.staff = { ...session.staff, permissions: permissionsOf(session.staff), sessionId: session.id };
   next();
@@ -186,9 +187,21 @@ export const offsetOf = (cursor: string | undefined) => {
   return Number.isInteger(n) && n >= 0 ? n : 0;
 };
 
-export function page<T>(rows: T[], q: { cursor?: string }, total: number) {
-  const next = offsetOf(q.cursor) + rows.length;
-  return { data: rows, nextCursor: next < total && rows.length ? Buffer.from(String(next)).toString('base64url') : null, total };
+const cursorAt = (offset: number) => Buffer.from(String(offset)).toString('base64url');
+
+/** Ek page: porer ar ager page-er cursor, ar ei page koto number theke shuru (admin table-e "26–50 of 312"). */
+export function page<T>(rows: T[], q: { cursor?: string; limit?: number }, total: number) {
+  const offset = offsetOf(q.cursor);
+  const next = offset + rows.length;
+  const size = q.limit ?? (rows.length || 25);
+  const prev = offset > 0 ? Math.max(0, offset - size) : null;
+  return {
+    data: rows,
+    nextCursor: next < total && rows.length ? cursorAt(next) : null,
+    prevCursor: prev === null ? null : cursorAt(prev),
+    offset,
+    total,
+  };
 }
 
 /** `sort=-name` -> { name: 'desc' }; ojana naam hole default */

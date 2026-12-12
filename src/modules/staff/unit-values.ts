@@ -63,7 +63,8 @@ export async function applyChange(
   };
   if (!before || !after || !candles.length) return { settlement: preview, candles };
 
-  const running = await tx.listedInvestment.findMany({ where: { productId, status: { in: [...RUNNING] } } });
+  // Funding round-er investment unit value mane na (lock kora %)
+  const running = await tx.listedInvestment.findMany({ where: { productId, status: { in: [...RUNNING] }, returnPercent: null } });
   for (const i of running) {
     const start = valueAt(after, i.createdAt.getTime());
     if (valueAt(before, i.createdAt.getTime()) === start) continue;
@@ -72,7 +73,7 @@ export async function applyChange(
   }
 
   const paid = await tx.listedInvestment.findMany({
-    where: { productId, status: 'paid_out' },
+    where: { productId, status: 'paid_out', returnPercent: null },
     orderBy: [{ userId: 'asc' }, { paidOutAt: 'asc' }, { id: 'asc' }],
   });
   const wallets = new Map<string, bigint>(); // ek investor-er kayekta investment thakle taka komte thake

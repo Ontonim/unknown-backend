@@ -128,6 +128,9 @@ export const investorPaths = {
         { name: 'status', in: 'query', schema: { type: 'string', enum: ['pending', 'approved', 'rejected'], default: 'pending' } },
         { name: 'limit', in: 'query', schema: { type: 'integer', default: 25, maximum: 100 } },
         { name: 'cursor', in: 'query', schema: { type: 'string' } },
+        { name: 'q', in: 'query', description: 'Naam, username, mobile ba investor id', schema: { type: 'string', maxLength: 100 } },
+        { name: 'documentType', in: 'query', schema: { type: 'string', enum: ['passport', 'national_id', 'driving_licence'] } },
+        { name: 'country', in: 'query', description: 'Two-letter country code', schema: { type: 'string', minLength: 2, maxLength: 2 } },
       ],
       responses: ok('Queue', {
         data: [{ investorId: '3f1c…', fullName: 'Amina Rahman', country: 'BD', documentType: 'passport', submittedAt: '2026-11-30T16:00:00Z', waitingHours: 22, flags: [] }],

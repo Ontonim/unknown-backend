@@ -23,4 +23,14 @@ export function effectiveStatus(c: CampaignTimes, now: number): CampaignStatus {
 /** Investor list-e (endpoint 24) ei status gulo-i */
 export const LISTED_STATUSES: CampaignStatus[] = ['live', 'paused', 'fully_funded'];
 
+/**
+ * Website-e dekhano (0016): coming soon (scheduled), live, ar funding shesh kintu payout baki ("closed", pool-e taka).
+ * Shesh payout-er por (completed ba pool khali) list theke sore company page-er "Past rounds"-e jay.
+ */
+export function isShown(c: CampaignTimes, now: number) {
+  const status = effectiveStatus(c, now);
+  if (status === 'closed') return c.poolCents > 0;
+  return status !== 'completed';
+}
+
 export const spaceLeftCents = (c: CampaignTimes) => Math.max(0, c.targetCapCents - c.poolCents);

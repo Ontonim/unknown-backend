@@ -15,7 +15,7 @@ import { redeemCode, sendSecurityCode } from './codes';
 import { deviceName, endSessions, forgetSession, UNKNOWN_DEVICE } from './sessions';
 import { ACT_AS_PREFIX } from './actAs';
 import { AppError, rateLimitedError } from '../../middleware/errors';
-import type { loginSchema, loginTwoFactorSchema, otpResendSchema, otpVerifySchema, registerSchema, resetPasswordSchema } from './schema';
+import type { availabilitySchema, loginSchema,loginTwoFactorSchema, otpResendSchema, otpVerifySchema, registerSchema, resetPasswordSchema } from './schema';
 
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_COOLDOWN_SEC = 60;
@@ -137,6 +137,15 @@ async function freePublicId(tx: Prisma.TransactionClient): Promise<string> {
   throw new AppError(503, 'BUSY', 'Could not generate ID, please retry');
 }
 
+/** `register`-er sathe ek-i niyom: OTP verify na kora (PENDING_OTP) account naam/number atkay na */
+export async function availability(input: z.infer<typeof availabilitySchema>) {
+  const where = 'username' in input ? { username: input.username } : { mobile: input.mobile };
+  const found = await prisma.user.findUnique({ where, select: { status: true } });
+  const available = !found || found.status === 'PENDING_OTP';
+  const message = available ? null : 'username' in input ? 'That username is taken.' : 'That mobile number already has an account.';
+  return { available, message };
+}
+
 export async function register(input: z.infer<typeof registerSchema>) {
   const passwordHash = await hashPassword(input.password);
 
@@ -244,9 +253,21 @@ export async function resendOtp(input: z.infer<typeof otpResendSchema>) {
 
 /* ---------------------------------- login ---------------------------------- */
 
+/**
+ * Login-er account: mobile number-er moto dekhale age mobile diye khuji, na pele username diye
+ * (keu number-er moto username nite pare). Duto query-i unique index-e, tai druto.
+ */
+async function findLoginUser(input: { username: string; mobile: string | null }) {
+  if (input.mobile) {
+    const byMobile = await prisma.user.findUnique({ where: { mobile: input.mobile } });
+    if (byMobile) return byMobile;
+  }
+  return prisma.user.findUnique({ where: { username: input.username } });
+}
+
 export async function login(input: z.infer<typeof loginSchema>, ctx: Ctx) {
-  const bad = new AppError(401, 'INVALID_CREDENTIALS', "That username and password don't match.");
-  const user = await prisma.user.findUnique({ where: { username: input.username } });
+  const bad = new AppError(401, 'INVALID_CREDENTIALS', "Those sign-in details don't match.");
+  const user = await findLoginUser(input);
 
   if (!user) {
     await fakeVerify(input.password); // timing same rakhte
