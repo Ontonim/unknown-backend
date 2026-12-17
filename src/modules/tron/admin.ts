@@ -1,10 +1,15 @@
 /**
- * Admin Wallet page (`/api/admin/treasury-wallets`): TRC20 ar BEP20 USDT. Shudhu address: private key ekhane kokhono
- * ashe na (payout key server env-e encrypted; ekhane shudhu "loaded, address mile"), dashboard-e kokhono na.
+ * Admin Wallet page (`/api/admin/treasury-wallets`): TRC20 ar BEP20 USDT. Private key shudhu ek jaygay ashe:
+ * `PUT /payout-key/:network` (2-step code), shathe shathe encrypt hoye DB-te (chain/keys.ts). Kono answer, audit,
+ * email ba log-e key jay na, shudhu address.
  *
+ *  - Dui dhoroner wallet (WALLET_PLAN.md):
+ *      `hot`    = deposit wallet: shudhu address, investor ekhane pathay, ek network-e 50-ta porjonto, alada kore pause.
+ *      `payout` = Reserve fund: private key theke toiri, ek network-e ekta, withdraw ekhan theke jay. Investor-ke dekhay na.
+ *      (`cold`  = offline joma.)
  *  - Dhukte authenticator code (`POST /unlock`), 10 minute; tarpor `Wallet-Token` header.
  *  - Address jog / bondho: abar 2-step code (Step-Up-Token), karon, audit, shob admin-ke email.
- *    Notun address shathe shathe chalu (admin ek jon); mucha jay na, shudhu bondho.
+ *    Notun address shathe shathe chalu (admin ek jon). Kokhono taka ba request ashe ni emon address mucha jay, baki bondho.
  *  - Withdraw: approve-e server nije pathay (chain/payout.ts). Na parle (shima, key nai, gas kom) ekhane "Send again"
  *    (`auto-send`), ba hate: Tron-e TronLink (`sign-start`), ba je kono wallet theke pathiye TXID (`broadcast`).
  *    Completed hoy watcher chain-e milie dekhle.
@@ -25,11 +30,14 @@ import { mailAdmins, permit, reasonField, record, stepUp } from '../staff/core';
 import { accountNets } from '../staff/treasury';
 import { EXPENSES, OUTSIDE } from '../invest/ledger';
 import { FEE_LIMIT_SUN, TRON, tronNetwork, usdtContract } from './client';
+import { telegramRouter, telegramStatus } from '../telegram/routes';
 import { adapterFor, centsToUnits, unitsToCents } from '../chain';
 import { BSC, bscUsdt } from '../chain/bsc';
-import { hasPayoutKey, payoutAddress } from '../chain/keys';
-import { autoSend } from '../chain/payout';
-import { CHAIN_NETWORKS, isChainNetwork } from '../chain/types';
+import { masterReady, payoutKeyInfo, payoutKeyRow, savePayoutKey } from '../chain/keys';
+import { chainMismatch } from '../chain/stamp';
+import { autoSend, leavingCents, payoutWallet } from '../chain/payout';
+import { networkSetting } from '../investor-wallet/core';
+import { CHAIN_NETWORKS, isChainNetwork, type ChainNetwork } from '../chain/types';
 
 export const UNLOCK_MS = 10 * 60_000;
 /** Ek admin sign shuru korle onno keu 10 minute pathate pare na: dubar taka jay na */
@@ -74,7 +82,8 @@ const gasNumber = (w: TreasuryWallet) => {
   const perCoin = w.network === 'BEP20' ? 10n ** 18n : 1_000_000n;
   return Number((units(w.gasUnits) * 10_000n) / perCoin) / 10_000;
 };
-const lowGas = (w: TreasuryWallet) => w.kind === 'hot' && w.gasUnits !== null && units(w.gasUnits) < adapterFor(w.network).lowGasUnits;
+// Server shudhu payout wallet theke pathay: gas shudhu sekhane lage
+const lowGas = (w: TreasuryWallet) => w.kind === 'payout' && w.gasUnits !== null && units(w.gasUnits) < adapterFor(w.network).lowGasUnits;
 
 const toWallet = (w: TreasuryWallet, names: Map<string, string>, openRequests: number) => ({
   id: w.id,
@@ -155,12 +164,13 @@ adminTreasuryWalletsRouter.post('/unlock', async (req: Request, res) => {
 });
 
 adminTreasuryWalletsRouter.use(walletUnlocked);
+adminTreasuryWalletsRouter.use('/telegram', telegramRouter);
 
 // Shob kichu ek bare: wallet, balance, hisab melano, shotorko, sign-er opekkhay withdraw, sheshe dekha transfer
-adminTreasuryWalletsRouter.get('/', async (_req, res) => {
+adminTreasuryWalletsRouter.get('/', async (req, res) => {
   const now = Date.now();
   const weekAgo = new Date(now - 7 * 86_400_000);
-  const [wallets, openByWallet, waiting, transfers, nets, investorSums, sent7d, unmatched, unknownOut] = await Promise.all([
+  const [wallets, openByWallet, waiting, transfers, nets, investorSums, sent7d, unmatched, unknownOut, asked, moves, settings] = await Promise.all([
     prisma.treasuryWallet.findMany({ orderBy: [{ kind: 'asc' }, { createdAt: 'asc' }] }),
     prisma.tronDepositRequest.groupBy({ by: ['walletId'], where: { status: 'open' }, _count: { _all: true } }),
     prisma.cryptoWithdrawal.findMany({
@@ -175,36 +185,63 @@ adminTreasuryWalletsRouter.get('/', async (_req, res) => {
     prisma.cryptoWithdrawal.aggregate({ where: { state: 'completed', decidedAt: { gte: weekAgo } }, _sum: { amountCents: true } }),
     prisma.unmatchedDeposit.count({ where: { matchedTxId: null, provider: { in: ['tron', 'chain'] } } }),
     prisma.treasuryTransfer.count({ where: { direction: 'out', kind: 'unknown', blockAt: { gte: weekAgo } } }),
+    prisma.tronDepositRequest.groupBy({ by: ['walletId'], _count: { _all: true } }),
+    prisma.treasuryTransfer.groupBy({ by: ['walletId', 'direction'], _sum: { amountCents: true }, _count: { _all: true } }),
+    Promise.all(CHAIN_NETWORKS.map(async (n) => [n, await networkSetting('USDT', n)] as const)),
   ]);
   const names = await staffNames([...wallets.flatMap((w) => [w.addedById, w.disabledById]), ...waiting.flatMap((w) => [w.decidedById, w.signingById])]);
   const open = new Map(openByWallet.map((g) => [g.walletId, g._count._all]));
 
   const usdt = (kind: string) => wallets.filter((w) => w.kind === kind).reduce((n, w) => n + unitsToCents(adapterFor(w.network), units(w.usdtUnits)), 0n);
-  const hot = usdt('hot');
+  const deposit = usdt('hot');
+  const payoutHeld = wallets.filter((w) => w.kind === 'payout' && effectiveStatus(w) === 'active').reduce((x, w) => x + unitsToCents(adapterFor(w.network), units(w.usdtUnits)), 0n);
+  const hot = deposit + usdt('payout');
   const cold = usdt('cold');
   const onChain = hot + cold;
+  const used = new Map(asked.map((g) => [g.walletId, g._count._all]));
+  const movesOf = (id: string) => moves.filter((m) => m.walletId === id);
+  const extras = (w: TreasuryWallet) => ({
+    receivedCents: centsToNumber(movesOf(w.id).find((m) => m.direction === 'in')?._sum.amountCents ?? 0n),
+    canRemove: w.kind !== 'payout' && !used.get(w.id) && !movesOf(w.id).length && units(w.usdtUnits) === 0n,
+  });
   const investorMoney = (investorSums._sum.availableCents ?? 0n) + (investorSums._sum.pendingCents ?? 0n);
   // Boi-er hisab: bairer theke asha - baire jaoa - khoroch
   const books = -((nets.get(OUTSIDE) ?? 0n) + (nets.get(EXPENSES) ?? 0n));
   const toSend = waiting.reduce((n, w) => n + receive(w), 0n);
+  const review = await prisma.cryptoWithdrawal.findMany({ where: { state: { in: ['awaiting_review', 'on_hold'] }, confirmedAt: { not: null } } });
   const perDay = (sent7d._sum.amountCents ?? 0n) / 7n;
   const hotTarget = perDay * BigInt(HOT_DAYS);
 
   const alerts: Alert[] = [];
   const activeHot = wallets.filter((w) => w.kind === 'hot' && effectiveStatus(w) === 'active');
+  const open2 = new Map(settings);
   for (const n of CHAIN_NETWORKS) {
-    if (!activeHot.some((w) => w.network === n)) {
-      alerts.push({ code: 'no_hot_wallet', level: 'alert', message: `No active ${n} hot wallet: investors cannot deposit on ${n} and nothing can be sent there.` });
+    // Network-ta Settings-e bondho hole ba ekhono byabohar-i na hole shotorko na
+    const taking = activeHot.filter((w) => w.network === n && w.depositsOn);
+    if (!taking.length && open2.get(n)?.depositsOpen) {
+      const paused = activeHot.some((w) => w.network === n);
+      alerts.push({
+        code: 'no_deposit_wallet',
+        level: 'alert',
+        message: paused ? `Every ${n} deposit wallet is paused: investors can't deposit on ${n}. Resume one.` : `There is no ${n} deposit wallet: investors can't deposit on ${n}. Add one, or close ${n} deposits in Settings.`,
+      });
     }
   }
-  const payout = CHAIN_NETWORKS.map((n) => {
-    const address = payoutAddress(n, adapterFor(n).addressOf);
-    const wallet = address ? activeHot.find((w) => w.network === n && adapterFor(n).sameAddress(w.address, address)) : undefined;
-    return { network: n, keyLoaded: hasPayoutKey(n) && !!address, address, onPage: !!wallet, walletLabel: wallet?.label ?? null };
-  });
+  const payout = await Promise.all(CHAIN_NETWORKS.map(payoutStatus));
+  const wrongChain = await chainMismatch();
+  if (wrongChain) alerts.push({ code: 'wrong_chain', level: 'alert', message: wrongChain });
   for (const p of payout) {
-    if (!p.keyLoaded) alerts.push({ code: 'no_payout_key', level: 'warning', message: `No payout key on the server for ${p.network}: approved ${p.network} withdrawals must be sent by hand.` });
-    else if (!p.onPage) alerts.push({ code: 'payout_not_on_page', level: 'alert', message: `The ${p.network} payout key's address ${p.address} is not an active hot wallet here. Add it, or nothing is sent automatically.` });
+    if (!open2.get(p.network)?.withdrawalsOpen) continue;
+    if (!p.onPage) alerts.push({ code: 'no_payout_key', level: 'warning', message: `There is no ${p.network} payout wallet: ${p.network} withdrawals can't be confirmed. Add its private key, or close ${p.network} withdrawals in Settings.` });
+  }
+  // Payout wallet-e koto kom: confirm hoye jay ni + opekkhay ache
+  for (const n of CHAIN_NETWORKS) {
+    const held = wallets.filter((w) => w.network === n && w.kind === 'payout' && effectiveStatus(w) === 'active').reduce((x, w) => x + unitsToCents(adapterFor(n), units(w.usdtUnits)), 0n);
+    const ask = review.filter((w) => w.network === n);
+    const need = ask.reduce((x, w) => x + receive(w), 0n) + (await leavingCents(n));
+    if (payout.some((p) => p.network === n && p.onPage) && held < need) {
+      alerts.push({ code: 'payout_short', level: 'warning', message: `The ${n} payout wallet holds ${usd(held)}, but the withdrawals waiting need ${usd(need)}. Add ${usd(need - held)} USDT.` });
+    }
   }
   for (const w of wallets.filter((x) => effectiveStatus(x) === 'pending')) {
     alerts.push({
@@ -213,7 +250,7 @@ adminTreasuryWalletsRouter.get('/', async (_req, res) => {
       message: `New ${w.kind} address "${w.label}" (${w.address}) added by ${names.get(w.addedById) ?? 'an admin'} turns on at ${iso(w.activatesAt)}. If nobody here added it, turn it off now.`,
     });
   }
-  for (const w of activeHot.filter(lowGas)) {
+  for (const w of wallets.filter((x) => effectiveStatus(x) === 'active' && lowGas(x))) {
     const sym = adapterFor(w.network).gasSymbol;
     alerts.push({ code: 'low_gas', level: 'warning', message: `${w.label} is low on ${sym}. Add ${sym}, or sending USDT from it will fail.` });
   }
@@ -221,17 +258,7 @@ adminTreasuryWalletsRouter.get('/', async (_req, res) => {
     alerts.push({ code: 'short_of_investors', level: 'alert', message: `The wallets hold less USDT than investors have in their wallets. Short by ${usd(investorMoney - onChain)}.` });
   }
   if (unknownOut) alerts.push({ code: 'unknown_out', level: 'alert', message: `${unknownOut} USDT ${unknownOut === 1 ? 'transfer' : 'transfers'} left a wallet this week without a matching withdrawal. Check them below.` });
-  if (hot < toSend) alerts.push({ code: 'hot_short', level: 'warning', message: `Approved withdrawals need ${usd(toSend)}, more than the hot wallets hold. Bring USDT from the cold wallet.` });
-  if (hotTarget > 0n && hot > hotTarget * 2n) {
-    const excess = hot - hotTarget;
-    alerts.push({
-      code: wallets.some((w) => w.kind === 'cold' && effectiveStatus(w) === 'active') ? 'move_to_cold' : 'add_cold',
-      level: 'info',
-      message: wallets.some((w) => w.kind === 'cold' && effectiveStatus(w) === 'active')
-        ? `Hot wallets hold more than ${HOT_DAYS} days of withdrawals. Move about ${usd(excess)} to the cold wallet.`
-        : `Hot wallets hold more than ${HOT_DAYS} days of withdrawals. Add a cold wallet (Ledger) and keep the rest there.`,
-    });
-  }
+
   if (unmatched) alerts.push({ code: 'unmatched', level: 'warning', message: `${unmatched} ${unmatched === 1 ? 'deposit' : 'deposits'} arrived without a matching request. Match them on the Deposits page.` });
 
   res.json({
@@ -244,11 +271,16 @@ adminTreasuryWalletsRouter.get('/', async (_req, res) => {
       { network: 'BEP20', chain: env.BSC_NETWORK, usdtContract: bscUsdt(), explorerBase: BSC[env.BSC_NETWORK].explorer },
     ],
     payout,
+    telegram: await telegramStatus(req.staff!.id),
     autoSendMaxCents: env.AUTO_SEND_MAX_CENTS,
     autoSendDailyCents: env.AUTO_SEND_DAILY_CENTS,
-    wallets: wallets.map((w) => toWallet(w, names, open.get(w.id) ?? 0)),
+    wallets: wallets.map((w) => ({ ...toWallet(w, names, open.get(w.id) ?? 0), ...extras(w) })),
     totals: {
       hotCents: centsToNumber(hot),
+      depositCents: centsToNumber(deposit),
+      payoutCents: centsToNumber(payoutHeld),
+      waitingCents: centsToNumber(review.reduce((x, w) => x + receive(w), 0n)),
+      waitingCount: review.length,
       coldCents: centsToNumber(cold),
       onChainCents: centsToNumber(onChain),
       investorWalletsCents: centsToNumber(investorMoney),
@@ -275,8 +307,97 @@ adminTreasuryWalletsRouter.get('/', async (_req, res) => {
   });
 });
 
+/* -------------------------------- payout key ------------------------------- */
+
+/** Ek network-er payout key: ache kina, kon address, kotha theke. Key kokhono na */
+async function payoutStatus(network: ChainNetwork) {
+  const a = adapterFor(network);
+  const info = await payoutKeyInfo(network, a.addressOf);
+  const wallet = await payoutWallet(network);
+  return {
+    network,
+    keyLoaded: !!info,
+    address: info?.address ?? null,
+    onPage: !!wallet,
+    walletLabel: wallet ? wallet.label : null,
+    usdtCents: wallet && wallet.usdtUnits !== null ? centsToNumber(unitsToCents(a, units(wallet.usdtUnits))) : null,
+    gas: wallet ? gasNumber(wallet) : null,
+    gasSymbol: a.gasSymbol,
+    lowGas: !!wallet && lowGas(wallet),
+    source: info?.source ?? null,
+    addedBy: info?.addedById ? ((await staffNames([info.addedById])).get(info.addedById) ?? null) : null,
+    addedAt: info?.addedAt ?? null,
+  };
+}
+
+const networkParam = z.object({ network: z.enum(CHAIN_NETWORKS) });
+const NOT_A_KEY = 'That is not a private key. It has 64 letters and numbers (0-9, a-f), with or without 0x. Never enter your recovery words.';
+const badKey = () => new ApiError(422, 'invalid_key', NOT_A_KEY, { fields: { privateKey: NOT_A_KEY } });
+
+// Key rakha: 2-step code lage. Tar address nijei payout wallet (Reserve fund) hoy; ager ta bondho hoy (balance dekha jay)
+adminTreasuryWalletsRouter.put('/payout-key/:network', stepUp, async (req, res) => {
+  const { network } = parse(networkParam, req.params);
+  const typed = (req.body as { privateKey?: unknown } | undefined)?.privateKey;
+  const hex = typeof typed === 'string' ? typed.trim().replace(/^0x/i, '') : '';
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw badKey();
+  if (!masterReady()) throw new ApiError(409, 'no_master_key', 'WALLET_MASTER_KEY is not set on the server, so a key can\'t be stored safely. Set it first.');
+  const wrongChain = await chainMismatch();
+  if (wrongChain) throw new ApiError(409, 'wrong_chain', wrongChain);
+
+  const a = adapterFor(network);
+  const key = `0x${hex.toLowerCase()}` as const;
+  let address: string;
+  try {
+    address = a.addressOf(key);
+  } catch {
+    throw badKey(); // 64 hex, kintu curve-er baire (jemon shob 0)
+  }
+  const label = `Payout ${network === 'BEP20' ? 'BEP-20' : 'TRON'} ${address.slice(-4)}`; // key bodlale dui wallet-er naam jeno ek na hoy
+  const reason = 'Its payout key was added on the Wallet page.';
+  await prisma.$transaction(async (tx) => {
+    const wallet = (await tx.treasuryWallet.findMany({ where: { network } })).find((w) => a.sameAddress(w.address, address));
+    if (wallet && wallet.kind !== 'payout') {
+      throw new ApiError(409, 'wallet_not_usable', `This key is for "${wallet.label}", which is a ${wallet.kind === 'cold' ? 'cold' : 'deposit'} wallet. Use a separate wallet for payouts.`);
+    }
+    await tx.treasuryWallet.updateMany({
+      where: { network, kind: 'payout', status: { not: 'disabled' }, ...(wallet ? { id: { not: wallet.id } } : {}) },
+      data: { status: 'disabled', depositsOn: false, disabledById: req.staff!.id, disabledAt: new Date(), disableReason: 'Replaced by another payout wallet.' },
+    });
+    if (wallet?.status === 'disabled') {
+      await tx.treasuryWallet.update({ where: { id: wallet.id }, data: { status: 'active', disabledById: null, disabledAt: null, disableReason: null } });
+    }
+    if (!wallet) {
+      const added = await tx.treasuryWallet.create({
+        data: { label, network, address, kind: 'payout', depositsOn: false, status: 'active', activatesAt: new Date(), addedById: req.staff!.id, addReason: reason },
+      });
+      await record(tx, req, { action: 'wallet.add', entity: 'TreasuryWallet', entityId: added.id, label: `${label} (${network} ${address})`, reason });
+    }
+    await savePayoutKey(tx, network, key, address, req.staff!.id);
+    await record(tx, req, { action: 'wallet.payout_key.set', entity: 'PayoutKey', entityId: network, label: `${network} ${address}` });
+  });
+  await mailAdmins(
+    `The ${network} payout key was changed`,
+    `${req.staff!.name} set the ${network} payout key. Withdrawals are now sent from ${address}.\n\nIf nobody on the team did this, sign in and remove it right away.`,
+  );
+  publish([audience.staff], 'wallet');
+  res.json(await payoutStatus(network));
+});
+
+adminTreasuryWalletsRouter.delete('/payout-key/:network', stepUp, async (req, res) => {
+  const { network } = parse(networkParam, req.params);
+  await prisma.$transaction(async (tx) => {
+    const gone = await tx.appSetting.deleteMany({ where: { key: payoutKeyRow(network) } });
+    if (gone.count !== 1) throw notFoundError('No payout key was added here for this network.');
+    await record(tx, req, { action: 'wallet.payout_key.remove', entity: 'PayoutKey', entityId: network });
+  });
+  await mailAdmins(`The ${network} payout key was removed`, `${req.staff!.name} removed the ${network} payout key from the Wallet page.`);
+  publish([audience.staff], 'wallet');
+  res.json(await payoutStatus(network));
+});
+
 /* ------------------------------ address add / off --------------------------- */
 
+const idParam = z.object({ id: z.string().min(1).max(64) });
 const ADDRESS = { TRC20: 'Enter a Tron address (starts with T, 34 characters).', BEP20: 'Enter a BEP-20 address (0x and 40 letters and numbers).' } as const;
 const walletBody = z.object({
   label: z.string({ error: 'Give it a name.' }).trim().min(1, 'Give it a name.').max(40, 'Up to 40 characters.'),
@@ -286,16 +407,93 @@ const walletBody = z.object({
   reason: reasonField,
 });
 
+/** Address thik na hole karon, thik hole null */
+function addressProblem(network: ChainNetwork, address: string, payoutAddress: string | null): string | null {
+  const a = adapterFor(network);
+  if (network === 'TRC20' && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address)) return ADDRESS.TRC20;
+  if (network === 'BEP20' && !/^0x[0-9a-fA-F]{40}$/.test(address)) return ADDRESS.BEP20;
+  if (!a.isAddress(address)) return 'This address has a typo: one character is wrong.';
+  if (a.sameAddress(address, a.usdtContract())) return "That's the USDT contract, not a wallet.";
+  if (payoutAddress && a.sameAddress(address, payoutAddress)) return "That's the payout wallet. Deposits need a separate wallet.";
+  return null;
+}
+/** EVM address boro/chhoto hater ek-i: ek bhabe rakhi (unique) */
+const oneForm = (network: ChainNetwork, address: string) => (network === 'BEP20' ? address.toLowerCase() : address);
+
+/** Ek shathe onek deposit wallet: shudhu address, naam nije boshe ("Deposit 4"). Ekta-o bhul hole kichui jog hoy na */
+const bulkBody = z.object({
+  network: z.enum(CHAIN_NETWORKS, { error: 'Choose TRON or BEP-20.' }),
+  addresses: z.array(z.string().trim().min(1).max(100)).min(1, 'Paste at least one address.').max(MAX_HOT_PER_NETWORK, `Up to ${MAX_HOT_PER_NETWORK} at a time.`),
+});
+adminTreasuryWalletsRouter.post('/wallets/bulk', stepUp, async (req, res) => {
+  const { network, addresses } = parse(bulkBody, req.body);
+  const payoutAddress = (await payoutKeyInfo(network, adapterFor(network).addressOf))?.address ?? null;
+  const list = addresses.map((x) => oneForm(network, x));
+  const bad = (n: number, why: string) => {
+    const message = list.length > 1 ? `Line ${n + 1}: ${why}` : why;
+    return new ApiError(422, 'invalid_address', message, { fields: { addresses: message } });
+  };
+  list.forEach((address, i) => {
+    const why = addressProblem(network, address, payoutAddress) ?? (list.indexOf(address) !== i ? `the same address is on line ${list.indexOf(address) + 1}.` : null);
+    if (why) throw bad(i, why);
+  });
+  const rows = await prisma.$transaction(async (tx) => {
+    // Ek shathe dui admin jog korle naam ar shima thik thake
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('treasury:wallets'))`;
+    const known = await tx.treasuryWallet.findMany({ select: { address: true, label: true, network: true, kind: true, status: true } });
+    list.forEach((address, i) => {
+      const have = known.find((w) => w.address === address);
+      if (have) throw bad(i, `this address is already here, as "${have.label}".`);
+    });
+    const on = known.filter((w) => w.network === network && w.kind === 'hot' && w.status !== 'disabled').length;
+    if (on + list.length > MAX_HOT_PER_NETWORK) {
+      throw new ApiError(409, 'too_many_wallets', `${network} can have ${MAX_HOT_PER_NETWORK} deposit wallets, and ${on} are on already. Add ${Math.max(0, MAX_HOT_PER_NETWORK - on)} or fewer.`);
+    }
+    let n = Math.max(0, ...known.filter((w) => w.network === network).map((w) => Number(/^Deposit (\d+)$/.exec(w.label)?.[1] ?? 0)));
+    const made: TreasuryWallet[] = [];
+    for (const address of list) {
+      const label = `Deposit ${++n}`;
+      const row = await tx.treasuryWallet.create({ data: { label, network, address, kind: 'hot', status: 'active', activatesAt: new Date(), addedById: req.staff!.id, addReason: 'Deposit wallet' } });
+      await record(tx, req, { action: 'wallet.add', entity: 'TreasuryWallet', entityId: row.id, label: `${label} (${network} ${address})` });
+      made.push(row);
+    }
+    return made;
+  }, { timeout: 30_000 });
+  await mailAdmins(
+    `${rows.length} ${network} deposit ${rows.length === 1 ? 'wallet' : 'wallets'} added`,
+    `${req.staff!.name} added:\n${rows.map((r) => `${r.label}: ${r.address}`).join('\n')}\n\nInvestors can be shown ${rows.length === 1 ? 'it' : 'them'} from now. If nobody on the team did this, sign in and turn ${rows.length === 1 ? 'it' : 'them'} off right away.`,
+  );
+  publish([audience.staff], 'wallet');
+  const names = await staffNames([req.staff!.id]);
+  res.status(201).json({ added: rows.map((r) => ({ ...toWallet(r, names, 0), receivedCents: 0, canRemove: true })) });
+});
+
+// Kokhono kaje lage ni emon address ekdom mucha. Taka, transfer ba request thakle na (hisab hariye jabe)
+adminTreasuryWalletsRouter.delete('/wallets/:id', stepUp, async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const gone = await prisma.$transaction(async (tx) => {
+    // createRequest ei shomoy notun request banale foreign key atkabe
+    const w = await tx.treasuryWallet.findUnique({ where: { id }, include: { _count: { select: { requests: true, transfers: true } } } });
+    if (!w) throw notFoundError('This wallet is not on the list.');
+    if (w.kind === 'payout') throw new ApiError(409, 'wallet_in_use', 'The payout wallet stays in the records. Replace its key instead.');
+    if (w._count.requests || w._count.transfers || units(w.usdtUnits) > 0n) {
+      throw new ApiError(409, 'wallet_in_use', 'This wallet was already used or holds USDT, so it stays in the records. Turn it off instead.');
+    }
+    await tx.treasuryWallet.delete({ where: { id } });
+    await record(tx, req, { action: 'wallet.delete', entity: 'TreasuryWallet', entityId: id, label: `${w.label} (${w.network} ${w.address})` });
+    return w;
+  });
+  await mailAdmins(`Wallet removed: ${gone.label}`, `${req.staff!.name} removed the unused wallet "${gone.label}" (${gone.address}).`);
+  publish([audience.staff], 'wallet');
+  res.status(204).end();
+});
+
 adminTreasuryWalletsRouter.post('/wallets', stepUp, async (req, res) => {
   const input = parse(walletBody, req.body);
-  const a = adapterFor(input.network);
-  const bad = (message: string) => new ApiError(422, 'invalid_address', message, { fields: { address: message } });
-  if (input.network === 'TRC20' && !/^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(input.address)) throw bad(ADDRESS.TRC20);
-  if (input.network === 'BEP20' && !/^0x[0-9a-fA-F]{40}$/.test(input.address)) throw bad(ADDRESS.BEP20);
-  if (!a.isAddress(input.address)) throw bad('This address has a typo: one character is wrong.');
-  // EVM address boro/chhoto hater ek-i: ek bhabe rakhi (unique)
-  const address = input.network === 'BEP20' ? input.address.toLowerCase() : input.address;
-  if (a.sameAddress(address, a.usdtContract())) throw bad("That's the USDT contract, not a wallet.");
+  const payoutAddress = (await payoutKeyInfo(input.network, adapterFor(input.network).addressOf))?.address ?? null;
+  const why = addressProblem(input.network, input.address, payoutAddress);
+  if (why) throw new ApiError(422, 'invalid_address', why, { fields: { address: why } });
+  const address = oneForm(input.network, input.address);
   const activatesAt = new Date();
   let row: TreasuryWallet;
   try {
@@ -326,14 +524,13 @@ adminTreasuryWalletsRouter.post('/wallets', stepUp, async (req, res) => {
   res.status(201).json(toWallet(row, await staffNames([row.addedById]), 0));
 });
 
-const idParam = z.object({ id: z.string().min(1).max(64) });
 
 adminTreasuryWalletsRouter.post('/wallets/:id/disable', stepUp, async (req, res) => {
   const { id } = parse(idParam, req.params);
   const { reason } = parse(z.object({ reason: reasonField }), req.body);
   const row = await prisma.$transaction(async (tx) => {
     const done = await tx.treasuryWallet.updateMany({
-      where: { id, status: { not: 'disabled' } },
+      where: { id, status: { not: 'disabled' }, kind: { not: 'payout' } },
       data: { status: 'disabled', depositsOn: false, disabledById: req.staff!.id, disabledAt: new Date(), disableReason: reason },
     });
     if (done.count !== 1) throw notFoundError('This wallet is not on the list, or is already off.');
@@ -348,14 +545,14 @@ adminTreasuryWalletsRouter.post('/wallets/:id/disable', stepUp, async (req, res)
   res.json(toWallet(row, await staffNames([row.addedById, row.disabledById]), 0));
 });
 
-// Deposit neowa chalu/bondho (address thake, withdraw cholte pare)
+// Pause / Resume: notun keu ei address pay na. Jar 10 minute cholche tar request thake, taka ele dhora hoy
 adminTreasuryWalletsRouter.post('/wallets/:id/deposits', async (req, res) => {
   const { id } = parse(idParam, req.params);
   const { on } = parse(z.object({ on: z.boolean() }), req.body);
   const row = await prisma.$transaction(async (tx) => {
     const done = await tx.treasuryWallet.updateMany({ where: { id, kind: 'hot', status: { not: 'disabled' } }, data: { depositsOn: on } });
     if (done.count !== 1) throw notFoundError('This wallet is not on the list.');
-    if (!on) await tx.tronDepositRequest.updateMany({ where: { walletId: id, status: 'open' }, data: { status: 'cancelled' } });
+
     const w = await tx.treasuryWallet.findUniqueOrThrow({ where: { id } });
     await record(tx, req, { action: on ? 'wallet.deposits_on' : 'wallet.deposits_off', entity: 'TreasuryWallet', entityId: id, label: w.label });
     return w;
@@ -397,7 +594,7 @@ adminTreasuryWalletsRouter.post('/withdrawals/:id/sign-start', async (req, res) 
     await record(tx, req, { action: 'withdrawal.sign_start', entity: 'CryptoWithdrawal', entityId: id });
     return tx.cryptoWithdrawal.findUniqueOrThrow({ where: { id } });
   });
-  const from = await prisma.treasuryWallet.findMany({ where: { network: 'TRC20', kind: 'hot', status: { in: ['active', 'pending'] } } });
+  const from = await prisma.treasuryWallet.findMany({ where: { network: 'TRC20', kind: { in: ['payout', 'hot'] }, status: { in: ['active', 'pending'] } } });
   res.json({
     id: w.id,
     reference: w.reference,
@@ -434,8 +631,8 @@ adminTreasuryWalletsRouter.post('/withdrawals/:id/broadcast', async (req, res) =
   if (!hash) throw new ApiError(422, 'invalid_tx', `That is not a ${target.network} transaction ID.`, { fields: { txHash: `That is not a ${target.network} transaction ID.` } });
   const fromAddress = target.network === 'BEP20' ? body.fromAddress.toLowerCase() : body.fromAddress;
   const wallet = await prisma.treasuryWallet.findUnique({ where: { address: fromAddress } });
-  if (!wallet || wallet.network !== target.network || wallet.kind !== 'hot' || effectiveStatus(wallet) !== 'active') {
-    throw new ApiError(422, 'unknown_wallet', `It was sent from an address that is not an active ${target.network} hot wallet on this page.`);
+  if (!wallet || wallet.network !== target.network || wallet.kind === 'cold' || effectiveStatus(wallet) !== 'active') {
+    throw new ApiError(422, 'unknown_wallet', `It was sent from an address that is not an active ${target.network} wallet on this page.`);
   }
   try {
     await prisma.$transaction(async (tx) => {

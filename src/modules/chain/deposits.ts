@@ -26,6 +26,7 @@ import { getEmergency } from '../../lib/settings';
 import { ApiError, notFoundError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { adapterFor, coinOf, unitsToCents, type ChainAdapter } from './index';
+import { chainMismatch } from './stamp';
 import { CHAIN_ASSET, CHAIN_NETWORKS, centsToCoin, type ChainNetwork, type ChainTransfer, type TxLookup } from './types';
 
 /** Address dekhanor por eto shomoy pathate */
@@ -160,6 +161,7 @@ async function assertCanDeposit(userId: string, kycStatus: string, network: Chai
   if (kycStatus !== 'approved') throw new ApiError(403, 'kyc_required', 'Complete your identity check to deposit.');
   await assertNotFrozen(userId);
   if ((await getEmergency()).pauseDeposits) throw depositsPaused();
+  if (await chainMismatch()) throw depositsPaused();
   const setting = await networkSetting(ASSET, network);
   if (!setting || !openState(setting).depositsOpen) throw depositsPaused();
   return setting;
@@ -450,6 +452,8 @@ export async function submitTx(userId: string, id: string, token: string, txText
   if (r.status === 'cancelled') throw new ApiError(409, 'deposit_cancelled', 'This deposit was cancelled. Start a new one.');
   if (Date.now() - r.createdAt.getTime() > SUBMIT_WINDOW_MS) throw new ApiError(409, 'deposit_too_old', `This deposit is too old to check here. ${CONTACT}`);
   if (r.submitTries >= MAX_SUBMITS) throw new ApiError(429, 'too_many_checks', `We've checked this deposit too many times. ${CONTACT}`);
+
+  if (await chainMismatch()) throw depositsPaused();
 
   const a = adapterFor(r.network);
   const txHash = a.normalizeTx(txText);

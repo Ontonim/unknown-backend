@@ -6,7 +6,7 @@
  */
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { env } from '../../config/env';
+import { cryptoNetworkWarnings, env } from '../../config/env';
 import { logger } from '../../lib/logger';
 import { ASSETS, NETWORKS, tronAddress, type Asset, type Network } from './chain';
 
@@ -120,6 +120,7 @@ function load(): CryptoProvider | null {
   if (env.CRYPTO_PROVIDER === 'tron' || env.CRYPTO_PROVIDER === 'chain') {
     if (env.TRON_NETWORK === 'nile' && env.NODE_ENV === 'production') logger.warn('TRON_NETWORK=nile: test network, asol taka na');
     if (env.BSC_NETWORK === 'testnet' && env.NODE_ENV === 'production') logger.warn('BSC_NETWORK=testnet: test network, asol taka na');
+    for (const w of cryptoNetworkWarnings) logger.warn(w);
     if (!env.TRONGRID_API_KEY) logger.warn('TRONGRID_API_KEY nai: TronGrid kom request dey, deposit dhorte deri hote pare');
     if (!env.BSC_RPC_URL) logger.warn('BSC_RPC_URL nai: public RPC-te eth_getLogs bondho, BEP20 deposit watcher kaj korbe na (Submit kaj kore)');
     return chainProvider();

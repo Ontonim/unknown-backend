@@ -14,9 +14,10 @@ import { audience, publish } from '../../lib/live';
 import { mailAdmins } from '../staff/core';
 import { usd } from '../investor-wallet/chain';
 import { BroadcastRefused } from '../tron/client';
-import { adapterFor, centsToUnits } from './index';
-import { hasPayoutKey, withPayoutKey } from './keys';
-import { isChainNetwork } from './types';
+import { adapterFor, centsToUnits, unitsToCents } from './index';
+import { hasPayoutKey, payoutKeyInfo, withPayoutKey } from './keys';
+import { chainMismatch } from './stamp';
+import { isChainNetwork, type ChainNetwork } from './types';
 
 /** Ek admin/server pathano shuru korle eto shomoy onno keu na */
 export const SEND_LOCK_MS = 10 * 60_000;
@@ -42,6 +43,64 @@ async function sentToday(network: string) {
   return rows.reduce((n, w) => n + receive(w), 0n);
 }
 
+/** Ei network-er payout wallet (Reserve fund): key-er address, page-e chalu. Na thakle null */
+export async function payoutWallet(network: ChainNetwork) {
+  const a = adapterFor(network);
+  const key = await payoutKeyInfo(network, a.addressOf);
+  if (!key) return null;
+  const rows = await prisma.treasuryWallet.findMany({ where: { network, kind: 'payout', status: 'active' } });
+  return rows.find((x) => a.sameAddress(x.address, key.address)) ?? null;
+}
+
+/** Wallet chharbe emon taka: approve hoyeche kintu jay ni, ar pathano kintu chain-e ekhono paka na */
+export async function leavingCents(network: ChainNetwork, except?: string) {
+  const a = adapterFor(network);
+  const rows = await prisma.cryptoWithdrawal.findMany({ where: { network, state: { in: ['approved', 'sent'] }, ...(except ? { id: { not: except } } : {}) } });
+  let total = 0n;
+  for (const w of rows) {
+    if (w.state === 'sent' && w.txHash && (await a.outcome(w.txHash).catch(() => null))) continue; // balance theke age-i kateche
+    total += receive(w);
+  }
+  return total;
+}
+
+export type PayoutProblem = { code: 'wrong_chain' | 'payout_not_ready' | 'payout_over_limit' | 'payout_short' | 'payout_low_gas' | 'chain_unavailable'; message: string };
+
+/**
+ * Confirm-er AGE: payout wallet ekhon eta dite parbe kina. Problem hole approve hoy na, request opekkhay-i thake.
+ * Dashboard, batch ar Telegram shobai etai dake. null = thik ache.
+ */
+export async function payoutProblem(w: Pick<CryptoWithdrawal, 'id' | 'network' | 'amountCents' | 'feeCents' | 'networkFeeCents'>): Promise<PayoutProblem | null> {
+  if (!isChainNetwork(w.network)) return { code: 'payout_not_ready', message: `${w.network} has no payout wallet, so nothing can be sent from here.` };
+  const network = w.network;
+  const a = adapterFor(network);
+  const wrongChain = await chainMismatch();
+  if (wrongChain) return { code: 'wrong_chain', message: wrongChain };
+  const wallet = await payoutWallet(network);
+  if (!wallet) return { code: 'payout_not_ready', message: `There is no ${network} payout wallet yet. Add its private key on the Wallet page first.` };
+  const amount = receive(w);
+  const max = BigInt(env.AUTO_SEND_MAX_CENTS);
+  const daily = BigInt(env.AUTO_SEND_DAILY_CENTS);
+  if (amount > max) return { code: 'payout_over_limit', message: `${usd(amount)} is over the automatic limit of ${usd(max)} per withdrawal. Approve it on the dashboard to send it by hand.` };
+  if ((await sentToday(network)) + amount > daily) {
+    return { code: 'payout_over_limit', message: `This would pass the automatic limit of ${usd(daily)} in 24 hours on ${network}. Wait, or approve it on the dashboard to send it by hand.` };
+  }
+  let have;
+  try {
+    have = await a.balances(wallet.address);
+  } catch {
+    return { code: 'chain_unavailable', message: `We can't read the ${network} payout wallet right now. Try again in a minute.` };
+  }
+  const leaving = await leavingCents(network, w.id);
+  const free = unitsToCents(a, have.usdtUnits) - leaving;
+  if (free < amount) {
+    const promised = leaving > 0n ? ` (${usd(leaving)} of it is already promised to other withdrawals)` : '';
+    return { code: 'payout_short', message: `The ${network} payout wallet holds ${usd(unitsToCents(a, have.usdtUnits))}${promised}, and this needs ${usd(amount)}. Add ${usd(amount - free)} USDT to ${wallet.address}, then confirm again.` };
+  }
+  if (have.gasUnits < a.lowGasUnits) return { code: 'payout_low_gas', message: `The ${network} payout wallet is low on ${a.gasSymbol} for the network fee. Add ${a.gasSymbol} to ${wallet.address}, then confirm again.` };
+  return null;
+}
+
 /**
  * Ek approved withdraw pathano. Throw kore na: fol ferot dey (approve-er answer-e admin dekhe).
  * `by` = je admin Confirm diyeche (audit-e).
@@ -54,8 +113,13 @@ export async function autoSend(id: string, by: string): Promise<AutoSendResult> 
   const a = adapterFor(network);
   const amount = receive(w);
 
-  if (!hasPayoutKey(network)) {
-    const message = `No payout key is set for ${network} on the server, so it can't be sent automatically. Send it by hand from the Wallet page.`;
+  const wrongChain = await chainMismatch();
+  if (wrongChain) {
+    await note(id, wrongChain);
+    return { sent: false, reason: 'refused', message: wrongChain };
+  }
+  if (!(await hasPayoutKey(network))) {
+    const message = `No payout key is set for ${network}, so it can't be sent automatically. Add the key on the Wallet page, or send it by hand from there.`;
     await note(id, message);
     return { sent: false, reason: 'no_key', message };
   }
@@ -80,9 +144,9 @@ export async function autoSend(id: string, by: string): Promise<AutoSendResult> 
   try {
     return await withPayoutKey(network, async (key) => {
       const from = a.addressOf(key);
-      const wallet = (await prisma.treasuryWallet.findMany({ where: { network, kind: 'hot', status: 'active' } })).find((x) => a.sameAddress(x.address, from));
+      const wallet = (await prisma.treasuryWallet.findMany({ where: { network, kind: 'payout', status: 'active' } })).find((x) => a.sameAddress(x.address, from));
       if (!wallet) {
-        const message = `The payout key's address (${from}) is not an active hot wallet on the Wallet page, so nothing was sent. Add it there first.`;
+        const message = `The payout key's address (${from}) is not the active payout wallet on the Wallet page, so nothing was sent. Add its key there first.`;
         await note(id, message);
         return { sent: false, reason: 'no_wallet', message } as const;
       }
