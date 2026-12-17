@@ -6,9 +6,12 @@
  * tar sathe mele.
  */
 import type { Prisma, TreasuryWallet } from '@prisma/client';
+import { audit } from '../../lib/audit';
+import { OUTSIDE, RESERVE } from '../invest/ledger';
 import { ApiError } from '../vestora/core/errors';
 import { adapterFor, unitsToCents, type ChainAdapter } from './index';
 import { chainKeyOf } from './deposits';
+import { chainMismatch } from './stamp';
 import type { ChainTransfer, TxLookup } from './types';
 
 export type ReserveTx = { network: string; txHash: string; chainKey: string; cents: bigint; to: string; from: string; walletLabel: string };
@@ -39,6 +42,8 @@ export function pickReserveTransfer(
 
 /** TXID theke reserve-er transfer, chain-e live dekhe. Network call: transaction-er baire chalao */
 export async function verifyReserveTx(tx: Prisma.TransactionClient, network: string, txText: string): Promise<ReserveTx> {
+  const wrongChain = await chainMismatch();
+  if (wrongChain) throw new ApiError(409, 'wrong_chain', wrongChain);
   const a = adapterFor(network);
   const name = NAME[network] ?? network;
   const hash = a.normalizeTx(txText);
@@ -69,6 +74,26 @@ export async function claimReserveTx(tx: Prisma.TransactionClient, r: ReserveTx)
     throw new ApiError(409, 'tx_used', 'This transaction was already added: to an investor\'s deposit or to the reserve.', { fields: { txHash: 'This transaction was already added.' } });
   }
   return unmatched;
+}
+
+/**
+ * Payout wallet-e bairer theke asha USDT = admin-er deya taka: TXID chharai khatay. Ei address investor-ke kokhono dekhano
+ * hoy na. Age-i lekha thakle (Treasury page-e TXID diye) abar lekhe na.
+ */
+export async function bookTopUp(tx: Prisma.TransactionClient, wallet: Pick<TreasuryWallet, 'network' | 'label'>, a: ChainAdapter, t: ChainTransfer): Promise<string> {
+  const chainKey = chainKeyOf(wallet.network, t);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${chainKey}))`;
+  const before = await tx.platformLedgerEntry.findFirst({ where: { type: 'reserve_top_up', reference: chainKey }, select: { id: true } });
+  if (before) return before.id;
+  const row = await tx.platformLedgerEntry.create({
+    data: {
+      type: 'reserve_top_up', fromAccount: OUTSIDE, toAccount: RESERVE, amountCents: unitsToCents(a, t.units), reference: chainKey,
+      note: 'Arrived in the payout wallet',
+      meta: { network: wallet.network, txHash: t.txHash, from: t.from, to: t.to, wallet: wallet.label, auto: true },
+    },
+  });
+  await audit(tx, { action: 'treasury.reserve_top_up', entity: 'PlatformLedgerEntry', entityId: row.id, actorKind: 'system', actorName: 'Chain watcher', entityLabel: `${wallet.label}: ${t.txHash}` });
+  return row.id;
 }
 
 /** Ledger-e lekha hole: unmatched list theke shoriye dao */

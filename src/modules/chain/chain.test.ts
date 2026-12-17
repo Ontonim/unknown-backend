@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isTronChecksum, tronAddress } from '../investor-wallet/chain';
 import { TRON, tronAdapter, tronAddressOfKey, usdtTransfersFromLogs } from '../tron/client';
-import { bscAdapter, bscRpcHooks, transfersFromLogs, BSC } from './bsc';
+import { bscAdapter, bscRpcHooks, bscUsdt, transfersFromLogs, BSC } from './bsc';
 import { centsToUnits, coinOf, unitsToCents, unitsToExactCents } from './index';
 import { decryptPayoutKey, encryptPayoutKey } from './keys';
 import { checkToken, cleanRefCode, HEX64, issueToken, judge, newRefCode, pickWallet, proofOf, REUSE_GAP_MS } from './deposits';
@@ -43,6 +43,9 @@ test('payout key: encrypted, tied to its network, opens only with the master key
   assert.ok(!enc.includes(KEY.slice(2)));
   assert.equal(decryptPayoutKey('BEP20', enc, MASTER), KEY);
   assert.throws(() => decryptPayoutKey('TRC20', enc, MASTER));
+  const scoped = encryptPayoutKey('BEP20', KEY, MASTER, 'testnet');
+  assert.equal(decryptPayoutKey('BEP20', scoped, MASTER, 'testnet'), KEY);
+  for (const other of ['mainnet', '']) assert.throws(() => decryptPayoutKey('BEP20', scoped, MASTER, other));
   assert.throws(() => decryptPayoutKey('BEP20', enc, 'b'.repeat(64)));
   assert.throws(() => encryptPayoutKey('BEP20', 'nope', MASTER));
 });
@@ -117,7 +120,7 @@ test('Tron logs: only our USDT contract Transfer counts', () => {
 });
 
 test('BSC logs: our USDT only, removed logs skipped', async () => {
-  const usdt = BSC.testnet.usdt.toLowerCase();
+  const usdt = bscUsdt().toLowerCase();
   const base = {
     topics: ['0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef', `0x${'0'.repeat(24)}${'11'.repeat(20)}`, `0x${'0'.repeat(24)}${'22'.repeat(20)}`],
     data: `0x${(100n * 10n ** 18n).toString(16)}`,
@@ -137,7 +140,7 @@ test('BSC logs: our USDT only, removed logs skipped', async () => {
 });
 
 test('BSC lookup: pending until confirmed, then the transfers', async () => {
-  const usdt = BSC.testnet.usdt.toLowerCase();
+  const usdt = bscUsdt().toLowerCase();
   let latest = 0x10n;
   bscRpcHooks.call = async (method) => {
     if (method === 'eth_getTransactionReceipt') {
