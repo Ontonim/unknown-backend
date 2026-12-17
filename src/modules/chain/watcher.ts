@@ -3,6 +3,7 @@
  *
  *  - asha: deposit request-er sathe mille investor-er Available-e (Submit na korle-o); age-i Submit-e jom hole "deposit";
  *    na mille "unmatched" (admin hate melay, A85). Amader-i onno wallet theke asha = "internal".
+ *    Payout wallet-e (Reserve fund) bairer theke asha = admin-er taka, nijei khatay ("reserve").
  *  - jaoa: withdraw-er TXID (server pathiyeche ba admin hate) chain-e mile (ei address, ei poriman) tobe-i completed.
  *    Kono withdraw-er sathe na mela jaoa = "unknown": Wallet page-e lal shotorko.
  *  - "sent" withdraw chain-e fail korle (gas shesh) abar "approved": admin-ke bola.
@@ -19,6 +20,8 @@ import { mailAdmins } from '../staff/core';
 import { finishWithdrawal } from '../investor-wallet/withdrawals';
 import { adapterFor, centsToUnits, chainOn, coinOf, unitsToCents, unitsToExactCents, type ChainAdapter } from './index';
 import { chainKeyOf, claimants, creditRequest, expireRequests, findRequests, ASSET } from './deposits';
+import { bookTopUp } from './reserve';
+import { chainMismatch } from './stamp';
 import type { ChainTransfer } from './types';
 
 const IDLE_SCAN_MS = 2 * 60_000;
@@ -81,10 +84,16 @@ async function incoming(wallet: TreasuryWallet, a: ChainAdapter, t: ChainTransfe
     const reserve = await tx.platformLedgerEntry.findFirst({ where: { type: 'reserve_top_up', reference: chainKeyOf(wallet.network, t) }, select: { id: true } });
     if (reserve) return { kind: 'reserve', refId: reserve.id };
     const exact = unitsToExactCents(a, t.units);
-    const requests = exact !== null && wallet.kind === 'hot' ? await findRequests(tx, wallet.id, exact, t.blockAt) : [];
+    const requests = exact !== null && wallet.kind !== 'cold' ? await findRequests(tx, wallet.id, exact, t.blockAt) : [];
     if (requests.length === 1) {
       const id = await creditRequest(tx, requests[0]!, t, a);
       if (id) return { kind: 'deposit', refId: id };
+    }
+    if (wallet.kind === 'payout') {
+      if (unitsToCents(a, t.units) === 0n) return { kind: 'dust' }; // 0 USDT-r spam transfer
+      // Age deposit address chilo, kono investor-er request oi shomoye khola: admin dekhuk
+      const asked = await tx.tronDepositRequest.count({ where: { walletId: wallet.id, createdAt: { lte: t.blockAt }, expiresAt: { gte: new Date(t.blockAt.getTime() - 30 * 60_000) } } });
+      if (!asked) return { kind: 'reserve', refId: await bookTopUp(tx, wallet, a, t) };
     }
     // Ek-i address + poriman + shomoy-e onek jon: ke pathalo bola jay na, admin dekhe
     const claimNote = requests.length > 1 ? `Same address, amount and time for several deposits: ${claimants(requests)}. Check who really sent it.` : null;
@@ -211,6 +220,7 @@ async function refreshBalances(wallets: TreasuryWallet[]) {
 }
 
 export async function chainTick(now = Date.now()) {
+  if (await chainMismatch()) return; // onno network-er DB: kichu chhui na
   await activateDue();
   await expireRequests();
   const wallets = await prisma.treasuryWallet.findMany({ orderBy: { createdAt: 'asc' } });
@@ -231,7 +241,7 @@ export async function chainTick(now = Date.now()) {
         await scan(w, 'in', ours);
         lastInScan.set(w.id, now);
       }
-      if ((sendingOn.has(w.network) && w.kind === 'hot') || now - (lastOutScan.get(w.id) ?? 0) >= IDLE_SCAN_MS) {
+      if ((sendingOn.has(w.network) && w.kind !== 'cold') || now - (lastOutScan.get(w.id) ?? 0) >= IDLE_SCAN_MS) {
         await scan(await prisma.treasuryWallet.findUniqueOrThrow({ where: { id: w.id } }), 'out', ours);
         lastOutScan.set(w.id, now);
       }

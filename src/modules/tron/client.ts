@@ -5,12 +5,13 @@
 import { createHash } from 'node:crypto';
 import { privateKeyToAddress, sign } from 'viem/accounts';
 import { env } from '../../config/env';
+import { USDT } from '../../config/crypto-network';
 import { base58Decode, isTronChecksum, tronAddress } from '../investor-wallet/chain';
 import type { ChainAdapter, SignedTransfer, TxLookup } from '../chain/types';
 
 export const TRON = {
-  nile: { api: 'https://nile.trongrid.io', usdt: 'TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf', explorer: 'https://nile.tronscan.org/#/transaction/' },
-  mainnet: { api: 'https://api.trongrid.io', usdt: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', explorer: 'https://tronscan.org/#/transaction/' },
+  nile: { api: 'https://nile.trongrid.io', usdt: USDT.TRC20.testnet, explorer: 'https://nile.tronscan.org/#/transaction/' },
+  mainnet: { api: 'https://api.trongrid.io', usdt: USDT.TRC20.mainnet, explorer: 'https://tronscan.org/#/transaction/' },
 } as const;
 
 export const tronNetwork = () => env.TRON_NETWORK;

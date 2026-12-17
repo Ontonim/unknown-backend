@@ -5,6 +5,7 @@
 import { encodeFunctionData, isAddress, keccak256, parseAbi, type Hex } from 'viem';
 import { privateKeyToAccount, privateKeyToAddress } from 'viem/accounts';
 import { env } from '../../config/env';
+import { USDT } from '../../config/crypto-network';
 import type { ChainAdapter, ChainTransfer, SendOutcome, SignedTransfer, TxLookup } from './types';
 import { BroadcastRefused } from '../tron/client';
 
@@ -12,14 +13,13 @@ export const BSC = {
   mainnet: {
     chainId: 56,
     rpc: 'https://bsc-dataseed.bnbchain.org',
-    usdt: '0x55d398326f99059fF775485246999027B3197955',
+    usdt: USDT.BEP20.mainnet,
     explorer: 'https://bscscan.com/tx/',
   },
   testnet: {
     chainId: 97,
     rpc: 'https://data-seed-prebsc-1-s1.bnbchain.org:8545',
-    // BNB faucet-er test USDT (18 decimal)
-    usdt: '0x337610d27c682E347C9cD60BD4b3b107C9d34dDd',
+    usdt: USDT.BEP20.testnet,
     explorer: 'https://testnet.bscscan.com/tx/',
   },
 } as const;
@@ -51,7 +51,7 @@ export class RpcError extends Error {
 /** Test-e bodlano jay */
 export const bscRpcHooks: { call?: (method: string, params: unknown[]) => Promise<unknown> } = {};
 
-async function rpc<T>(method: string, params: unknown[]): Promise<T> {
+export async function bscRpc<T>(method: string, params: unknown[]): Promise<T> {
   if (bscRpcHooks.call) return (await bscRpcHooks.call(method, params)) as T;
   const res = await fetch(env.BSC_RPC_URL ?? cfg().rpc, {
     method: 'POST',
@@ -75,7 +75,7 @@ const blockTimes = new Map<bigint, Date>();
 async function blockTime(n: bigint): Promise<Date> {
   const hit = blockTimes.get(n);
   if (hit) return hit;
-  const b = await rpc<{ timestamp: string } | null>('eth_getBlockByNumber', [`0x${n.toString(16)}`, false]);
+  const b = await bscRpc<{ timestamp: string } | null>('eth_getBlockByNumber', [`0x${n.toString(16)}`, false]);
   const at = new Date(Number(hexToBig(b?.timestamp)) * 1000);
   if (blockTimes.size > 5_000) blockTimes.clear();
   blockTimes.set(n, at);
@@ -103,7 +103,7 @@ export async function transfersFromLogs(logs: RawLog[]): Promise<ChainTransfer[]
 }
 
 /** Shudhu paka block (latest - confirmations) */
-const safeBlock = async () => hexToBig(await rpc<string>('eth_blockNumber', [])) - BigInt(env.BSC_CONFIRMATIONS);
+const safeBlock = async () => hexToBig(await bscRpc<string>('eth_blockNumber', [])) - BigInt(env.BSC_CONFIRMATIONS);
 
 async function transfers(address: string, direction: 'in' | 'out', cursor: bigint | null): Promise<{ transfers: ChainTransfer[]; next: bigint | null }> {
   const safe = await safeBlock();
@@ -113,7 +113,7 @@ async function transfers(address: string, direction: 'in' | 'out', cursor: bigin
   const out: ChainTransfer[] = [];
   for (let i = 0; i < MAX_CHUNKS && from <= safe; i++) {
     const to = from + range - 1n < safe ? from + range - 1n : safe;
-    const logs = await rpc<RawLog[]>('eth_getLogs', [
+    const logs = await bscRpc<RawLog[]>('eth_getLogs', [
       {
         address: bscUsdt(),
         fromBlock: `0x${from.toString(16)}`,
@@ -130,8 +130,8 @@ async function transfers(address: string, direction: 'in' | 'out', cursor: bigin
 async function balances(address: string) {
   const data = `0x70a08231${padTopic(address).slice(2)}`;
   const [usdt, bnb] = await Promise.all([
-    rpc<string>('eth_call', [{ to: bscUsdt(), data }, 'latest']),
-    rpc<string>('eth_getBalance', [address, 'latest']),
+    bscRpc<string>('eth_call', [{ to: bscUsdt(), data }, 'latest']),
+    bscRpc<string>('eth_getBalance', [address, 'latest']),
   ]);
   return { usdtUnits: hexToBig(usdt), gasUnits: hexToBig(bnb) };
 }
@@ -143,9 +143,9 @@ async function confirmed(receipt: NonNullable<Receipt>) {
 }
 
 export async function lookupBscTx(txHash: string): Promise<TxLookup> {
-  const receipt = await rpc<Receipt>('eth_getTransactionReceipt', [txHash]);
+  const receipt = await bscRpc<Receipt>('eth_getTransactionReceipt', [txHash]);
   if (!receipt) {
-    const tx = await rpc<unknown>('eth_getTransactionByHash', [txHash]);
+    const tx = await bscRpc<unknown>('eth_getTransactionByHash', [txHash]);
     return tx ? { state: 'pending' } : { state: 'not_found' };
   }
   if (receipt.status !== '0x1') return { state: 'failed', reason: 'The transaction was reverted on chain.' };
@@ -156,7 +156,7 @@ export async function lookupBscTx(txHash: string): Promise<TxLookup> {
 }
 
 async function outcome(txHash: string): Promise<SendOutcome> {
-  const receipt = await rpc<Receipt>('eth_getTransactionReceipt', [txHash]);
+  const receipt = await bscRpc<Receipt>('eth_getTransactionReceipt', [txHash]);
   if (!receipt) return null;
   if (receipt.status !== '0x1') return { success: false, reason: 'reverted' };
   return (await confirmed(receipt)) ? { success: true, reason: null } : null;
@@ -168,9 +168,9 @@ export async function signBscTransfer(privateKey: `0x${string}`, to: string, uni
   const contract = bscUsdt() as Hex;
   const data = encodeFunctionData({ abi: erc20, functionName: 'transfer', args: [to.toLowerCase() as Hex, units] });
   const [nonce, gasPrice, estimate] = await Promise.all([
-    rpc<string>('eth_getTransactionCount', [account.address, 'pending']),
-    rpc<string>('eth_gasPrice', []),
-    rpc<string>('eth_estimateGas', [{ from: account.address, to: contract, data }]).catch((e: unknown) => {
+    bscRpc<string>('eth_getTransactionCount', [account.address, 'pending']),
+    bscRpc<string>('eth_gasPrice', []),
+    bscRpc<string>('eth_estimateGas', [{ from: account.address, to: contract, data }]).catch((e: unknown) => {
       throw new BroadcastRefused(`Can't send: ${e instanceof Error ? e.message : 'gas estimate failed'}`.slice(0, 140));
     }),
   ]);
@@ -190,7 +190,7 @@ export async function signBscTransfer(privateKey: `0x${string}`, to: string, uni
     from: account.address.toLowerCase(),
     broadcast: async () => {
       try {
-        await rpc<string>('eth_sendRawTransaction', [serialized]);
+        await bscRpc<string>('eth_sendRawTransaction', [serialized]);
       } catch (e) {
         if (e instanceof RpcError) {
           if (/already known|known transaction/i.test(e.message)) return;

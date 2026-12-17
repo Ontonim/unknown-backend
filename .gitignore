@@ -3,7 +3,7 @@ dist
 storage/
 TEST_CREDENTIALS.local.md
 *.log
-.env
 .end.example
-.env
 .unknown-backend/.env.sydney-backup
+scripts/test-accounts.local.json
+config.bat

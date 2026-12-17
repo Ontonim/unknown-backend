@@ -18,7 +18,10 @@ import { ASSETS, NETWORKS } from './chain';
 import { openState, toTransaction } from './core';
 import { provider } from './provider';
 import { finishWithdrawal, sendToProvider } from './withdrawals';
-import { autoSend, type AutoSendResult } from '../chain/payout';
+import { autoSend, payoutProblem, SEND_LOCK_MS, type AutoSendResult } from '../chain/payout';
+import { adapterFor, unitsToCents } from '../chain';
+import { isChainNetwork } from '../chain/types';
+import { audience, publish } from '../../lib/live';
 import type { CryptoProvider } from './provider';
 import { assertStepUp, permit, stepUp } from '../staff/core';
 import type { Request } from 'express';
@@ -168,6 +171,8 @@ adminCryptoWithdrawalsRouter.get('/:id', async (req, res) => {
   res.json(await toAdminWithdrawal(await find(parse(idParam, req.params).id)));
 });
 
+const REASON = 'Write the reason the investor will see (up to 140 characters).';
+const BY_HAND = 'Approved to send by hand. Send it from the payout wallet, then enter the TXID.';
 const optionalReason = z.object({ reason: z.string().trim().max(500).nullish() });
 
 function activeProvider() {
@@ -176,31 +181,108 @@ function activeProvider() {
   return active;
 }
 
+/** Ke approve korche: dashboard (req) ba Telegram (modules/telegram). Niyom dui jaygay ek-i */
+type Approver = { id: string; name: string; ip?: string; device?: string };
+const approverOf = (req: Request): Approver => ({ id: req.auth!.id, name: req.staff!.name, ip: req.ip });
+
+/**
+ * Approve-er AGE: payout wallet dite parbe to? Na parle 409, request opekkhay-i thake. Age-i approve hoye thakle kichu na
+ * (ek-i request abar ele ager uttor-i jabe).
+ */
+export async function assertCanPay(id: string, active: CryptoProvider) {
+  if (active.name !== 'chain') return;
+  const w = await find(id);
+  if (w.state !== 'awaiting_review') return;
+  const problem = await payoutProblem(w);
+  if (problem) throw new ApiError(problem.code === 'chain_unavailable' ? 503 : 409, problem.code, problem.message);
+}
+
+/** Telegram-e code chaowar age: ki shomossha (null = nai) */
+export async function payProblemOf(id: string): Promise<string | null> {
+  try {
+    await assertCanPay(id, activeProvider());
+    return null;
+  } catch (e) {
+    if (e instanceof ApiError) return e.message;
+    throw e;
+  }
+}
+
 /** `tx`-er bhitore: "approved" lekha. Provider-ke pathano commit-er por */
-async function approve(tx: Prisma.TransactionClient, req: Request, id: string, reason: string | null) {
+async function approve(tx: Prisma.TransactionClient, by: Approver, id: string, reason: string | null) {
   const w = await tx.cryptoWithdrawal.findFirst({ where: { id, confirmedAt: { not: null } }, include: { user: { select: { accountStatus: true } } } });
   if (!w) throw notFoundError('This withdrawal does not exist.');
   if (w.user.accountStatus === 'frozen') throw new ApiError(409, 'investor_frozen', 'This investor is frozen.');
   const claimed = await tx.cryptoWithdrawal.updateMany({
     where: { id, state: 'awaiting_review' },
-    data: { state: 'approved', decidedById: req.auth!.id, decidedAt: new Date() },
+    data: { state: 'approved', decidedById: by.id, decidedAt: new Date() },
   });
   if (claimed.count !== 1) throw notAwaiting();
-  await audit(tx, { actorId: req.auth!.id, actorKind: 'admin', actorName: req.staff!.name, action: 'withdrawal.approve', entity: 'CryptoWithdrawal', entityId: id, reason, ip: req.ip });
+  await audit(tx, {
+    actorId: by.id, actorKind: 'admin', actorName: by.name, action: 'withdrawal.approve', entity: 'CryptoWithdrawal', entityId: id, reason,
+    ...(by.ip ? { ip: by.ip } : {}), ...(by.device ? { device: by.device } : {}),
+  });
+}
+
+/** Dashboard-er review-te ja dekhay (investor, shotorkota): Telegram-eo ek-i tothyo */
+export const withdrawalReview = async (id: string) => toAdminWithdrawal(await find(id));
+
+/** Telegram theke Confirm: "alert" flag thakle na (batch-er moto), tarpor dashboard-er moto-i approve ar pathano */
+export async function approveAndSend(id: string, by: Approver): Promise<AutoSendResult | null> {
+  if ((await withdrawalReview(id)).flags.some((f) => f.level === 'alert')) {
+    throw new ApiError(409, 'alert_flag', 'This withdrawal has a warning. Check it on the dashboard and confirm it there.');
+  }
+  const active = activeProvider();
+  await assertCanPay(id, active);
+  await prisma.$transaction((tx) => approve(tx, by, id, 'Confirmed in Telegram'));
+  return dispatch(id, active, by.id);
 }
 
 // A89: provider-e pathay (Idempotency-Key)
 adminCryptoWithdrawalsRouter.post('/:id/approve', stepUp, async (req, res) => {
   const { id } = parse(idParam, req.params);
-  const { reason } = parse(optionalReason, req.body ?? {});
+  // byHand: shima-r beshi hole admin nijei pathabe (Wallet page-e TXID dey). Server tokhon pathay na
+  const { reason, byHand } = parse(optionalReason.extend({ byHand: z.boolean().default(false) }), req.body ?? {});
   const active = activeProvider();
+  if (!byHand) await assertCanPay(id, active);
   const result = await runIdempotent(req, async (tx) => {
-    await approve(tx, req, id as string, reason ?? null);
+    await approve(tx, approverOf(req), id as string, reason ?? (byHand ? 'To send by hand' : null));
+    if (byHand) await tx.cryptoWithdrawal.update({ where: { id }, data: { chainNote: BY_HAND } });
     return { status: 200, body: { id } };
   });
   // Commit-er por pathai: DB-te "approved" lekha chhara taka kokhono jay na
-  const send = result.replayed ? null : await dispatch(id, active, req.staff!.id);
+  const send = result.replayed || byHand ? null : await dispatch(id, active, req.staff!.id);
   res.json({ ...(await toAdminWithdrawal(await find(id))), send });
+});
+
+/**
+ * Approve hoyeche kintu kichu pathano hoy ni: batil, taka investor-er Available-e ferot. TXID thakle ba ei muhurte keu
+ * pathale na. Hate pathiye TXID deya bhule gele: chain-e milale ektao thakle na (dubar taka jabe na).
+ */
+adminCryptoWithdrawalsRouter.post('/:id/return', stepUp, async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const { reason } = parse(z.object({ reason: z.string({ error: REASON }).trim().min(1, REASON).max(140, REASON) }), req.body);
+  const w = await find(id);
+  await runIdempotent(req, async (tx) => {
+    const free = await tx.cryptoWithdrawal.updateMany({
+      where: { id, state: 'approved', txHash: null, OR: [{ signingAt: null }, { signingAt: { lt: new Date(Date.now() - SEND_LOCK_MS) } }] },
+      data: { signingAt: null, signingById: null },
+    });
+    if (free.count !== 1) throw new ApiError(409, 'cannot_return', 'This withdrawal was sent, or is being sent right now. Refresh to see what happened.');
+    if (isChainNetwork(w.network)) {
+      const a = adapterFor(w.network);
+      const cents = w.amountCents - w.feeCents - w.networkFeeCents;
+      const left = await tx.treasuryTransfer.findMany({ where: { direction: 'out', kind: 'unknown', blockAt: { gte: w.decidedAt ?? w.requestedAt } } });
+      if (left.some((t) => a.sameAddress(t.toAddress, w.address) && unitsToCents(a, BigInt(t.units)) === cents)) {
+        throw new ApiError(409, 'maybe_sent', 'This amount already left one of our wallets to this address. Enter its TXID on the Wallet page instead.');
+      }
+    }
+    if (!(await finishWithdrawal(tx, w, ['approved'], 'rejected', { rejectionReason: reason, chainNote: null, decidedById: req.auth!.id, decidedAt: new Date() }, reason))) throw notAwaiting();
+    await audit(tx, { actorId: req.auth!.id, actorKind: 'admin', actorName: req.staff!.name, action: 'withdrawal.return', entity: 'CryptoWithdrawal', entityId: id, reason, ...(req.ip ? { ip: req.ip } : {}) });
+    return { status: 200, body: { id } };
+  });
+  publish([audience.staff, audience.investor(w.userId)], 'withdrawals');
+  res.json(await toAdminWithdrawal(await find(id)));
 });
 
 const batchBody = z.object({
@@ -221,7 +303,8 @@ adminCryptoWithdrawalsRouter.post('/approve-batch', async (req, res) => {
         results.push({ id, ok: false, code: 'alert_flag' });
         continue;
       }
-      await prisma.$transaction((tx) => approve(tx, req, id, reason ?? null));
+      await assertCanPay(id, active);
+      await prisma.$transaction((tx) => approve(tx, approverOf(req), id, reason ?? null));
       const send = await dispatch(id, active, req.staff!.id);
       results.push({ id, ok: true, ...(send && !send.sent ? { code: `not_sent_${send.reason}` } : {}) });
     } catch (e) {
@@ -232,7 +315,6 @@ adminCryptoWithdrawalsRouter.post('/approve-batch', async (req, res) => {
   res.json({ results });
 });
 
-const REASON = 'Write the reason the investor will see (up to 140 characters).';
 // A91: reason investor-er kache jay
 adminCryptoWithdrawalsRouter.post('/:id/reject', async (req, res) => {
   const { id } = parse(idParam, req.params);
