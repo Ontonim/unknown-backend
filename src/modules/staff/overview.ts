@@ -26,6 +26,7 @@ import { companyLedgers, roundExposureCents } from './rounds';
 import { accountNets, cachedCompaniesBehind, lastLedgerCheck } from './treasury';
 import { dashboard } from './settings';
 import { adapterFor, chainOn, unitsToCents } from '../chain';
+import { walletFlow } from './walletFlow';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -257,7 +258,7 @@ async function feed() {
     })),
     ...manual.map((e) => ({
       id: `led-${e.id}`, at: iso(e.at), kind: e.type, amountCents: money(e.amountCents),
-      title: ({ round_release: 'Admin paid a company', round_repayment: 'A company paid the admin', reserve_top_up: 'Reserve topped up', reserve_withdrawal: 'Money taken from the reserve', expense: 'Expense recorded', round_shortfall: 'Reserve covered a company' } as Record<string, string>)[e.type] ?? e.type,
+      title: ({ round_release: 'Admin paid a company', round_repayment: 'A company paid the admin', reserve_top_up: 'Own funds added', reserve_withdrawal: 'Own funds taken out', expense: 'Expense recorded', round_shortfall: 'Own funds covered a company' } as Record<string, string>)[e.type] ?? e.type,
       detail: e.note ?? e.reference ?? '',
     })),
     ...users.map((u) => ({ id: `usr-${u.id}`, at: iso(u.createdAt), kind: 'signup', amountCents: 0, title: `${u.username} signed up`, detail: '' })),
@@ -455,4 +456,10 @@ export const adminOverviewRouter = Router(); // /api/admin/overview
 adminOverviewRouter.get('/', permit('dashboard.read'), async (req, res) => {
   const { range } = parse(z.object({ range: z.enum(RANGES).default('today') }), req.query);
   res.json(await overview(range));
+});
+/** Payout wallet (Reserve fund) ar deposit wallet: koto ache, ke dilo, ke nilo */
+adminOverviewRouter.get('/wallets', permit('dashboard.read'), async (_req, res) => {
+  const now = (await clockNow()).getTime();
+  const { data } = await cacheGetOrSet(`admin:overview:wallets:${liveVersion()}`, 8, () => walletFlow(bdMidnight(now)));
+  res.json({ currency: CURRENCY, generatedAt: iso(new Date(now)), ...data });
 });

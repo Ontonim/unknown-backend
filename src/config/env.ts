@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { resolveCryptoNetwork } from './crypto-network';
 
 // Khali string ("KEY=") ke undefined dhora hoy
 const optional = z
@@ -53,13 +54,15 @@ const schema = z.object({
   // test = nokol provider (shudhu non-production); chain = amader nijer USDT wallet, TRC20 + BEP20 (tron = purono naam, ek-i jinish)
   CRYPTO_PROVIDER: z.enum(['none', 'test', 'tron', 'chain']).default('none'),
   CRYPTO_WEBHOOK_SECRET: optional,
+  // Ek switch: testnet = nokol taka, mainnet = asol taka. Dile TRON_NETWORK ar BSC_NETWORK lagbe na (crypto-network.ts)
+  CRYPTO_NETWORK: z.preprocess((v) => v || undefined, z.enum(['testnet', 'mainnet']).optional()),
   // ---- Tron (CRYPTO_PROVIDER=chain) ----
-  TRON_NETWORK: z.enum(['nile', 'mainnet']).default('nile'), // nile = Tron-er test network, nokol USDT
+  TRON_NETWORK: z.preprocess((v) => v || undefined, z.enum(['nile', 'mainnet']).optional()), // default nile = Tron-er test network, nokol USDT
   TRONGRID_API_KEY: optional,
   TRON_USDT_CONTRACT: optional, // na dile oi network-er USDT contract
   TRON_WATCH_INTERVAL_SEC: z.coerce.number().int().min(5).max(600).default(20),
   // ---- BNB Smart Chain (BEP20) ----
-  BSC_NETWORK: z.enum(['testnet', 'mainnet']).default('testnet'),
+  BSC_NETWORK: z.preprocess((v) => v || undefined, z.enum(['testnet', 'mainnet']).optional()), // default testnet
   BSC_RPC_URL: optional, // eth_getLogs chalu emon RPC (NodeReal, QuickNode, Ankr): public dataseed-e logs bondho
   BSC_USDT_CONTRACT: optional, // na dile oi network-er USDT
   BSC_CONFIRMATIONS: z.coerce.number().int().min(1).max(200).default(15),
@@ -71,6 +74,9 @@ const schema = z.object({
   BSC_PAYOUT_KEY_ENC: optional,
   AUTO_SEND_MAX_CENTS: z.coerce.number().int().min(0).default(500_000), // ek withdraw $5,000 porjonto nije; beshi hole admin hate
   AUTO_SEND_DAILY_CENTS: z.coerce.number().int().min(0).default(2_000_000), // 24 ghonta-y $20,000 porjonto
+
+  // ---- Telegram (admin-ke withdraw-er khobor ar confirm) ----
+  TELEGRAM_BOT_TOKEN: optional, // @BotFather theke. Ek token ek shomoye ek server-e
 
   // ---- Investment engine ----
   // Demo mode: admin "advance time" button kaj kore (production-e default off)
@@ -91,7 +97,20 @@ if (!parsed.success) {
   process.exit(1);
 }
 
-export const env = parsed.data;
+const chain = resolveCryptoNetwork({
+  network: parsed.data.CRYPTO_NETWORK,
+  tron: parsed.data.TRON_NETWORK,
+  bsc: parsed.data.BSC_NETWORK,
+  tronContract: parsed.data.TRON_USDT_CONTRACT,
+  bscContract: parsed.data.BSC_USDT_CONTRACT,
+});
+if (chain.errors.length) {
+  console.error('Crypto network settings do not go together:', chain.errors);
+  process.exit(1);
+}
+export const cryptoNetworkWarnings = chain.warnings;
+
+export const env = { ...parsed.data, TRON_NETWORK: chain.tron, BSC_NETWORK: chain.bsc };
 export const demoMode = env.DEMO_MODE ? env.DEMO_MODE === 'true' : env.NODE_ENV !== 'production';
 export const dbConfigured = !!env.DATABASE_URL && !/YOUR[-_]PASSWORD|\[REGION\]/.test(env.DATABASE_URL);
 export const cloudinaryConfigured = !!(

@@ -28,7 +28,13 @@
     "vestora:seed": "tsx scripts/vestora-seed.ts",
     "vestora:admin": "tsx scripts/vestora-admin.ts",
     "dev:local": "tsx watch scripts/dev-local.ts",
-    "demo:accounts": "tsx scripts/demo-accounts.ts"
+    "demo:accounts": "tsx scripts/demo-accounts.ts",
+    "chain:check": "tsx scripts/chain-check.ts",
+    "wallet:clear": "tsx scripts/clear-wallet-tests.ts",
+    "wallet:clear:apply": "tsx scripts/clear-wallet-tests.ts --apply",
+    "test:usdt": "tsx scripts/test-usdt.ts",
+    "test:usdt:send": "tsx scripts/test-usdt.ts --send",
+    "e2e:wallet": "tsx scripts/e2e-wallet-telegram.ts"
   },
   "keywords": [],
   "author": "",

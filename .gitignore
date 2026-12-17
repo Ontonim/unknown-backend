@@ -7,3 +7,4 @@ TEST_CREDENTIALS.local.md
 .end.example
 .env
 .unknown-backend/.env.sydney-backup
+scripts/test-accounts.local.json

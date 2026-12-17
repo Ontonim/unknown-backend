@@ -13,6 +13,7 @@ import { startVestoraCleanup, stopVestoraCleanup } from './modules/vestora/clean
 import { startWalletCleanup, stopWalletCleanup } from './modules/investor-wallet/cleanup';
 import { catalog } from './modules/browse/catalog';
 import { startChainWatcher, stopChainWatcher } from './modules/chain/watcher';
+import { startTelegram, stopTelegram } from './modules/telegram/bot';
 
 const app = createApp();
 const server = http.createServer(app);
@@ -29,6 +30,7 @@ server.listen(env.PORT, () => {
   startVestoraCleanup(); // meyad shesh session/registration muche
   startWalletCleanup(); // confirm na kora withdraw-er hold ferot
   startChainWatcher(); // CRYPTO_PROVIDER=chain: TRC20 + BEP20 chain theke deposit/withdraw milano
+  startTelegram(); // TELEGRAM_BOT_TOKEN thakle: admin-ke withdraw-er khobor ar confirm
   void catalog().catch((err) => logger.warn({ err }, 'catalog warm-up failed'));
 });
 
@@ -41,6 +43,7 @@ async function shutdown(signal: string) {
   stopVestoraCleanup();
   stopWalletCleanup();
   stopChainWatcher();
+  stopTelegram();
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   server.close(async () => {
