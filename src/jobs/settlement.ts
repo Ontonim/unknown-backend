@@ -14,6 +14,7 @@ import { runLifecycleTick } from '../modules/staff/requests';
 import { runDataLateTick } from '../modules/staff/content';
 import { runLedgerCheckTick } from '../modules/staff/treasury';
 import { runCompanyNotificationTick } from '../modules/notifications/company';
+import { runTeamTick } from '../modules/teams/cycles';
 
 const BATCH = 200;
 
@@ -182,6 +183,7 @@ async function safeTick() {
   // Live: kichu bodlale admin, company (market shune) ar chhoya investor-ra shathe shathe dekhe
   await withLive('campaigns', [audience.staff, audience.market], runLifecycleTick, (r) => r.changed > 0).catch((err) => logger.error({ err }, 'lifecycle tick failed')); // campaign status, request (admin doc 03)
   await withLive('investments', [audience.staff, audience.market], runPayoutTick, (r) => r.paid + r.completed + r.calculating > 0).catch((err) => logger.error({ err }, 'payout tick failed')); // investor investment (doc 07)
+  await runTeamTick().catch((err) => logger.error({ err }, 'team tick failed')); // investor team cycle (0021)
   await sendClosingSoon().catch((err) => logger.error({ err }, 'closing soon job failed')); // doc 08
   await runCompanyNotificationTick().catch((err) => logger.error({ err }, 'company notification job failed')); // 0016: daily summary, payout soon
   await runDataLateTick().catch((err) => logger.error({ err }, 'data late job failed')); // admin doc 04

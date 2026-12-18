@@ -14,6 +14,9 @@ export type ErrorExtra = {
   /** request_pending: khola request-er id */
   id?: string;
   availableCents?: number;
+  /** reserve_low: reserve-e ekhon koto, reward koto */
+  reserveCents?: number;
+  amountCents?: number;
 };
 
 export class ApiError extends Error {
