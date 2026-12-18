@@ -41,6 +41,19 @@ export const EMAIL_RULE: Record<NotificationType, Switch | 'always' | null> = {
   team_role_changed: null,
   team_leader_changed: null,
   team_closed: null,
+  team_reminder: null,
+  team_behind_alert: null,
+  team_progress: null,
+  team_cycle_completed: null,
+  team_rank_changed: null,
+  team_benefit_unlocked: null,
+  team_benefit_lost: null,
+  team_early_access: null,
+  team_reward_paid: null,
+  team_reward_rejected: null,
+  team_commission: null,
+  team_referrer_moved: null,
+  team_recruit_reward: null,
 };
 
 const enabled = () => env.NODE_ENV !== 'production';

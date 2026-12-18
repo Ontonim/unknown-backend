@@ -24,6 +24,7 @@ import { ApiError, notFoundError, parse, validationError } from '../vestora/core
 import { iso, sha256 } from '../vestora/core/format';
 import { investorWalletSummary } from '../wallet/summary';
 import { actorOf, diff, offsetOf, page, permit, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
+import { inviteFromReferrer } from '../teams/commission';
 
 const ACT_AS_TOKEN_MS = 60_000;
 
@@ -428,6 +429,7 @@ testKycRouter.post('/:id/approve', async (req, res) => {
   const u = await findInvestor(id);
   await prisma.$transaction(async (tx) => {
     await tx.user.update({ where: { id }, data: { kycStatus: 'approved' } });
+    await inviteFromReferrer(tx, id); // 0025: je anlo-r team-e join-er invite
     await notify(tx, { userId: id, type: 'kyc_approved', title: 'Your identity check is approved', body: 'You can now add money and invest.', link: { kind: 'none' } });
     await record(tx, req, { action: 'test.kyc.approve', entity: 'KycCheck', entityId: id, label: u.username });
   });

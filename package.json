@@ -17,6 +17,7 @@
     "seed:test": "tsx scripts/seed-test-accounts.ts",
     "seed:demo": "tsx scripts/seed-demo.ts",
     "seed:demo:full": "tsx scripts/seed-demo-full.ts",
+    "seed:teams": "tsx scripts/seed-demo-teams.ts",
     "e2e": "tsx scripts/e2e.ts",
     "e2e:v1": "tsx scripts/e2e-v1.ts",
     "e2e:api": "tsx scripts/e2e-api.ts",

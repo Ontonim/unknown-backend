@@ -35,6 +35,23 @@ export const NOTIFICATION_TYPES = [
   'team_role_changed',
   'team_leader_changed',
   'team_closed',
+  // Investor team cycle (0021)
+  'team_reminder',
+  'team_behind_alert',
+  'team_progress',
+  'team_cycle_completed',
+  'team_rank_changed',
+  // Investor team benefit (0022)
+  'team_benefit_unlocked',
+  'team_benefit_lost',
+  'team_early_access',
+  // Investor team reward (0023)
+  'team_reward_paid',
+  'team_reward_rejected',
+  'team_recruit_reward', // dhap 5: milestone (ar purono recruit), default-e bondho
+  // Team commission (0025)
+  'team_commission', // dine ekbar jog
+  'team_referrer_moved', // je anlo onno team-e gelo
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 
@@ -70,8 +87,24 @@ export function notificationRow(n: NewNotification) {
 }
 
 /** `db` hishebe transaction dile notification oi change-er sathei commit hoy */
+/**
+ * Team-er chhoto khobor: investor `teams` switch (0024) bondho korle ashe na.
+ * Invite, role, remove, reward-er moto dorkari khobor shob shomoy ashe.
+ */
+export const TEAM_QUIET: ReadonlySet<NotificationType> = new Set<NotificationType>([
+  'team_progress', 'team_rank_changed', 'team_early_access', 'team_benefit_unlocked', 'team_benefit_lost', 'team_referrer_moved',
+]);
+
+/** Ei user-der moddhe jara team-er chhoto khobor bondho koreche */
+export async function teamsMuted(db: Prisma.TransactionClient | typeof prisma, userIds: string[]): Promise<Set<string>> {
+  if (!userIds.length) return new Set();
+  const rows = await db.notificationSettings.findMany({ where: { userId: { in: userIds }, teams: false }, select: { userId: true } });
+  return new Set(rows.map((r) => r.userId));
+}
+
 export const notify = async (db: Prisma.TransactionClient | typeof prisma, n: NewNotification) => {
   if (actingFor(n.userId)) return null; // act-as-er kaj investor jane na
+  if (TEAM_QUIET.has(n.type) && (await teamsMuted(db, [n.userId])).has(n.userId)) return null;
   return db.notification.create({ data: notificationRow(n) });
 };
 

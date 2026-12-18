@@ -101,6 +101,7 @@ async function toAdminWithdrawal(w: CryptoWithdrawal) {
       amountCents: centsToNumber(w.amountCents),
       profitPartCents: centsToNumber(w.profitPartCents),
       withdrawalFeeCents: centsToNumber(w.feeCents),
+      feeWaivedCents: centsToNumber(w.feeWaivedCents), // team benefit
       networkFeeCents: centsToNumber(w.networkFeeCents),
       receiveCents: centsToNumber(w.amountCents - w.feeCents - w.networkFeeCents),
     },

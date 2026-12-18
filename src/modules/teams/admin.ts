@@ -16,13 +16,22 @@ import { ApiError, notFoundError, parse, validationError } from '../vestora/core
 import { iso } from '../vestora/core/format';
 import { deleteFile } from '../vestora/core/storage';
 import { descriptionField, nameField, slugField, who } from './routes';
-import { moderatorLimit } from './rules';
+import { moderatorLimit, needPercent, percentOf } from './rules';
+import { boardRows, openCycleOf } from './cycles';
+import { benefitsOf } from './benefits';
+import { adminTeamRewardsRouter, teamRewardsAdmin } from './rewards';
+import { adminTeamCommissionsRouter } from './commission';
+import { getTeamRules } from '../../lib/settings';
 import {
   closeTeam, decideIn, dropMember, event, inviteIn, isUnique, live, lockTeam, logoUrl, noTeam, passLeadership,
   refreshTeam, setLeader, slugTaken, tell, trimModerators, TX, type Tx,
 } from './service';
 
 export const adminTeamsRouter = Router(); // /api/admin/teams (staffAuth, adminOnly)
+
+// Dhap 4: reward queue. `/:id`-er AGE, na hole 'rewards' team id hoye jay
+adminTeamsRouter.use('/rewards', adminTeamRewardsRouter);
+adminTeamsRouter.use('/commissions', adminTeamCommissionsRouter);
 
 const read = permit('investor.read');
 const edit = permit('investor.edit');
@@ -70,6 +79,10 @@ async function rowsOf(teams: Prisma.InvestorTeamGetPayload<{ include: typeof lis
     logoUrl: t.status === 'active' ? logoUrl(t) : null,
     status: t.status,
     memberCount: t.memberCount,
+    cyclesCompleted: t.cyclesCompleted,
+    hideOnBoard: t.hideOnBoard,
+    activeMembers: t.activeMembers,
+    benefitLevel: t.benefitLevel,
     leader: t.members[0] ? toPerson(t.members[0].user) : null,
     waitingRequests: open(t.id, 'request'),
     openInvites: open(t.id, 'invite'),
@@ -111,7 +124,8 @@ adminTeamsRouter.get('/', read, async (req, res) => {
     res.json(page(await rowsOf(ids.flatMap((id) => found.find((t) => t.id === id) ?? [])), q, all.length));
     return;
   }
-  const order = key === 'name' ? { name: dir } : key === 'memberCount' ? { memberCount: dir } : { createdAt: key === 'createdAt' ? dir : ('desc' as const) };
+  const order =
+    key === 'name' ? { name: dir } : key === 'memberCount' ? { memberCount: dir } : key === 'cyclesCompleted' ? { cyclesCompleted: dir } : key === 'activeMembers' ? { activeMembers: dir } : { createdAt: key === 'createdAt' ? dir : ('desc' as const) };
   const [total, teams] = await Promise.all([
     prisma.investorTeam.count({ where }),
     prisma.investorTeam.findMany({ where, include: listInclude, orderBy: [order, { id: 'asc' }], skip, take: q.limit }),
@@ -121,13 +135,28 @@ adminTeamsRouter.get('/', read, async (req, res) => {
 
 /** List-er upor-er char-ta shongkhya */
 adminTeamsRouter.get('/summary', read, async (_req, res) => {
-  const [active, members, waiting, sum] = await Promise.all([
+  const [active, members, waiting, sum, cycles] = await Promise.all([
     prisma.investorTeam.count({ where: { status: 'active' } }),
     prisma.teamMember.count(),
     prisma.teamJoinRequest.count({ where: { kind: 'request', ...live(), team: { status: 'active' } } }),
     prisma.listedInvestment.aggregate({ where: { status: { in: [...RUNNING] }, user: { teamMember: { isNot: null } } }, _sum: { amountCents: true } }),
+    prisma.teamCycle.groupBy({ by: ['status'], where: { status: { in: ['open', 'completed'] } }, _count: true }),
   ]);
-  res.json({ activeTeams: active, members, waitingRequests: waiting, currency: CURRENCY, investedNowCents: centsToNumber(sum._sum.amountCents ?? 0n) });
+  // Dhap 3: ei mashe koto withdraw fee maaf (shudhu report)
+  const month = new Date();
+  month.setUTCDate(1);
+  month.setUTCHours(0, 0, 0, 0);
+  const [waived, early, fee] = await Promise.all([
+    prisma.cryptoWithdrawal.aggregate({ where: { state: 'completed', feeWaivedCents: { gt: 0n }, requestedAt: { gte: month } }, _sum: { feeWaivedCents: true } }),
+    prisma.investorTeam.count({ where: { status: 'active', benefitLevel: { gte: 1 } } }),
+    prisma.investorTeam.count({ where: { status: 'active', benefitLevel: { gte: 2 } } }),
+  ]);
+  const cycleCount = (s: 'open' | 'completed') => cycles.find((c) => c.status === s)?._count ?? 0;
+  res.json({
+    activeTeams: active, members, waitingRequests: waiting, currency: CURRENCY, investedNowCents: centsToNumber(sum._sum.amountCents ?? 0n),
+    runningCycles: cycleCount('open'), cyclesCompleted: cycleCount('completed'),
+    earlyAccessTeams: early, feeWaiverTeams: fee, feesWaivedThisMonthCents: centsToNumber(waived._sum.feeWaivedCents ?? 0n),
+  });
 });
 
 /* --------------------------------- detail --------------------------------- */
@@ -156,7 +185,11 @@ async function teamAdmin(id: string) {
     ...row!,
     description: team.description,
     memberVisibility: team.memberVisibility,
-    moderatorLimit: moderatorLimit(team.memberCount),
+    moderatorLimit: moderatorLimit(team.memberCount, (await getTeamRules()).moderatorTiers),
+    rank: ((r) => (r ? Number(r.rank) : null))((await boardRows(prisma, { teamId: id }))[0]),
+    cycle: await cycleAdmin(id, team.memberCount),
+    benefits: await benefitsOf(team),
+    rewards: await teamRewardsAdmin(id),
     members: members
       .sort((a, b) => RANK[a.role] - RANK[b.role] || a.joinedAt.getTime() - b.joinedAt.getTime())
       .map((m) => ({
@@ -176,8 +209,65 @@ async function teamAdmin(id: string) {
   };
 }
 
+/** Cholte thaka cycle, admin-er jonno dollar shoho */
+async function cycleAdmin(teamId: string, memberCount: number) {
+  const [cycle, rules] = await Promise.all([openCycleOf(prisma, teamId), getTeamRules()]);
+  if (!cycle) return null;
+  const seats = await prisma.teamCycleMember.findMany({ where: { cycleId: cycle.id }, include: { user: person }, orderBy: [{ leftAt: { sort: 'desc', nulls: 'first' } }, { contributedCents: 'desc' }] });
+  const inTeam = seats.filter((s) => !s.leftAt);
+  const behind = inTeam.filter((s) => s.required && s.contributedCents < cycle.minimumCents).length;
+  return {
+    id: cycle.id,
+    number: cycle.number,
+    status: memberCount >= rules.minMembersForCycle ? 'running' : 'paused',
+    startedAt: iso(cycle.startedAt),
+    cycleMembers: cycle.memberCount,
+    currency: CURRENCY,
+    targetCents: centsToNumber(cycle.targetCents),
+    minimumCents: centsToNumber(cycle.minimumCents),
+    totalCents: centsToNumber(cycle.totalCents),
+    progressPercent: percentOf(cycle.totalCents, cycle.targetCents),
+    behindCount: behind,
+    members: seats.map((s) => ({
+      ...toPerson(s.user),
+      required: s.required,
+      contributedCents: centsToNumber(s.contributedCents),
+      percent: percentOf(s.contributedCents, cycle.targetCents),
+      needPercent: s.required && !s.leftAt ? needPercent(s.contributedCents, cycle.minimumCents, cycle.targetCents) : 0,
+      joinedAt: iso(s.joinedAt),
+      leftAt: s.leftAt && iso(s.leftAt),
+      remindedAt: s.remindedAt && iso(s.remindedAt),
+    })),
+  };
+}
+
 adminTeamsRouter.get('/:id', read, async (req, res) => {
   res.json(await teamAdmin(idOf(req.params.id)));
+});
+
+/** Shob cycle (cholte thaka shoho), notun age */
+adminTeamsRouter.get('/:id/cycles', read, async (req, res) => {
+  const teamId = idOf(req.params.id);
+  const q = parse(tableQuery, req.query);
+  const [total, rows] = await Promise.all([
+    prisma.teamCycle.count({ where: { teamId } }),
+    prisma.teamCycle.findMany({
+      where: { teamId }, orderBy: { number: 'desc' }, skip: offsetOf(q.cursor), take: q.limit,
+      include: { reward: { select: { id: true, status: true, amountCents: true, ratePercent: true } } },
+    }),
+  ]);
+  res.json(
+    page(
+      rows.map((c) => ({
+        id: c.id, number: c.number, status: c.status, cycleMembers: c.memberCount, currency: CURRENCY,
+        targetCents: centsToNumber(c.targetCents), minimumCents: centsToNumber(c.minimumCents), totalCents: centsToNumber(c.totalCents),
+        progressPercent: percentOf(c.totalCents, c.targetCents), startedAt: iso(c.startedAt), completedAt: c.completedAt && iso(c.completedAt),
+        reward: c.reward ? { id: c.reward.id, status: c.reward.status, amountCents: centsToNumber(c.reward.amountCents), ratePercent: c.reward.ratePercent } : null,
+      })),
+      q,
+      total,
+    ),
+  );
 });
 
 /** Team-er itihash, notun age. Actor investor, admin ba system hote pare. */
@@ -230,6 +320,7 @@ const patchBody = z.object({
   slug: slugField.optional(),
   description: descriptionField.optional(),
   memberVisibility: z.enum(['public', 'members', 'private']).optional(),
+  hideOnBoard: z.boolean().optional(),
   reason: reasonField,
 });
 
@@ -239,7 +330,7 @@ adminTeamsRouter.patch('/:id', edit, async (req, res) => {
   try {
     await prisma.$transaction(async (tx) => {
       const team = await lockTeam(tx, { id });
-      const changes = diff({ name: team.name, slug: team.slug, description: team.description, memberVisibility: team.memberVisibility }, patch);
+      const changes = diff({ name: team.name, slug: team.slug, description: team.description, memberVisibility: team.memberVisibility, hideOnBoard: team.hideOnBoard }, patch);
       if (!changes.length) throw validationError({}, 'Nothing has changed yet.');
       await tx.investorTeam.update({ where: { id }, data: patch });
       await event(tx, id, 'updated', null, req.staff!.id, { fields: changes.map((c) => c.field) });
@@ -295,7 +386,7 @@ adminTeamsRouter.post('/:id/members/:userId/role', edit, async (req, res) => {
     if (m.role === 'leader') throw new ApiError(409, 'is_leader', 'This member leads the team. Choose a new leader first.');
     if (m.role === role) return;
     if (role === 'moderator') {
-      const limit = moderatorLimit(team.memberCount);
+      const limit = moderatorLimit(team.memberCount, (await getTeamRules(tx)).moderatorTiers);
       const now = await tx.teamMember.count({ where: { teamId: id, role: 'moderator' } });
       if (now >= limit) throw new ApiError(409, 'moderator_limit', `A team of ${team.memberCount} can have ${limit} moderator${limit > 1 ? 's' : ''}.`);
     }
