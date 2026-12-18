@@ -18,6 +18,7 @@ import { signedUrl } from '../vestora/core/storage';
 import { ageInYears } from './schema';
 import { actorOf, permit, reasonOf } from '../staff/core';
 import { toKycState } from './service';
+import { inviteFromReferrer } from '../teams/commission';
 
 const IMAGE_TTL_SEC = 5 * 60;
 
@@ -111,6 +112,7 @@ async function decide(
     }
     await tx.kycCheck.update({ where: { userId: investorId }, data: { reviewedAt: new Date(), reviewedById: adminId } });
     await after(tx);
+    if (status === 'approved') await inviteFromReferrer(tx, investorId); // 0025: je anlo-r team-e join-er invite
   });
   await Promise.all([invalidateAuthUser(investorId), cacheDel(INBOX_CACHE_KEY)]); // data room ar inbox badge shathe shathe
 }

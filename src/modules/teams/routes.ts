@@ -15,9 +15,16 @@ import { deleteFile, saveFile } from '../vestora/core/storage';
 import { readMultipart, sniffFile } from '../vestora/core/upload';
 import { isReservedSlug, LOGO_MAX_BYTES, SLUG } from './rules';
 import {
-  answerJoin, assertNotFrozen, closeMyTeam, createTeam, invite, leaveTeam, myTeams, removeMember, requestToJoin,
+  answerJoin, assertNotFrozen, closeMyTeam, createTeam, invite, leaveTeam, removeMember, requestToJoin,
   searchInvestor, setLogo, setModerator, slugFree, teamQueue, teamView, transferLeadership, updateTeam,
 } from './service';
+import { creditPreview } from './cycles';
+import { myBenefits } from './benefits';
+import { myRewards } from './rewards';
+import { milestonesView } from './recruit';
+import { myCommissions, referralsView } from './commission';
+import { cycleHistory, cycleView, leaderboard, myTeamsWithCycle, remind } from './progress';
+import { CURRENCY, centsToNumber } from '../../lib/cents';
 
 export const teamsRouter = Router();
 teamsRouter.use(authenticate, requireRole('USER'));
@@ -34,6 +41,7 @@ const limit = (prefix: string, points: number, durationSec: number) =>
 const searchLimit = limit('search', 30, 600);
 const createLimit = limit('create', 5, 3600);
 const joinLimit = limit('join', 20, 600);
+const remindLimit = limit('remind', 30, 3600);
 
 /* -------------------------------- input -------------------------------- */
 
@@ -49,7 +57,7 @@ export const descriptionField = z.string().trim().max(300, 'Use 300 characters o
 
 const createBody = z.object({ name: nameField, slug: slugField, description: descriptionField.default('') });
 const patchBody = z
-  .object({ name: nameField, slug: slugField, description: descriptionField, memberVisibility: z.enum(['public', 'members', 'private']) })
+  .object({ name: nameField, slug: slugField, description: descriptionField, memberVisibility: z.enum(['public', 'members', 'private']), hideOnBoard: z.boolean({ error: 'Choose on or off.' }) })
   .partial()
   .refine((b) => Object.values(b).some((v) => v !== undefined), 'Nothing to change.');
 export const who = (message: string) => z.string({ error: message }).trim().min(3, message).max(40, message);
@@ -65,7 +73,58 @@ const slugOf = (raw: unknown) => {
 /* ---------------------------- fixed addresses --------------------------- */
 
 teamsRouter.get('/me', async (req, res) => {
-  res.json(await myTeams(req.auth!.id));
+  res.json(await myTeamsWithCycle(req.auth!.id));
+});
+
+/** Live rank (dhap 2): puron kora cycle, tarpor cholte thaka cycle-er % */
+teamsRouter.get('/leaderboard', async (req, res) => {
+  const { limit } = parse(z.object({ limit: z.coerce.number().int().min(1).max(100).default(50) }), req.query);
+  res.json(await leaderboard(req.auth!.id, limit));
+});
+
+/** Dhap 3: product page-er "Team early access" ar withdraw-er "Team benefit" */
+/** Dhap 4: amar team reward-er bhag, opekkhay ar paoa */
+teamsRouter.get('/rewards/mine', async (req, res) => {
+  res.json(await myRewards(req.auth!.id));
+});
+
+/** Commission (0025): nijer referral link, ke ke eshechhe, koto pelam */
+teamsRouter.get('/referrals', async (req, res) => {
+  res.json(await referralsView(req.auth!.id));
+});
+
+teamsRouter.get('/commissions/mine', async (req, res) => {
+  res.json(await myCommissions(req.auth!.id, req.query));
+});
+
+/** Team-er chhoto khobor (progress, rank, shubidha, early access) on/off. Dorkari khobor shob shomoy ashe. */
+teamsRouter.get('/notification-settings', async (req, res) => {
+  const s = await prisma.notificationSettings.findUnique({ where: { userId: req.auth!.id }, select: { teams: true } });
+  res.json({ teams: s?.teams ?? true });
+});
+
+teamsRouter.put('/notification-settings', writer, async (req, res) => {
+  const { teams } = parse(z.object({ teams: z.boolean({ error: 'Choose on or off.' }) }), req.body);
+  const userId = req.auth!.id;
+  const s = await prisma.notificationSettings.upsert({ where: { userId }, create: { userId, teams }, update: { teams }, select: { teams: true } });
+  res.json({ teams: s.teams });
+});
+
+teamsRouter.get('/benefits', async (req, res) => {
+  res.json(await myBenefits(req.auth!.id));
+});
+
+/** Invest screen: "ei invest team-e $X obodan rakhbe". lockHours = invest theke payout porjonto */
+teamsRouter.get('/credit-preview', async (req, res) => {
+  const q = parse(
+    z.object({
+      amountCents: z.coerce.number({ error: 'Enter an amount.' }).int('Enter an amount.').positive('Enter an amount.').max(1_000_000_000_000, 'That amount is too large.'),
+      lockHours: z.coerce.number({ error: 'Enter the lock time.' }).positive('Enter the lock time.').max(24 * 3650, 'That lock time is too long.'),
+    }),
+    req.query,
+  );
+  const p = await creditPreview(req.auth!.id, BigInt(q.amountCents), q.lockHours);
+  res.json({ ...p, currency: CURRENCY, amountCents: q.amountCents, creditCents: centsToNumber(p.creditCents) });
 });
 
 teamsRouter.get('/check-slug', async (req, res) => {
@@ -129,6 +188,19 @@ teamsRouter.post('/:slug/close', writer, async (req, res) => {
   res.status(204).end();
 });
 
+teamsRouter.get('/:slug/cycle', async (req, res) => {
+  res.json(await cycleView(slugOf(req.params.slug), req.auth!.id));
+});
+
+/** Dhap 5: ke kake anlo (leader, moderator). Recruit bondho thakle { enabled: false } */
+teamsRouter.get('/:slug/milestones', async (req, res) => {
+  res.json(await milestonesView(slugOf(req.params.slug), req.auth!.id));
+});
+
+teamsRouter.get('/:slug/cycles', async (req, res) => {
+  res.json(await cycleHistory(slugOf(req.params.slug), req.auth!.id));
+});
+
 teamsRouter.get('/:slug/queue', async (req, res) => {
   res.json(await teamQueue(slugOf(req.params.slug), req.auth!.id));
 });
@@ -149,6 +221,11 @@ teamsRouter.post('/:slug/join-requests', writer, joinLimit, async (req, res) => 
 
 teamsRouter.delete('/:slug/members/:username', writer, async (req, res) => {
   res.json(await removeMember(slugOf(req.params.slug), req.auth!.id, String(req.params.username)));
+});
+
+// Pichhiye thaka member-ke, ekjon-ke din-e ekbar (dhap 2)
+teamsRouter.post('/:slug/members/:username/remind', writer, remindLimit, async (req, res) => {
+  res.json(await remind(slugOf(req.params.slug), req.auth!.id, String(req.params.username)));
 });
 
 teamsRouter.patch('/:slug/members/:username', writer, async (req, res) => {

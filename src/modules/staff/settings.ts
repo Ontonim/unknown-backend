@@ -5,7 +5,7 @@ import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
 import { cacheGetOrSet, INBOX_CACHE_KEY } from '../../lib/cache';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
-import { DEFAULT_RULES, feesAt, getEmergency, getRules, saveEmergency, saveRules } from '../../lib/settings';
+import { DEFAULT_RULES, DEFAULT_TEAM_RULES, feesAt, getEmergency, getRules, getTeamRules, saveEmergency, saveRules, saveTeamRules, type TeamRules } from '../../lib/settings';
 import { effectiveStatus } from '../browse/campaign';
 import { RUNNING } from '../invest/dto';
 import { timesOf } from '../invest/service';
@@ -14,6 +14,7 @@ import { iso } from '../vestora/core/format';
 import { actorOf, diff, mailAdmins, offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from './core';
 import { salesStatus } from './sales';
 import { cachedCompaniesBehind, lastLedgerCheck } from './treasury';
+import { commissionTotals } from '../teams/commission';
 
 const HOUR = 3_600_000;
 
@@ -86,6 +87,84 @@ adminSettingsRouter.put('/rules', permit('settings.rules'), stepUp, async (req, 
     await record(tx, req, { action: 'settings.rules', entity: 'RuleSettings', reason, changes: diff(before, rules) });
   });
   res.json(await getRules());
+});
+
+/* ------------------------------- Team rules -------------------------------- */
+// TEAM_FEATURE_PLAN.md §16 "Team rules": shob shongkha admin bodlay, karon AuditLog-e.
+// Cycle-er target, minimum ar reward bhag shuru-te lock hoy, tai bodol shudhu NOTUN cycle theke.
+
+const tiersOf = (value: z.ZodNumber, what: string) =>
+  z
+    .array(z.tuple([whole(1, 100_000), value]), { error: `Send the ${what} as [members, value] pairs.` })
+    .min(1, `Add at least one ${what} step.`)
+    .max(10, `Up to 10 ${what} steps.`)
+    .refine((t) => t.every((x, i) => i === 0 || x[0] > t[i - 1]![0]), `Put the ${what} steps from fewest members to most.`);
+
+const teamRulesBody = z
+  .object({
+    minMembersForCycle: whole(2, 1_000),
+    perMemberTargetCents: whole(100, 100_000_000),
+    minShareRatio: z.number().min(0).max(1),
+    weightFullHours: whole(1, 87_600),
+    progressAlertPercent: whole(1, 99),
+    remindEveryHours: whole(1, 720),
+    activeMinCents: whole(0, 100_000_000),
+    activeDays: whole(1, 365),
+    earlyAccessMin: whole(1, 10_000),
+    earlyAccessHours: z.number().min(0).max(168),
+    feeWaiverMin: whole(1, 10_000),
+    activeRecheckMinutes: whole(1, 1_440),
+    rewardTiers: tiersOf(z.number().min(0).max(0.1), 'reward'),
+    moderatorTiers: tiersOf(whole(0, 50), 'moderator').refine((t) => t[0]![0] === 1, 'The first moderator step starts at 1 member.'),
+    inviteExpiryHours: whole(1, 720),
+    requestExpiryHours: whole(1, 720),
+    commissionEnabled: z.boolean(),
+    recruiterPercent: percent,
+    leaderPercent: percent,
+    milestonesEnabled: z.boolean(),
+    milestones: z
+      .record(z.string().regex(/^[1-9][0-9]{0,4}$/, 'Use a member count as the key.'), whole(0, 10_000_000))
+      .refine((m) => Object.keys(m).length <= 10, 'Up to 10 milestones.'),
+  })
+  .partial()
+  .extend({ reason: reasonField });
+
+/** Ekshathe kono niyom ulto na hoy */
+function checkTeamRules(r: TeamRules) {
+  const fields: Record<string, string> = {};
+  if (r.commissionEnabled && r.recruiterPercent <= 0 && r.leaderPercent <= 0) fields.recruiterPercent = 'Enter a commission percent, or turn commission off.';
+  if (r.milestonesEnabled && !Object.values(r.milestones).some((c) => c > 0)) fields.milestones = 'Enter at least one milestone amount, or turn milestones off.';
+  if (r.rewardTiers[0]![0] > r.minMembersForCycle) fields.rewardTiers = `The first reward step must start at ${r.minMembersForCycle} members or fewer, or a full cycle earns nothing.`;
+  if (Object.keys(fields).length) throw validationError(fields);
+}
+
+const teamRulesDto = async (db?: Parameters<typeof getTeamRules>[0]) => ({
+  rules: await getTeamRules(db),
+  defaults: DEFAULT_TEAM_RULES,
+  appliesTo: 'new_cycles', // cholte thaka cycle-er target, minimum ar reward bhag bodlay na
+});
+
+adminSettingsRouter.get('/team-rules', permit('settings.rules'), async (_req, res) => {
+  res.json(await teamRulesDto());
+});
+
+adminSettingsRouter.put('/team-rules', permit('settings.rules'), stepUp, async (req, res) => {
+  const { reason, ...input } = parse(teamRulesBody, req.body);
+  if (!Object.keys(input).length) throw validationError({}, 'Nothing has changed yet.');
+  await prisma.$transaction(async (tx) => {
+    const before = await getTeamRules(tx);
+    const after = { ...before, ...input } as TeamRules;
+    checkTeamRules(after);
+    const changes = diff(before as unknown as Record<string, unknown>, input as Record<string, unknown>);
+    if (!changes.length) throw validationError({}, 'Nothing has changed yet.');
+    await saveTeamRules(tx, after);
+    await record(tx, req, { action: 'settings.team_rules', entity: 'TeamRules', reason, changes });
+    // Active member-er niyom bodlale porer job-ei shob team abar gone (10 minute-er opekkha na)
+    // Shubidha ba milestone bodlale shob team porer job-e abar gona (milestone: agei paar kora gulo-o)
+    const BENEFIT = ['activeMinCents', 'activeDays', 'earlyAccessMin', 'feeWaiverMin', 'milestonesEnabled', 'milestones'];
+    if (changes.some((c) => BENEFIT.includes(c.field))) await tx.investorTeam.updateMany({ where: { status: 'active' }, data: { activeCheckedAt: null } });
+  });
+  res.json(await teamRulesDto());
 });
 
 /* ---------------------------------- A110 ----------------------------------- */
@@ -211,6 +290,29 @@ adminInboxRouter.post('/company_pause/:productId/seen', permit('dashboard.read')
   res.status(204).end();
 });
 
+/** Overview-er team card: active team, opekkhay reward, ei mashe koto fee maaf ar koto reward gelo */
+async function teamCard() {
+  const month = new Date();
+  month.setUTCDate(1);
+  month.setUTCHours(0, 0, 0, 0);
+  const [activeTeams, runningCycles, pending, paid, waived] = await Promise.all([
+    prisma.investorTeam.count({ where: { status: 'active' } }),
+    prisma.teamCycle.count({ where: { status: 'open', team: { status: 'active' } } }),
+    prisma.teamReward.aggregate({ where: { status: 'pending' }, _sum: { amountCents: true }, _count: true }),
+    prisma.teamReward.aggregate({ where: { status: 'approved', decidedAt: { gte: month } }, _sum: { amountCents: true } }),
+    prisma.cryptoWithdrawal.aggregate({ where: { state: 'completed', feeWaivedCents: { gt: 0n }, requestedAt: { gte: month } }, _sum: { feeWaivedCents: true } }),
+  ]);
+  return {
+    activeTeams,
+    runningCycles,
+    pendingRewards: pending._count,
+    pendingRewardsCents: centsToNumber(pending._sum.amountCents ?? 0n),
+    rewardsPaidThisMonthCents: centsToNumber(paid._sum.amountCents ?? 0n),
+    feesWaivedThisMonthCents: centsToNumber(waived._sum.feeWaivedCents ?? 0n),
+    commissions: await commissionTotals(), // 0025: ei mash-e koto gelo, koto atke
+  };
+}
+
 export async function dashboard() {
   const now = await clockNow();
   // "Aj" Bangladesh-er midnight theke (UTC+6, DST nai): dashboard shob shomoy Bangladesh time-e dekhay
@@ -244,6 +346,7 @@ export async function dashboard() {
     cachedCompaniesBehind(now),
     lastLedgerCheck(),
   ]);
+  const teams = await teamCard();
   const counts = countsOf(items);
   const oldest = items.filter((i) => i.type !== 'company_pause').sort((a, b) => a.since.getTime() - b.since.getTime())[0];
   return {
@@ -270,6 +373,7 @@ export async function dashboard() {
       companiesBehind: behind.length,
       ledgerBalanced: check?.balanced ?? true,
     },
+    teams, // TEAM_FEATURE_PLAN.md §15: overview card (mash-er hishab shudhu report-er jonno)
     liveCampaigns: live.slice(0, 20).map(({ c, status }) => ({
       productId: c.productId,
       name: c.product.name,

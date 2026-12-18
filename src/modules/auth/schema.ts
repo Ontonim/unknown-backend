@@ -40,6 +40,8 @@ export const registerSchema = z
     confirmPassword: required('Type the password again.'),
     mobile: mobileField,
     role: z.enum(['USER', 'COMPANY']).default('USER'),
+    // Team commission (0025): referral link-er ?ref= (je anlo-r username). Bhul ba bondho hole chupchap bad.
+    referralCode: z.string().trim().max(40).optional(),
   })
   .refine((d) => d.password === d.confirmPassword, {
     path: ['confirmPassword'],

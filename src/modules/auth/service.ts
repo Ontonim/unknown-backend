@@ -16,6 +16,7 @@ import { deviceName, endSessions, forgetSession, UNKNOWN_DEVICE } from './sessio
 import { ACT_AS_PREFIX } from './actAs';
 import { AppError, rateLimitedError } from '../../middleware/errors';
 import type { availabilitySchema, loginSchema,loginTwoFactorSchema, otpResendSchema, otpVerifySchema, registerSchema, resetPasswordSchema } from './schema';
+import { referrerForSignup } from '../teams/commission';
 
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_COOLDOWN_SEC = 60;
@@ -166,6 +167,8 @@ export async function register(input: z.infer<typeof registerSchema>) {
       // OTP verify na kora (porittakto) registration gulo muche notun-ta banai
       if (clashes.length) await tx.user.deleteMany({ where: { id: { in: clashes.map((c) => c.id) } } });
 
+      // Team commission (0025): referral link diye asha investor-er "je anlo", ekbar-i lekha
+      const referredById = input.role === 'USER' ? await referrerForSignup(tx, input.referralCode, input.username) : null;
       return tx.user.create({
         data: {
           publicId: await freePublicId(tx),
@@ -174,6 +177,7 @@ export async function register(input: z.infer<typeof registerSchema>) {
           passwordHash,
           role: input.role,
           status: 'PENDING_OTP',
+          ...(referredById ? { referredById, referredAt: new Date() } : {}),
         },
       });
     });
