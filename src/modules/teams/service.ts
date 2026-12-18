@@ -10,7 +10,12 @@ import { iso } from '../vestora/core/format';
 import { apiPublicUrl } from '../vestora/config';
 import { normalizeMobile } from '../auth/schema';
 import { notify, type NotificationType } from '../notifications/service';
-import { canManage, canRemove, JOIN_TTL_MS, moderatorLimit, moderatorsToDemote, pickSuccessor, visibleMembers } from './rules';
+import { canManage, canRemove, moderatorLimit, moderatorsToDemote, pickSuccessor, visibleMembers } from './rules';
+import { getTeamRules } from '../../lib/settings';
+import { boardRows, closeCycles, memberJoined, memberLeft } from './cycles';
+import { benefitsOf } from './benefits';
+import { teamFeatures } from './recruit';
+import { noteReferrer, tellReferrals } from './commission';
 
 export type Tx = Prisma.TransactionClient;
 type Db = Tx | typeof prisma;
@@ -47,12 +52,12 @@ export async function lockTeam(tx: Tx, where: { slug: string } | { id: string })
  */
 const lockInvestor = (tx: Tx, userId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`team-investor:${userId}`}))`;
 
-async function roleIn(db: Db, teamId: string, userId: string): Promise<TeamRole | null> {
+export async function roleIn(db: Db, teamId: string, userId: string): Promise<TeamRole | null> {
   const m = await db.teamMember.findUnique({ where: { userId } });
   return m && m.teamId === teamId ? m.role : null;
 }
 
-async function mustManage(tx: Tx, teamId: string, userId: string) {
+export async function mustManage(tx: Tx, teamId: string, userId: string) {
   const role = await roleIn(tx, teamId, userId);
   if (!canManage(role)) throw forbidden('Only the team leader or a moderator can do this.');
   return role!;
@@ -87,7 +92,7 @@ export async function refreshTeam(teamId: string, extra: string[] = []) {
 }
 
 /** Lock kora team-e jog kore; baki shob invite/request batil */
-async function addMember(tx: Tx, team: InvestorTeam, userId: string, actorId: string) {
+async function addMember(tx: Tx, team: InvestorTeam, userId: string, actorId: string, recruiterId: string | null) {
   await mustBeReady(tx, userId);
   try {
     await tx.teamMember.create({ data: { userId, teamId: team.id } });
@@ -98,6 +103,9 @@ async function addMember(tx: Tx, team: InvestorTeam, userId: string, actorId: st
   await tx.investorTeam.update({ where: { id: team.id }, data: { memberCount: { increment: 1 } } });
   await cancelOpen(tx, userId);
   await event(tx, team.id, 'joined', userId, actorId);
+  await memberJoined(tx, team, userId); // cycle: majhe join, ba 5 jon hole prothom cycle
+  await noteReferrer(tx, team.id, userId, recruiterId); // commission: age keu na anle, invite/approve kora leader-moderator
+  await tellReferrals(tx, team, userId); // je anlo team bodlale tar ana manush-ra shudhu jane
 }
 
 const cancelOpen = (tx: Tx, userId: string) =>
@@ -107,7 +115,7 @@ const cancelOpen = (tx: Tx, userId: string) =>
 export async function trimModerators(tx: Tx, team: InvestorTeam) {
   const members = await tx.teamMember.findMany({ where: { teamId: team.id } });
   const leader = members.find((m) => m.role === 'leader');
-  for (const m of moderatorsToDemote(members)) {
+  for (const m of moderatorsToDemote(members, (await getTeamRules(tx)).moderatorTiers)) {
     await tx.teamMember.update({ where: { userId: m.userId }, data: { role: 'member', promotedAt: null } });
     await event(tx, team.id, 'role_changed', m.userId, null, { role: 'member', why: 'team_smaller' });
     const body = 'The team is smaller now, so it can have fewer moderators.';
@@ -119,6 +127,7 @@ export async function trimModerators(tx: Tx, team: InvestorTeam) {
 export async function dropMember(tx: Tx, team: InvestorTeam, userId: string) {
   await tx.teamMember.delete({ where: { userId } });
   await tx.investorTeam.update({ where: { id: team.id }, data: { memberCount: { decrement: 1 } } });
+  await memberLeft(tx, team, userId); // cycle theke obodan ar minimum bad
 }
 
 export async function closeTeam(tx: Tx, team: InvestorTeam, actorId: string | null) {
@@ -126,6 +135,7 @@ export async function closeTeam(tx: Tx, team: InvestorTeam, actorId: string | nu
   await tx.teamMember.deleteMany({ where: { teamId: team.id } });
   await tx.teamJoinRequest.updateMany({ where: { teamId: team.id, status: 'pending' }, data: { status: 'cancelled', decidedAt: new Date() } });
   await tx.investorTeam.update({ where: { id: team.id }, data: { status: 'closed', closedAt: new Date(), memberCount: 0 } });
+  await closeCycles(tx, team.id);
   await event(tx, team.id, 'closed', null, actorId);
   for (const m of members) {
     if (m.userId === actorId) continue;
@@ -173,10 +183,11 @@ const joinDto = async (r: { id: string; kind: TeamJoinKind; expiresAt: Date; cre
 export async function teamView(slug: string, userId: string) {
   const team = await prisma.investorTeam.findUnique({ where: { slug } });
   if (!team || team.status === 'closed') throw noTeam();
-  const [rows, mine, pending] = await Promise.all([
+  const [rows, mine, pending, [board]] = await Promise.all([
     prisma.teamMember.findMany({ where: { teamId: team.id }, include: { user: { select: { username: true } } }, orderBy: [{ role: 'asc' }, { joinedAt: 'asc' }] }),
     prisma.teamMember.findUnique({ where: { userId }, select: { teamId: true } }),
     prisma.teamJoinRequest.findMany({ where: { teamId: team.id, userId, ...live() } }),
+    boardRows(prisma, { teamId: team.id }),
   ]);
   const role = rows.find((m) => m.userId === userId)?.role ?? null;
   const shown = visibleMembers(rows, { userId, role }, team.memberVisibility);
@@ -187,8 +198,13 @@ export async function teamView(slug: string, userId: string) {
   return {
     ...(await teamCard(prisma, team)),
     memberVisibility: team.memberVisibility,
+    hideOnBoard: team.hideOnBoard,
+    cyclesCompleted: team.cyclesCompleted,
+    rank: board ? Number(board.rank) : null,
+    benefits: await benefitsOf(team), // public page-o "shubidha" dekhay
+    features: teamFeatures(await getTeamRules()), // bondho thakle app oi tab dekhay na
     createdAt: iso(team.createdAt),
-    moderatorLimit: moderatorLimit(team.memberCount),
+    moderatorLimit: moderatorLimit(team.memberCount, (await getTeamRules()).moderatorTiers),
     myRole: role,
     inAnotherTeam: !!mine && mine.teamId !== team.id,
     invite: open('invite'),
@@ -238,6 +254,7 @@ export async function createTeam(userId: string, input: { name: string; slug: st
       await tx.teamMember.create({ data: { userId, teamId: team.id, role: 'leader' } });
       await cancelOpen(tx, userId);
       await event(tx, team.id, 'created', userId, userId);
+      await tellReferrals(tx, team, userId); // notun team khulle-o tar ana manush-ra jane
     }, TX);
   } catch (e) {
     if (!isUnique(e)) throw e;
@@ -246,7 +263,7 @@ export async function createTeam(userId: string, input: { name: string; slug: st
   return teamView(input.slug, userId);
 }
 
-export type TeamPatch = { name?: string; slug?: string; description?: string; memberVisibility?: TeamVisibility };
+export type TeamPatch = { name?: string; slug?: string; description?: string; memberVisibility?: TeamVisibility; hideOnBoard?: boolean };
 
 export async function updateTeam(slug: string, userId: string, patch: TeamPatch) {
   try {
@@ -323,8 +340,9 @@ export async function inviteIn(tx: Tx, team: InvestorTeam, actorId: string, user
   if (asked) throw new ApiError(409, 'already_requested', 'This investor has already asked to join. Approve their request.');
   const open = await tx.teamJoinRequest.findFirst({ where: { teamId: team.id, userId: u.id, kind: 'invite', ...live() } });
   if (open) throw new ApiError(409, 'already_invited', 'This investor already has your invite.');
-  await tx.teamJoinRequest.create({ data: { teamId: team.id, userId: u.id, kind: 'invite', createdById: actorId, expiresAt: new Date(Date.now() + JOIN_TTL_MS) } });
-  await tell(tx, u.id, 'team_invite', `${team.name} invited you`, 'Open the team to accept or decline. The invite lasts 24 hours.', team.slug);
+  const hours = (await getTeamRules(tx)).inviteExpiryHours;
+  await tx.teamJoinRequest.create({ data: { teamId: team.id, userId: u.id, kind: 'invite', createdById: actorId, expiresAt: new Date(Date.now() + hours * 3_600_000) } });
+  await tell(tx, u.id, 'team_invite', `${team.name} invited you`, `Open the team to accept or decline. The invite lasts ${hours} hours.`, team.slug);
   return u;
 }
 
@@ -351,14 +369,15 @@ export async function requestToJoin(slug: string, userId: string) {
     const invited = open.find((r) => r.kind === 'invite');
     if (invited) {
       await tx.teamJoinRequest.update({ where: { id: invited.id }, data: { status: 'approved', decidedById: userId, decidedAt: new Date() } });
-      await addMember(tx, team, userId, userId);
+      await addMember(tx, team, userId, userId, invited.createdById);
       return team.id;
     }
     if (open.length) throw new ApiError(409, 'already_requested', 'You have already asked to join this team.');
-    await tx.teamJoinRequest.create({ data: { teamId: team.id, userId, kind: 'request', createdById: userId, expiresAt: new Date(Date.now() + JOIN_TTL_MS) } });
+    const hours = (await getTeamRules(tx)).requestExpiryHours;
+    await tx.teamJoinRequest.create({ data: { teamId: team.id, userId, kind: 'request', createdById: userId, expiresAt: new Date(Date.now() + hours * 3_600_000) } });
     const me = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { username: true } });
     const managers = await tx.teamMember.findMany({ where: { teamId: team.id, role: { in: ['leader', 'moderator'] } }, select: { userId: true } });
-    for (const m of managers) await tell(tx, m.userId, 'team_join_request', `@${me.username} wants to join`, `They asked to join ${team.name}. Answer within 24 hours.`, team.slug);
+    for (const m of managers) await tell(tx, m.userId, 'team_join_request', `@${me.username} wants to join`, `They asked to join ${team.name}. Answer within ${hours} hours.`, team.slug);
     return team.id;
   }, TX);
   await refreshTeam(teamId, [userId]);
@@ -376,7 +395,9 @@ export async function decideIn(tx: Tx, team: InvestorTeam, req: { id: string; us
   if (claimed.count !== 1) throw gone();
   if (joins) {
     if (answer === 'accept' && (await tx.teamMember.findUnique({ where: { userId: req.userId } }))) throw alreadyInTeam();
-    await addMember(tx, team, req.userId, actorId);
+    // Invite: je pathiyeche; request: je approve korlo
+    const sentBy = answer === 'accept' ? (await tx.teamJoinRequest.findUnique({ where: { id: req.id }, select: { createdById: true } }))?.createdById ?? null : actorId;
+    await addMember(tx, team, req.userId, actorId, sentBy);
   }
   if (answer === 'approve') await tell(tx, req.userId, 'team_request_approved', `You joined ${team.name}`, 'Your request to join was approved.', team.slug);
   if (answer === 'reject') await tell(tx, req.userId, 'team_request_rejected', `${team.name} declined your request`, 'You can ask another team, or try again later.', team.slug);
@@ -408,7 +429,7 @@ export async function answerJoin(id: string, userId: string, answer: JoinAnswer)
 
 /* ------------------------------ member, role ------------------------------ */
 
-async function memberByName(tx: Tx, teamId: string, username: string) {
+export async function memberByName(tx: Tx, teamId: string, username: string) {
   const m = await tx.teamMember.findFirst({ where: { teamId, user: { username: username.toLowerCase() } } });
   if (!m) throw notFoundError('That investor is not in this team.');
   return m;
@@ -440,7 +461,7 @@ export async function setModerator(slug: string, userId: string, username: strin
     const role: TeamRole = on ? 'moderator' : 'member';
     if (target.role === role) return team.id;
     if (on) {
-      const limit = moderatorLimit(team.memberCount);
+      const limit = moderatorLimit(team.memberCount, (await getTeamRules(tx)).moderatorTiers);
       const now = await tx.teamMember.count({ where: { teamId: team.id, role: 'moderator' } });
       if (now >= limit) throw new ApiError(409, 'moderator_limit', `A team of ${team.memberCount} can have ${limit} moderator${limit > 1 ? 's' : ''}.`);
     }

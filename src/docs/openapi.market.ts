@@ -2,6 +2,7 @@
  * Investor browse (doc 04), wallet (05), invest (06) ar portfolio (07) API, shathe choto admin route. openapi.ts eta merge kore.
  * Field-er shesh kotha website repo-r docs/backend-docs; ekhane "Test Request" korar moto choto reference.
  */import { staffGroups, staffTags } from './openapi.staff';
+import { teamGroups, teamTags } from './openapi.teams';
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete';
 type Param = [name: string, where: 'path' | 'query' | 'header', example?: string];
@@ -131,6 +132,7 @@ const demo: Row[] = [
 
 export const marketTags = [
   ...staffTags,
+  ...teamTags,
   { name: BROWSE, description: 'Endpoint 24-33 (company, product, watchlist, Home)' },
   { name: WALLET, description: 'Endpoint 34-43. USDT / USDC, taka USD cents' },
   { name: ADMIN, description: 'A87-A95 (admin docs draft). ADMIN role' },
@@ -141,7 +143,7 @@ export const marketTags = [
 ];
 
 export const marketPaths: Record<string, Record<string, unknown>> = {};
-for (const [tag, rows] of [[BROWSE, browse], [WALLET, wallet], [ADMIN, admin], [INVEST, invest], [PAYOUT, payoutAdmin], [ACCOUNT, account], [DEMO, demo], ...staffGroups] as const) {
+for (const [tag, rows] of [[BROWSE, browse], [WALLET, wallet], [ADMIN, admin], [INVEST, invest], [PAYOUT, payoutAdmin], [ACCOUNT, account], [DEMO, demo], ...staffGroups, ...teamGroups] as const) {
   for (const [method, path, summary, errors, extra = {}] of rows) {
     (marketPaths[path] ??= {})[method] = {
       tags: [tag],

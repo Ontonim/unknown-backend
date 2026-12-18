@@ -32,7 +32,7 @@ const wallet = investorWalletRouter;
 
 const TYPES = [
   'deposit', 'withdrawal', 'invest', 'invest_cancel', 'payout',
-  'transaction_fee', 'withdrawal_fee', 'network_fee', 'adjustment', 'payout_adjustment',
+  'transaction_fee', 'withdrawal_fee', 'network_fee', 'adjustment', 'payout_adjustment', 'team_reward', 'team_commission',
 ] as const;
 const historyQuery = cursorPageQuery.extend({
   type: z.preprocess((v) => (v === '' ? undefined : v), z.enum(TYPES, { error: 'Unknown type.' }).optional()),

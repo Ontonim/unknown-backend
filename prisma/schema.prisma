@@ -48,6 +48,9 @@ model User {
   mobileVerifiedAt DateTime?
   lastLoginAt      DateTime?
   email            String?       @unique // admin boshay (A69)
+  /// 0025 (team commission): je anlo. Ekbar-i lekha hoy (sign-up-er referral link ba prothom team invite / approve), pore bodlay na
+  referredById     String?
+  referredAt       DateTime?
   country          String?
   lastSeenAt       DateTime?
   closedAt         DateTime?
@@ -80,6 +83,12 @@ model User {
   notificationSettings NotificationSettings?
   teamMember           TeamMember?
   teamJoinRequests     TeamJoinRequest[]
+  teamCycleMembers     TeamCycleMember[]
+  teamRewardShares     TeamRewardShare[]
+  referredBy           User?                 @relation("Referrals", fields: [referredById], references: [id], onDelete: SetNull)
+  referrals            User[]                @relation("Referrals")
+  commissionsEarned    TeamCommission[]      @relation("CommissionEarner")
+  commissionsFrom      TeamCommission[]      @relation("CommissionSource")
 
   // admin user list: cursor pagination + filter
   @@index([createdAt(sort: Desc), id(sort: Desc)])
@@ -148,6 +157,7 @@ model NotificationSettings {
   wallet         Boolean  @default(true)
   watchlist      Boolean  @default(true)
   companyUpdates Boolean  @default(true)
+  teams          Boolean  @default(true) // 0024: team-er chhoto khobor (progress, rank, shubidha, early access)
   updatedAt      DateTime @default(now()) @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -570,6 +580,8 @@ enum WalletTxType {
   network_fee
   adjustment
   payout_adjustment
+  team_reward // 0023: cycle puron-er reward, admin approve-er por
+  team_commission // 0025: je anlo ba team leader, member-er labh theke (reserve theke)
 }
 
 enum WalletTxStatus {
@@ -689,6 +701,7 @@ model WithdrawalQuote {
   amountCents     BigInt
   profitPartCents BigInt
   feeCents        BigInt
+  feeWaivedCents  BigInt    @default(0) // 0022: team benefit (10+ active member)
   networkFeeCents BigInt
   expiresAt       DateTime
   usedAt          DateTime?
@@ -711,6 +724,7 @@ model CryptoWithdrawal {
   amountCents     BigInt
   profitPartCents BigInt
   feeCents        BigInt
+  feeWaivedCents  BigInt          @default(0) // 0022: team benefit, ledger-e memoCents
   networkFeeCents BigInt
   reference       String
   codeHash        String?
@@ -805,11 +819,17 @@ model ListedInvestment {
   slotHours           Int? // high_risk round slot
   returnPercent       Float? // low_risk: nishchit %, high_risk: gopon slot fol (maturity-r age investor dekhe na)
   resultReason        String? // high_risk: lav/loss-er karon, invest-er muhurte lock; payout-er por investor dekhe
+  // Investor team (0021): invest-er shomoy je team-e chhilo, ar lock shomoy diye gona obodan
+  teamId              String?
+  teamCreditCents     BigInt? // amount x (lock ghonta / 720), shorbochcho amount
+  teamCountedAt       DateTime? // cancel shomoy par hole job cycle-e jog kore; null = ekhono gona hoy ni
+  teamCycleId         String? // kon cycle-e gona holo (null = tokhon cholte thaka cycle chhilo na)
 
-  user     User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
-  product  ListedProduct           @relation(fields: [productId], references: [id], onDelete: Restrict)
-  campaign Campaign                @relation(fields: [campaignId], references: [id], onDelete: Restrict)
-  events   ListedInvestmentEvent[]
+  user        User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  product     ListedProduct           @relation(fields: [productId], references: [id], onDelete: Restrict)
+  campaign    Campaign                @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  events      ListedInvestmentEvent[]
+  commissions TeamCommission[]
 
   @@index([userId, status, maturesAt, id])
   @@index([userId, status, paidOutAt(sort: Desc), id(sort: Desc)])
@@ -2144,24 +2164,38 @@ model InvestorTeam {
   status           TeamStatus     @default(active)
   memberVisibility TeamVisibility @default(members)
   memberCount      Int            @default(1) // team row lock kore bodlay
+  hideOnBoard      Boolean        @default(false) // leaderboard-e "Hidden team" (0021)
+  cyclesCompleted  Int            @default(0) // leaderboard (0021)
+  activeMembers    Int            @default(0) // 0022: KYC, account chalu, gato 30 dine $50+ invest
+  benefitLevel     Int            @default(0) // 0022: 0 nai, 1 early access (5+), 2 fee maaf-o (10+)
+  activeCheckedAt  DateTime? // 0022: shesh kobe gona holo
+  activePeak       Int            @default(0) // 0024: shobcheye beshi active member (milestone ekbar-i)
   createdAt        DateTime       @default(now())
   closedAt         DateTime?
 
-  members  TeamMember[]
-  requests TeamJoinRequest[]
-  events   TeamEvent[]
+  members     TeamMember[]
+  requests    TeamJoinRequest[]
+  events      TeamEvent[]
+  cycles      TeamCycle[]
+  rewards     TeamReward[]
+  commissions TeamCommission[]
 
   @@index([status, createdAt])
+  @@index([status, cyclesCompleted(sort: Desc)])
   @@map("investor_teams")
 }
 
 /// userId primary key: ek investor ek shomoye ekta-i team-e. Migration-e aro: ek team-e ek leader
 model TeamMember {
-  userId     String    @id
-  teamId     String
-  role       TeamRole  @default(member)
-  joinedAt   DateTime  @default(now())
-  promotedAt DateTime? // moderator howar shomoy
+  userId         String    @id
+  teamId         String
+  role           TeamRole  @default(member)
+  joinedAt       DateTime  @default(now())
+  promotedAt     DateTime? // moderator howar shomoy
+  /// 0024: purono (ekkalin recruit reward). 0025 theke "je anlo" User.referredById-e; eta ar lekha hoy na
+  recruitedById  String?
+  /// 0024: purono, ar lekha hoy na
+  recruitCycleId String?
 
   user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   team InvestorTeam @relation(fields: [teamId], references: [id], onDelete: Restrict)
@@ -2205,4 +2239,162 @@ model TeamEvent {
 
   @@index([teamId, at(sort: Desc)])
   @@map("team_events")
+}
+
+/**
+ * =====================================================================
+ * Investor team cycle (0021). Plan: TEAM_FEATURE_PLAN.md, dhap 2. Reward (dhap 4) ekhono nai.
+ * =====================================================================
+ */
+
+/// open: cholche (5 joner kom hole theme thake), completed: target ar shobar minimum puron, closed: team bondho
+enum TeamCycleStatus {
+  open
+  completed
+  closed
+}
+
+/// Migration-e aro: UNIQUE (teamId) WHERE status = 'open', ek team-e ek shathe ekta-i cholte thaka cycle
+model TeamCycle {
+  id              String          @id @default(uuid())
+  teamId          String
+  number          Int // 1, 2, 3 ...
+  status          TeamCycleStatus @default(open)
+  memberCount     Int // shuru-r shomoyer cycle member
+  targetCents     BigInt // memberCount x perMemberTargetCents
+  minimumCents    BigInt // perMemberTargetCents x minShareRatio
+  totalCents      BigInt          @default(0) // ekhon team-e thaka member-der gona obodan
+  startedAt       DateTime        @default(now())
+  completedAt     DateTime?
+  progressAlertAt DateTime? // "target 80%-e" ekbar
+  rewardRate      Float? // 0024: shuru-r shomoyer reward bhag (niyom bodlale cholte thaka cycle bodlay na)
+  behindAlertAt   DateTime? // "target puron, kintu X jon pichhiye" ekbar
+
+  team    InvestorTeam      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  members TeamCycleMember[]
+  reward  TeamReward?
+
+  @@unique([teamId, number])
+  @@index([teamId, status])
+  @@map("team_cycles")
+}
+
+/// required: shuru theke chhilo, tai minimum lagbe. Majhe join korle lagbe na. leftAt: chhere gele obodan bad.
+model TeamCycleMember {
+  cycleId          String
+  userId           String
+  required         Boolean
+  contributedCents BigInt    @default(0)
+  joinedAt         DateTime  @default(now())
+  leftAt           DateTime?
+  remindedAt       DateTime? // Remind din-e ekbar
+
+  cycle TeamCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  user  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([cycleId, userId])
+  @@index([userId])
+  @@map("team_cycle_members")
+}
+
+/**
+ * --------------------------- team reward (0023) ---------------------------
+ */
+
+enum TeamRewardKind {
+  cycle
+  recruit // dhap 5 (default-e bondho)
+  milestone // dhap 5 (default-e bondho)
+}
+
+enum TeamRewardStatus {
+  pending // admin-er approve-er opekkhay
+  approved // shobar wallet-e geche
+  rejected
+}
+
+/// Cycle puron holei toiri (ek cycle-e ekta), admin approve korle protyeker bhag wallet-e (TEAM_FEATURE_PLAN.md §8)
+model TeamReward {
+  id           String           @id @default(uuid())
+  teamId       String
+  kind         TeamRewardKind
+  cycleId      String?          @unique
+  forUserId    String? // recruit: kon notun member-er jonno (jibone ekbar)
+  milestone    Int? // 0024: 10 / 25 / 50 active member (team-e ekbar)
+  amountCents  BigInt
+  ratePercent  Float? // cycle: target-er koto % (1, 1.25, 1.5, 2)
+  status       TeamRewardStatus @default(pending)
+  decidedById  String?
+  decidedAt    DateTime?
+  rejectReason String?
+  createdAt    DateTime         @default(now())
+
+  team   InvestorTeam      @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  cycle  TeamCycle?        @relation(fields: [cycleId], references: [id], onDelete: SetNull)
+  shares TeamRewardShare[]
+
+  @@index([status, createdAt])
+  @@index([teamId, createdAt(sort: Desc)])
+  @@map("team_rewards")
+}
+
+/// Protyeker bhag: reward x (tar obodan / team-er mot obodan), cent-e niche; baki cent shobcheye beshi obodan-wala
+model TeamRewardShare {
+  rewardId            String
+  userId              String
+  amountCents         BigInt
+  sharePercent        Float
+  contributedCents    BigInt
+  walletTransactionId String? // approve-er por
+  paidAt              DateTime?
+
+  reward TeamReward @relation(fields: [rewardId], references: [id], onDelete: Cascade)
+  user   User       @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@id([rewardId, userId])
+  @@index([userId])
+  @@map("team_reward_shares")
+}
+
+/// 0025 (TEAM_COMMISSION_PLAN.md): je anlo (recruiter) ba team leader, member-er protita labh theke, shara jibon.
+/// Taka reserve fund theke; member-er labh theke kichu kata hoy na. due -> paid (job), reserve kom hole held -> admin chharay.
+enum TeamCommissionKind {
+  recruiter
+  leader
+}
+
+enum TeamCommissionStatus {
+  due
+  paid
+  held
+}
+
+model TeamCommission {
+  id                  String               @id @default(uuid())
+  kind                TeamCommissionKind
+  userId              String // je pabe
+  fromUserId          String // jar labh
+  investmentId        String
+  teamId              String? // leader: tokhon member je team-e
+  percent             Float
+  profitCents         BigInt // fee kata-r ager labh
+  amountCents         BigInt
+  status              TeamCommissionStatus @default(due)
+  walletTransactionId String?
+  paidAt              DateTime?
+  heldAt              DateTime?
+  releasedById        String?
+  notifiedAt          DateTime? // dine ekbar jog kore notification
+  createdAt           DateTime             @default(now())
+
+  user       User             @relation("CommissionEarner", fields: [userId], references: [id], onDelete: Restrict)
+  fromUser   User             @relation("CommissionSource", fields: [fromUserId], references: [id], onDelete: Restrict)
+  investment ListedInvestment @relation(fields: [investmentId], references: [id], onDelete: Restrict)
+  team       InvestorTeam?    @relation(fields: [teamId], references: [id], onDelete: SetNull)
+
+  @@unique([investmentId, kind])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([fromUserId])
+  @@index([status, createdAt])
+  @@map("team_commissions")
 }
