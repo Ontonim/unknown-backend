@@ -30,6 +30,9 @@ export type LedgerType =
   | 'withdrawal_sent'
   | 'withdrawal_release'
   | 'withdrawal_fee'
+  | 'withdrawal_fee_waived' // 0022: team benefit, amount 0, memoCents = maaf
+  | 'team_reward' // 0023: reserve_fund -> investor_available, admin approve-er por
+  | 'team_commission' // 0025: reserve_fund -> investor_available, je anlo ba leader
   | 'network_fee'
   | 'adjustment'
   // Funding round (admin docs 09, "Round money")

@@ -36,7 +36,47 @@ const write = (db: Db, key: string, value: unknown) => {
   return db.appSetting.upsert({ where: { key }, create: { key, value: json }, update: { value: json } });
 };
 
+/**
+ * Investor team cycle-er niyom (TEAM_FEATURE_PLAN.md §6, §7, §11). `app_settings.team_rules`-e JSON.
+ * Admin bodlay Settings -> Team rules (PUT /api/admin/settings/team-rules); row na thakle ei default.
+ * Notun cycle shuru-r shomoy target, minimum ar reward bhag lock hoy, tai bodlale shudhu porer cycle theke khate.
+ */
+export const DEFAULT_TEAM_RULES = {
+  minMembersForCycle: 5,
+  perMemberTargetCents: 100_000, // $1,000
+  minShareRatio: 0.5, // shoman bhager 50%
+  weightFullHours: 720, // 30 din lock = puro obodan
+  progressAlertPercent: 80,
+  remindEveryHours: 24,
+  // Shubidha (§10): "active member" = KYC, account chalu, gato activeDays-e activeMinCents invest
+  activeMinCents: 5_000, // $50
+  activeDays: 30,
+  earlyAccessMin: 5,
+  earlyAccessHours: 4,
+  feeWaiverMin: 10,
+  activeRecheckMinutes: 10, // 30 diner janala shore, tai job abar gone
+  // Dhap 4 (§8.2): [cycle member, target-er bhag]. 5-9 jon 1%, 10-24 1.25%, 25-49 1.5%, 50+ 2%
+  rewardTiers: [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02]] as [number, number][],
+  // Dhap 1 (§4): [member, moderator]. 25 porjonto 1, 26+ 2, 50+ 3
+  moderatorTiers: [[1, 1], [26, 2], [50, 3]] as [number, number][],
+  inviteExpiryHours: 24,
+  requestExpiryHours: 24,
+  // TEAM_COMMISSION_PLAN.md: default-e BONDHO. Chalu korle shudhu tarpor asha manush-er "je anlo" lekha hoy.
+  // Member-er protita labh (fee-r age) theke, reserve fund theke: je anlo recruiterPercent, leader leaderPercent
+  commissionEnabled: false,
+  recruiterPercent: 5,
+  leaderPercent: 2,
+  milestonesEnabled: false,
+  milestones: { '10': 0, '25': 0, '50': 0 } as Record<string, number>, // prothombar X active member: leader-er bonus (cent)
+};
+export type TeamRules = typeof DEFAULT_TEAM_RULES;
+
 export const getRules = (db: Db = prisma) => read<Rules>(db, 'rules', DEFAULT_RULES);
+/** Shudhu jana field: purono (bad deya) field, jemon recruitCents, fele dey */
+const knownTeamRules = (r: TeamRules): TeamRules =>
+  Object.fromEntries(Object.keys(DEFAULT_TEAM_RULES).map((k) => [k, r[k as keyof TeamRules]])) as TeamRules;
+export const getTeamRules = async (db: Db = prisma) => knownTeamRules(await read<TeamRules>(db, 'team_rules', DEFAULT_TEAM_RULES));
+export const saveTeamRules = (db: Db, rules: TeamRules) => write(db, 'team_rules', knownTeamRules(rules));
 export const saveRules = (db: Db, rules: Rules) => write(db, 'rules', rules);
 export const getEmergency = (db: Db = prisma) => read<Emergency>(db, 'emergency', DEFAULT_EMERGENCY);
 export const saveEmergency = (db: Db, state: Emergency) => write(db, 'emergency', state);

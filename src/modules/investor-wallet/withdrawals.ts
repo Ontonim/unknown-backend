@@ -24,6 +24,7 @@ import { usd } from './chain';
 import type { CryptoProvider, SendResult } from './provider';
 import { ApiError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
+import { feeWaiverFor } from '../teams/benefits';
 import {
   adjustWallet,
   assertCodeAllowance,
@@ -65,7 +66,10 @@ async function price(db: Tx, userId: string, amountCents: bigint, addressId: str
   }
   const wallet = await db.investorWallet.findUnique({ where: { userId } });
   const profitPart = wallet && wallet.unwithdrawnProfitCents < amountCents ? wallet.unwithdrawnProfitCents : wallet ? amountCents : 0n;
-  const feeCents = percentOfCents(profitPart, (await feesAt(await clockNow(), db)).withdrawalFeePercent);
+  const fullFeeCents = percentOfCents(profitPart, (await feesAt(await clockNow(), db)).withdrawalFeePercent);
+  // Team benefit (dhap 3): 10+ active member-er team-e profit ongsher fee maaf; network fee thake
+  const feeWaivedCents = fullFeeCents > 0n && (await feeWaiverFor(db, userId)) ? fullFeeCents : 0n;
+  const feeCents = fullFeeCents - feeWaivedCents;
   const networkFeeCents = setting.networkFeeCents;
   const minimum = (cents: bigint) => {
     const message = `The smallest withdrawal is ${usd(cents)}`;
@@ -74,7 +78,7 @@ async function price(db: Tx, userId: string, amountCents: bigint, addressId: str
   if (amountCents < setting.minWithdrawalCents) throw minimum(setting.minWithdrawalCents);
   if (amountCents <= feeCents + networkFeeCents) throw minimum(feeCents + networkFeeCents + 1n);
   if (!wallet || amountCents > wallet.availableCents) throw insufficientFunds();
-  return { address, profitPartCents: profitPart, feeCents, networkFeeCents, receiveCents: amountCents - feeCents - networkFeeCents };
+  return { address, profitPartCents: profitPart, feeCents, feeWaivedCents, networkFeeCents, receiveCents: amountCents - feeCents - networkFeeCents };
 }
 
 export async function quoteWithdrawal(userId: string, amountCents: bigint, addressId: string) {
@@ -87,6 +91,7 @@ export async function quoteWithdrawal(userId: string, amountCents: bigint, addre
       amountCents,
       profitPartCents: p.profitPartCents,
       feeCents: p.feeCents,
+      feeWaivedCents: p.feeWaivedCents,
       networkFeeCents: p.networkFeeCents,
       expiresAt: new Date(Date.now() + QUOTE_TTL_MS),
     },
@@ -97,6 +102,9 @@ export async function quoteWithdrawal(userId: string, amountCents: bigint, addre
     amountCents: centsToNumber(amountCents),
     profitPartCents: centsToNumber(p.profitPartCents),
     feeCents: centsToNumber(p.feeCents),
+    // "Team benefit: fee waived" line
+    feeWaivedCents: centsToNumber(p.feeWaivedCents),
+    feeWaiver: p.feeWaivedCents > 0n ? 'team' : null,
     networkFeeCents: centsToNumber(p.networkFeeCents),
     receiveCents: centsToNumber(p.receiveCents),
     asset: p.address.asset,
@@ -121,7 +129,7 @@ export async function requestWithdrawal(req: Request, input: { amountCents: bigi
     if (used.count !== 1) throw quoteExpired();
     // Quote-er por kichu bodlale (balance, fee, profit, address, pause) notun quote
     const now = await price(tx, userId, input.amountCents, input.addressId);
-    if (now.feeCents !== quote.feeCents || now.networkFeeCents !== quote.networkFeeCents || now.profitPartCents !== quote.profitPartCents) {
+    if (now.feeCents !== quote.feeCents || now.feeWaivedCents !== quote.feeWaivedCents || now.networkFeeCents !== quote.networkFeeCents || now.profitPartCents !== quote.profitPartCents) {
       throw quoteExpired();
     }
 
@@ -149,6 +157,7 @@ export async function requestWithdrawal(req: Request, input: { amountCents: bigi
         amountCents: input.amountCents,
         profitPartCents: quote.profitPartCents,
         feeCents: quote.feeCents,
+        feeWaivedCents: quote.feeWaivedCents,
         networkFeeCents: quote.networkFeeCents,
         reference: newReference('WD'),
         codeHash,
@@ -266,6 +275,8 @@ export async function finishWithdrawal(
     await post(tx, { userId: w.userId, reference: w.reference }, [
       { type: 'withdrawal_sent', from: PENDING, to: OUTSIDE, amountCents: w.amountCents - fees },
       { type: 'withdrawal_fee', from: PENDING, to: REVENUE, amountCents: w.feeCents },
+      // Team benefit: taka nare na, koto maaf holo shudhu memo
+      { type: 'withdrawal_fee_waived', from: PENDING, to: REVENUE, amountCents: 0n, memoCents: w.feeWaivedCents },
       { type: 'network_fee', from: PENDING, to: REVENUE, amountCents: w.networkFeeCents },
       { type: 'network_fee', from: REVENUE, to: OUTSIDE, amountCents: w.networkFeeCents },
     ]);

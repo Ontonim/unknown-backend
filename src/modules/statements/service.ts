@@ -120,6 +120,10 @@ export async function buildStatement(userId: string, p: Period): Promise<Buffer>
         return `Transaction fee${product}`;
       case 'payout_adjustment':
         return `Payout correction${product}`;
+      case 'team_reward':
+        return 'Team reward';
+      case 'team_commission':
+        return 'Team commission';
       default:
         return 'Balance adjustment';
     }

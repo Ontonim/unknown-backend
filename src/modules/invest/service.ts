@@ -20,6 +20,8 @@ import { ApiError, notFoundError, validationError } from '../vestora/core/errors
 import { RUNNING, type ProductView } from './dto';
 import { AVAILABLE, poolAccount, post } from './ledger';
 import { isRoundInvestment, isRoundProduct, ROUND_CANCEL_MINUTES, roundTermsAt } from './round';
+import { stampFor, uncountInvestment } from '../teams/cycles';
+import { earlyAccessFor } from '../teams/benefits';
 
 export const LOCK_DAYS: Record<Plan, number[]> = { high_risk: [1], low_risk: [7, 15] };
 /** Plan onujayi wallet-er kon ongshe taka thake */
@@ -106,13 +108,17 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
   const { now, round, ...data } = n;
   const { transactionFeePercent } = await feesAt(now, tx);
   const { cancelWindowMinutes } = await getRules(tx);
+  const maturesAt = round ? round.maturesAt : new Date(now.getTime() + n.lockDays * DAY_MS);
+  // Investor team (0021): tokhon je team-e, ar lock shomoy diye gona obodan. Job pore cycle-e jog kore.
+  const team = await stampFor(tx, n.userId, n.amountCents, maturesAt.getTime() - now.getTime());
   const investment = await tx.listedInvestment.create({
     data: {
       ...data,
+      ...team,
       // Round-e lav-e fee nai; cancel shudhu 5 minute
       feePercent: round ? 0 : transactionFeePercent,
       createdAt: now,
-      maturesAt: round ? round.maturesAt : new Date(now.getTime() + n.lockDays * DAY_MS),
+      maturesAt,
       cancellableUntil: new Date(now.getTime() + (round ? ROUND_CANCEL_MINUTES : cancelWindowMinutes) * 60_000),
       ...(round ? { returnPercent: round.returnPercent, slotHours: round.slotHours, resultReason: round.resultReason, autoRenew: false } : {}),
     },
@@ -180,7 +186,11 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
 
   const campaign = await lockCampaign(tx, latest.id);
   const times = timesOf(campaign);
-  const status = effectiveStatus(times, now.getTime());
+  let status = effectiveStatus(times, now.getTime());
+  // Team early access (dhap 3): 5+ active member-er team public khola-r 4 ghonta age theke
+  if (status === 'scheduled' && (await earlyAccessFor(tx, userId, campaign.startsAt, now))) {
+    status = campaign.poolCents >= campaign.targetCapCents ? 'fully_funded' : 'live';
+  }
   if (status === 'paused') throw campaignPaused();
   const round = isRoundProduct(product);
   // Classic bad (0016): shudhu funding round-e invest
@@ -283,6 +293,8 @@ export async function cancelInvestment(
   await post(tx, { userId, investmentId: id, productId, at: now, actorId: adminId }, [
     { type: 'invest_cancel', from: poolAccount(productId), to: AVAILABLE, amountCents },
   ]);
+  // Team cycle-e gona hoye thakle (admin cancel, cancel shomoy-er pore) obodan bad
+  await uncountInvestment(tx, investment);
   return investment;
 }
 

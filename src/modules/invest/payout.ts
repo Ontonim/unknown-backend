@@ -29,6 +29,7 @@ import { AVAILABLE, poolAccount, post, RESERVE, REVENUE } from './ledger';
 import { assessWindow, type Window } from './readiness';
 import { coverShortfall, isRoundInvestment, roundEntries, roundFigures } from './round';
 import { bucketOf, closeIfEnded, lockCampaign, openInvestment, timesOf } from './service';
+import { recordCommissions } from '../teams/commission';
 
 const BATCH = 200;
 
@@ -158,6 +159,8 @@ export async function settleInvestment(
   const moved = await adjustWallet(tx, userId, { availableCents: f.payoutCents, [bucketOf(investment.plan)]: -amountCents });
   if (!moved) throw new Error(`investment ${id}: invested balance is smaller than the investment`);
   await moveUnwithdrawnProfit(tx, userId, f.payoutCents - amountCents);
+  // Team commission (TEAM_COMMISSION_PLAN.md): je anlo ar leader, reserve theke; ekhane shudhu "due", job wallet-e dey
+  await recordCommissions(tx, { id, userId, profitCents: f.profitCents });
 
   // History: "payout" (amount + profit) ar "transaction_fee", jog = payout (doc 07)
   const base = { userId, status: 'completed' as const, investmentId: id, reference: newReference('INV'), createdAt: now, completedAt: now };
