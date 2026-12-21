@@ -4,7 +4,6 @@ import { z } from 'zod';
 import type { ListingQuestion, ListingUpdate, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
-import { invalidateCatalog } from '../browse/catalog';
 import { RUNNING } from '../invest/dto';
 import { notifyCompanyUpdate } from '../notifications/jobs';
 import { notify } from '../notifications/service';
@@ -12,7 +11,7 @@ import { ApiError, notFoundError, parse, validationError } from '../vestora/core
 import { iso } from '../vestora/core/format';
 import { actorOf, mailOwners, offsetOf, page, permit, reasonOf, record, tableQuery } from './core';
 import { productOf } from './products';
-import { salesStatus } from './sales';
+import { salesStatuses } from './sales';
 
 /** Plain text (doc 04): HTML tag na */
 const plain = (min: number, max: number, message: string) =>
@@ -178,7 +177,7 @@ for (const action of ['hide', 'unhide'] as const) {
           : await tx.listingQuestion.findUniqueOrThrow({ where: { id }, select: { product: { select: { companyId: true } } } });
       await record(tx, req, { action: `content.${action}`, entity: kind, entityId: id, companyId: row.product.companyId, reason });
     });
-    invalidateCatalog();
+    // Update/question catalog-e nai (browse route sorasori DB pore), tai catalog reload lage na
     res.status(204).end();
   });
 }
@@ -202,8 +201,10 @@ export async function runDataLateTick() {
     select: { id: true, name: true, companyId: true, dataLateMailedAt: true },
   });
   let mailed = 0;
+  // Shob product-er sales status ek batch-e (product proti 3 query sequential-er bodole); mail shudhu late gulo-te
+  const statuses = await salesStatuses(products.map((p) => p.id), now);
   for (const p of products) {
-    if (!(await salesStatus(p.id, now)).late) continue;
+    if (!statuses.get(p.id)!.late) continue;
     const claimed = await prisma.listedProduct.updateMany({ where: { id: p.id, dataLateMailedAt: p.dataLateMailedAt }, data: { dataLateMailedAt: new Date() } });
     if (!claimed.count) continue;
     mailed++;
@@ -239,5 +240,5 @@ async function dropStuckMarks(now: Date) {
   if (now.getTime() - lastStuckSweep < STUCK_SWEEP_MS) return;
   lastStuckSweep = now.getTime();
   await prisma.$executeRaw`DELETE FROM app_settings s WHERE s.key LIKE ${STUCK + '%'}
-    AND NOT EXISTS (SELECT 1 FROM listed_investments i WHERE i.id = substring(s.key FROM ${STUCK.length + 1}) AND i.status = 'calculating')`;
+    AND NOT EXISTS (SELECT 1 FROM listed_investments i WHERE i.id = substring(s.key FROM ${STUCK.length + 1}::int) AND i.status = 'calculating')`;
 }

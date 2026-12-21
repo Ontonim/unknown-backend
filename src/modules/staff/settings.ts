@@ -5,14 +5,14 @@ import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
 import { cacheGetOrSet, INBOX_CACHE_KEY } from '../../lib/cache';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
-import { DEFAULT_RULES, DEFAULT_TEAM_RULES, feesAt, getEmergency, getRules, getTeamRules, saveEmergency, saveRules, saveTeamRules, type TeamRules } from '../../lib/settings';
+import { DEFAULT_RULES, DEFAULT_TEAM_RULES, feesAt, forgetSettings, getEmergency, getRules, getTeamRules, saveEmergency, saveRules, saveTeamRules, type TeamRules } from '../../lib/settings';
 import { effectiveStatus } from '../browse/campaign';
 import { RUNNING } from '../invest/dto';
 import { timesOf } from '../invest/service';
 import { notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { actorOf, diff, mailAdmins, offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from './core';
-import { salesStatus } from './sales';
+import { salesStatuses } from './sales';
 import { cachedCompaniesBehind, lastLedgerCheck } from './treasury';
 import { commissionTotals } from '../teams/commission';
 
@@ -59,6 +59,7 @@ adminSettingsRouter.put('/fees', permit('settings.fees'), stepUp, async (req, re
       changes: diff(before, { transactionFeePercent: input.transactionFeePercent, withdrawalFeePercent: input.withdrawalFeePercent }),
     });
   });
+  await forgetSettings();
   res.json(await feeSettings());
 });
 
@@ -86,6 +87,7 @@ adminSettingsRouter.put('/rules', permit('settings.rules'), stepUp, async (req, 
     await saveRules(tx, { ...DEFAULT_RULES, ...rules });
     await record(tx, req, { action: 'settings.rules', entity: 'RuleSettings', reason, changes: diff(before, rules) });
   });
+  await forgetSettings();
   res.json(await getRules());
 });
 
@@ -164,6 +166,7 @@ adminSettingsRouter.put('/team-rules', permit('settings.rules'), stepUp, async (
     const BENEFIT = ['activeMinCents', 'activeDays', 'earlyAccessMin', 'feeWaiverMin', 'milestonesEnabled', 'milestones'];
     if (changes.some((c) => BENEFIT.includes(c.field))) await tx.investorTeam.updateMany({ where: { status: 'active' }, data: { activeCheckedAt: null } });
   });
+  await forgetSettings();
   res.json(await teamRulesDto());
 });
 
@@ -196,6 +199,7 @@ adminEmergencyRouter.put('/', permit('settings.emergency'), stepUp, async (req, 
     await saveEmergency(tx, state);
     await record(tx, req, { action: 'settings.emergency', entity: 'Emergency', reason: input.reason, changes });
   });
+  await forgetSettings();
   await mailAdmins(
     'Emergency settings changed',
     `${req.staff!.name} changed: ${changes.map((c) => `${c.field} = ${JSON.stringify(c.after)}`).join(', ') || 'nothing'}.\nReason: ${input.reason}`,
@@ -330,8 +334,12 @@ export async function dashboard() {
     const live = campaigns
       .map((c) => ({ c, status: effectiveStatus(timesOf(c), now.getTime()) }))
       .filter((x) => ['live', 'paused', 'fully_funded'].includes(x.status));
-    const statuses = await Promise.all(live.map(({ c }) => salesStatus(c.productId, now)));
-    const dataLate = live.flatMap(({ c }, i) => (statuses[i]!.late ? [{ productId: c.productId, name: c.product.name, lateSince: statuses[i]!.expectedBy }] : []));
+    // Shob live product-er sales status 4 query-te (product proti 3 query parallel-e pool bhorar bodole)
+    const statuses = await salesStatuses(live.map(({ c }) => c.productId), now);
+    const dataLate = live.flatMap(({ c }) => {
+      const s = statuses.get(c.productId)!;
+      return s.late ? [{ productId: c.productId, name: c.product.name, lateSince: s.expectedBy }] : [];
+    });
     return { live, dataLate };
   };
   const [items, invested, investorCount, deposits, withdrawals, unanswered, confirming, { live, dataLate }, behind, check] = await Promise.all([
@@ -415,14 +423,17 @@ companyDashboardRouter.get('/', async (req, res) => {
   ]);
   const toDo: Record<string, unknown>[] = [];
   const rows = [];
+  const statusOf = new Map(products.map((p) => [p.id, p.campaigns[0] ? effectiveStatus(timesOf(p.campaigns[0]), now.getTime()) : null]));
+  const isLive = (id: string) => ['live', 'paused', 'fully_funded'].includes(statusOf.get(id) ?? '');
+  // Live product-er sales status ek batch-e (ager loop-e ekta ekta await, L × 3 RTT)
+  const sales = await salesStatuses(products.filter((p) => isLive(p.id)).map((p) => p.id), now);
+  const names = new Map(products.map((p) => [p.id, p.name]));
   for (const p of products) {
     const c = p.campaigns[0];
-    const status = c ? effectiveStatus(timesOf(c), now.getTime()) : null;
-    if (status && ['live', 'paused', 'fully_funded'].includes(status)) {
-      const sales = await salesStatus(p.id, now);
-      if (sales.expectedBy && now.getTime() >= Date.parse(sales.expectedBy)) {
-        toDo.push({ kind: 'sales_due', productId: p.id, text: `Send sales data for ${p.name}`, dueAt: sales.expectedBy });
-      }
+    const status = statusOf.get(p.id) ?? null;
+    const s = sales.get(p.id);
+    if (s?.expectedBy && now.getTime() >= Date.parse(s.expectedBy)) {
+      toDo.push({ kind: 'sales_due', productId: p.id, text: `Send sales data for ${p.name}`, dueAt: s.expectedBy });
     }
     if (p.reviewStatus === 'changes_requested') toDo.push({ kind: 'changes_requested', productId: p.id, text: `Admin asked for changes on "${p.name}"` });
     rows.push({
@@ -437,7 +448,7 @@ companyDashboardRouter.get('/', async (req, res) => {
   }
   if (questions) toDo.push({ kind: 'unanswered_questions', count: questions, text: `${questions} question(s) waiting for an answer` });
   for (const r of decided) {
-    const name = products.find((p) => p.id === r.productId)?.name ?? 'a product';
+    const name = names.get(r.productId) ?? 'a product';
     toDo.push({ kind: 'request_decided', requestId: r.id, text: `${r.type} ${r.status} for ${name}` });
   }
   res.json({

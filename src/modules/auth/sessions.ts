@@ -23,25 +23,30 @@ export async function sessionAlive(sid: string): Promise<boolean> {
   return data;
 }
 
-/** "Last used" update, response-er opekkha na koriye */
-export async function touchSession(sid: string): Promise<void> {
-  if (await cacheGet(seenKey(sid))) return;
-  await cacheSet(seenKey(sid), 1, TOUCH_EVERY_SEC);
-  void prisma.refreshToken
-    .updateMany({ where: { sessionId: sid, revokedAt: null }, data: { lastActiveAt: new Date() } })
-    .then(() =>
-      sid.startsWith('actas-')
-        ? null
-        : prisma.user.updateMany({ where: { refreshTokens: { some: { sessionId: sid } } }, data: { lastSeenAt: new Date() } }),
-    )
-    .catch((err) => logger.warn({ err }, 'session touch failed'));
+/**
+ * "Last used" update. Request kichui opekkha kore na (cache check-o na): shob kaj pichone.
+ * User row PK (`userId`) diye, relation subquery chara. Minute-e sorbocho ekbar DB-te.
+ */
+export function touchSession(sid: string, userId: string): void {
+  void (async () => {
+    if (await cacheGet(seenKey(sid))) return;
+    await cacheSet(seenKey(sid), 1, TOUCH_EVERY_SEC);
+    const at = new Date();
+    await Promise.all([
+      prisma.refreshToken.updateMany({ where: { sessionId: sid, revokedAt: null }, data: { lastActiveAt: at } }),
+      sid.startsWith('actas-') ? null : prisma.user.updateMany({ where: { id: userId }, data: { lastSeenAt: at } }),
+    ]);
+  })().catch((err) => logger.warn({ err }, 'session touch failed'));
 }
 
-/** `where`-er sathe mela chalu session gulo bondho. Koyta bondho holo ferot dey. */
+/** `where`-er sathe mela chalu session gulo bondho (ek query). Koyta bondho holo ferot dey. */
 export async function endSessions(userId: string, where: Prisma.RefreshTokenWhereInput = {}): Promise<number> {
-  const rows = await prisma.refreshToken.findMany({ where: { AND: [{ userId, revokedAt: null }, where] }, select: { id: true, sessionId: true } });
+  const rows = await prisma.refreshToken.updateManyAndReturn({
+    where: { AND: [{ userId, revokedAt: null }, where] },
+    data: { revokedAt: new Date() },
+    select: { sessionId: true },
+  });
   if (!rows.length) return 0;
-  await prisma.refreshToken.updateMany({ where: { id: { in: rows.map((r) => r.id) } }, data: { revokedAt: new Date() } });
   const ids = [...new Set(rows.map((r) => r.sessionId))];
   await cacheDel(...ids.map(aliveKey));
   ids.forEach(disconnectSession);

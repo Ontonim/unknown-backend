@@ -5,7 +5,7 @@
  */
 import { Router } from 'express';
 import { z } from 'zod';
-import type { CryptoWithdrawal, NetworkSetting, Prisma } from '@prisma/client';
+import type { CryptoWithdrawal, NetworkSetting, Prisma, WalletTransaction, WithdrawalAddress } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { audit } from '../../lib/audit';
 import { centsToNumber } from '../../lib/cents';
@@ -47,25 +47,83 @@ async function staffById(ids: (string | null)[]) {
   return new Map(users.map((u) => [u.id, u]));
 }
 
-/** `WithdrawalAdmin`: investor-er withdrawal transaction + review-er tothyo */
-async function toAdminWithdrawal(w: CryptoWithdrawal) {
-  const [row, user, address, deposits, invests, sent, recent, staff] = await Promise.all([
-    prisma.walletTransaction.findFirstOrThrow({ where: { withdrawalId: w.id, type: 'withdrawal' } }),
-    prisma.user.findUniqueOrThrow({ where: { id: w.userId }, include: { kycCheck: { select: { fullName: true } } } }),
-    prisma.withdrawalAddress.findUnique({ where: { id: w.addressId } }),
-    prisma.walletTransaction.aggregate({ where: { userId: w.userId, type: 'deposit', status: 'completed' }, _sum: { amountCents: true } }),
-    prisma.walletTransaction.aggregate({ where: { userId: w.userId, type: 'invest', status: 'completed' }, _sum: { amountCents: true } }),
-    prisma.cryptoWithdrawal.findMany({ where: { userId: w.userId, state: 'completed' }, select: { amountCents: true, decidedAt: true } }),
-    prisma.cryptoWithdrawal.aggregate({
-      where: { userId: w.userId, confirmedAt: { gte: new Date(w.requestedAt.getTime() - DAY_MS) }, state: { notIn: ['rejected', 'failed', 'expired'] } },
+/** Map-e userId dhore list */
+function groupByUser<T extends { userId: string }>(rows: T[]) {
+  const out = new Map<string, T[]>();
+  for (const r of rows) {
+    const list = out.get(r.userId);
+    if (list) list.push(r);
+    else out.set(r.userId, [r]);
+  }
+  return out;
+}
+
+/**
+ * `WithdrawalAdmin` onek withdrawal-er jonno ek shathe: row proti 8 query-r bodole page-e mot 7 query
+ * (`IN` / `groupBy userId`), tarpor Map join. Query O(n) -> O(1), kaj O(n + S) (S = user-der withdrawal row).
+ */
+async function toAdminWithdrawals(ws: CryptoWithdrawal[]) {
+  if (!ws.length) return [];
+  const userIds = [...new Set(ws.map((w) => w.userId))];
+  // 24 ghontar sum: protita row-er nijer janala (requestedAt - 1 din theke), tai shobcheye purono janala theke ek query, baki JS-e
+  const since = new Date(Math.min(...ws.map((w) => w.requestedAt.getTime())) - DAY_MS);
+  const [rows, users, addresses, sums, sent, recent, staff] = await Promise.all([
+    prisma.walletTransaction.findMany({ where: { withdrawalId: { in: ws.map((w) => w.id) }, type: 'withdrawal' } }),
+    prisma.user.findMany({ where: { id: { in: userIds } }, include: { kycCheck: { select: { fullName: true } } } }),
+    prisma.withdrawalAddress.findMany({ where: { id: { in: ws.map((w) => w.addressId) } } }),
+    prisma.walletTransaction.groupBy({
+      by: ['userId', 'type'],
+      where: { userId: { in: userIds }, type: { in: ['deposit', 'invest'] }, status: 'completed' },
       _sum: { amountCents: true },
     }),
-    staffById([w.decidedById]),
+    prisma.cryptoWithdrawal.findMany({ where: { userId: { in: userIds }, state: 'completed' }, select: { userId: true, amountCents: true, decidedAt: true } }),
+    prisma.cryptoWithdrawal.findMany({
+      where: { userId: { in: userIds }, confirmedAt: { gte: since }, state: { notIn: ['rejected', 'failed', 'expired'] } },
+      select: { userId: true, amountCents: true, confirmedAt: true },
+    }),
+    staffById(ws.map((w) => w.decidedById)),
   ]);
-  const deposited = deposits._sum.amountCents ?? 0n;
-  const invested = -(invests._sum.amountCents ?? 0n);
+  const rowOf = new Map(rows.map((r) => [r.withdrawalId, r]));
+  const userOf = new Map(users.map((u) => [u.id, u]));
+  const addressOf = new Map(addresses.map((a) => [a.id, a]));
+  const sumOf = new Map(sums.map((s) => [`${s.userId}|${s.type}`, s._sum.amountCents ?? 0n]));
+  const sentOf = groupByUser(sent);
+  const recentOf = groupByUser(recent);
+  return ws.map((w) => {
+    const row = rowOf.get(w.id);
+    const user = userOf.get(w.userId);
+    if (!row || !user) throw notFoundError('This withdrawal does not exist.');
+    const from = w.requestedAt.getTime() - DAY_MS;
+    const recentCents = (recentOf.get(w.userId) ?? []).reduce((n, r) => (r.confirmedAt && r.confirmedAt.getTime() >= from ? n + r.amountCents : n), 0n);
+    return adminWithdrawalOf(w, {
+      row, user, address: addressOf.get(w.addressId) ?? null,
+      deposited: sumOf.get(`${w.userId}|deposit`) ?? 0n,
+      invested: -(sumOf.get(`${w.userId}|invest`) ?? 0n),
+      sent: sentOf.get(w.userId) ?? [],
+      recentCents,
+      decidedBy: staff.get(w.decidedById ?? ''),
+    });
+  });
+}
+
+const toAdminWithdrawal = async (w: CryptoWithdrawal) => (await toAdminWithdrawals([w]))[0]!;
+
+type WithdrawalFacts = {
+  row: WalletTransaction;
+  user: Prisma.UserGetPayload<{ include: { kycCheck: { select: { fullName: true } } } }>;
+  address: WithdrawalAddress | null;
+  deposited: bigint;
+  invested: bigint;
+  sent: { amountCents: bigint; decidedAt: Date | null }[];
+  recentCents: bigint;
+  decidedBy: { id: string; name: string } | undefined;
+};
+
+/** `WithdrawalAdmin`: investor-er withdrawal transaction + review-er tothyo (query chhara, shudhu hisab) */
+function adminWithdrawalOf(w: CryptoWithdrawal, f: WithdrawalFacts) {
+  const { row, user, address, deposited, invested, sent } = f;
   const flags: { code: string; level: 'warning' | 'alert'; message: string }[] = [];
-  if (w.amountCents > 100_000n || (recent._sum.amountCents ?? 0n) > 500_000n) {
+  if (w.amountCents > 100_000n || f.recentCents > 500_000n) {
     flags.push({ code: 'large_amount', level: 'warning', message: 'Over $1,000, or over $5,000 in 24 hours.' });
   }
   const age = w.requestedAt.getTime() - user.createdAt.getTime();
@@ -112,7 +170,7 @@ async function toAdminWithdrawal(w: CryptoWithdrawal) {
       withdrawnCents: centsToNumber(sent.reduce((n, s) => n + s.amountCents, 0n)),
       lastWithdrawalAt: lastSent ? iso(new Date(lastSent)) : null,
     },
-    decidedBy: actor(staff.get(w.decidedById ?? '')),
+    decidedBy: actor(f.decidedBy),
     decidedAt: w.decidedAt && iso(w.decidedAt),
     rejectionReason: w.rejectionReason,
     holdNote: w.holdNote,
@@ -164,7 +222,7 @@ adminCryptoWithdrawalsRouter.get('/', async (req, res) => {
     prisma.cryptoWithdrawal.count({ where }),
   ]);
   const page = pageOf(rows, q.limit, (w) => ({ at: w.requestedAt.toISOString(), id: w.id }));
-  res.json({ data: await Promise.all(page.data.map(toAdminWithdrawal)), nextCursor: page.nextCursor, total });
+  res.json({ data: await toAdminWithdrawals(page.data), nextCursor: page.nextCursor, total });
 });
 
 // A88
@@ -296,10 +354,16 @@ adminCryptoWithdrawalsRouter.post('/approve-batch', async (req, res) => {
   await assertStepUp(req);
   const { ids, reason } = parse(batchBody, req.body);
   const active = activeProvider();
+  const unique = [...new Set(ids)];
+  // Flag ek pass-e: shob withdrawal ar tader review tothyo ek batch-e (id proti ~9 query-r bodole mot ~8)
+  const found = await prisma.cryptoWithdrawal.findMany({ where: { id: { in: unique }, confirmedAt: { not: null } } });
+  const views = new Map((await toAdminWithdrawals(found)).map((v) => [v.id, v]));
   const results: { id: string; ok: boolean; code?: string }[] = [];
-  for (const id of [...new Set(ids)]) {
+  // Approve ar pathano ek-ek kore: ek payout wallet theke eki shathe pathale chain-e nonce/balance gulie jete pare
+  for (const id of unique) {
     try {
-      const view = await toAdminWithdrawal(await find(id));
+      const view = views.get(id);
+      if (!view) throw notFoundError('This withdrawal does not exist.');
       if (view.flags.some((f) => f.level === 'alert')) {
         results.push({ id, ok: false, code: 'alert_flag' });
         continue;

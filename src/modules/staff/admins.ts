@@ -6,7 +6,7 @@ import { prisma } from '../../lib/prisma';
 import { ApiError, notFoundError, parse } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { createInvite, endSessions, mailInvite, staffView } from './auth';
-import { mail, mailAdmins, offsetOf, page, permit, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
+import { keyOf, mail, mailAdmins, offsetOf, page, permit, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
 
 export const adminsRouter = Router(); // /api/admin/admins
 adminsRouter.use(permit('admin.manage'));
@@ -145,11 +145,13 @@ export async function sendAuditLog(req: Request, res: Response, companyId: strin
     ...(q.onBehalfOfId ? { onBehalfOf: { path: ['id'], equals: q.onBehalfOfId } } : {}),
   };
   const csv = q.format === 'csv';
+  // Next page keyset (createdAt, id) < key: index-e shoja, O(log n + limit)
+  const key = csv ? null : keyOf(q.cursor);
   const [rows, total] = await Promise.all([
     prisma.auditLog.findMany({
-      where,
+      where: key ? { AND: [where, { OR: [{ createdAt: { lt: key.at } }, { createdAt: key.at, id: { lt: key.id } }] }] } : where,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      skip: csv ? 0 : offsetOf(q.cursor),
+      skip: csv || key ? 0 : offsetOf(q.cursor),
       take: csv ? 10_000 : q.limit,
     }),
     prisma.auditLog.count({ where }),
@@ -158,7 +160,8 @@ export async function sendAuditLog(req: Request, res: Response, companyId: strin
   const names = new Map(staff.map((s) => [s.id, s.name]));
   const data = rows.map((r) => toEntry(r, names, companyId !== null));
   if (!csv) {
-    res.json(page(data, q, total));
+    const last = rows.at(-1);
+    res.json(page(data, q, total, last && { at: last.createdAt, id: last.id }));
     return;
   }
   // S14: export-o audit hoy

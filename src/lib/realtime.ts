@@ -2,11 +2,11 @@ import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { env } from '../config/env';
-import { prisma } from './prisma';
 import { redis } from './cache';
 import { logger } from './logger';
 import { verifyAccessToken } from './tokens';
 import { sessionAlive } from '../modules/auth/sessions';
+import { cachedAuthUser } from '../middleware/auth';
 
 let io: Server | null = null;
 
@@ -42,9 +42,9 @@ export function initRealtime(httpServer: HttpServer): Server {
       const { sub, sid } = verifyAccessToken(token);
       if (sid && !(await sessionAlive(sid))) return next(new Error('UNAUTHORIZED'));
       socket.data.sessionId = sid;
-      const user = await prisma.user.findUnique({ where: { id: sub }, select: { id: true, role: true, status: true } });
+      const user = await cachedAuthUser(sub);
       if (!user || user.status !== 'ACTIVE') return next(new Error('UNAUTHORIZED'));
-      socket.data.user = user;
+      socket.data.user = { id: user.id, role: user.role, status: user.status };
       next();
     } catch {
       next(new Error('UNAUTHORIZED'));

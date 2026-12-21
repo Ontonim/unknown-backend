@@ -558,7 +558,7 @@ export async function runPayoutTick(): Promise<PayoutTickResult> {
   // 1) Shesh howa campaign
   const ended = await prisma.campaign.findMany({
     where: { raisedAtCloseCents: null, status: { not: 'completed' }, OR: [{ status: 'closed' }, { endsAt: { lte: now } }] },
-    select: { id: true },
+    select: { id: true, productId: true },
     take: BATCH,
   });
   for (const { id } of ended) {
@@ -666,7 +666,10 @@ export async function runPayoutTick(): Promise<PayoutTickResult> {
     if (await prisma.$transaction((tx) => completeCampaign(tx, c.id, loaded, now), payoutTransaction)) result.completed++;
   }
 
-  if (result.paid || ended.length || result.completed) invalidateCatalog(); // pool ar status bodleche
+  if (result.paid || ended.length || result.completed) {
+    // Pool ar status bodleche: shudhu chhoya product gulo abar load
+    invalidateCatalog([...new Set([...ended.map((c) => c.productId), ...products.keys(), ...finished.map((c) => c.productId)])]);
+  }
   if (result.paid || result.failed || result.completed) logger.info(result, 'payout tick');
   return result;
 }

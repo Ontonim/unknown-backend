@@ -5,6 +5,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { audit } from '../../lib/audit';
 import { clockNow } from '../../lib/clock';
+import { logger } from '../../lib/logger';
 import { amountField, poishaToTaka, splitInstallments } from '../../lib/money';
 import { requireRole } from '../../middleware/auth';
 import { AppError } from '../../middleware/errors';
@@ -295,8 +296,9 @@ adminProductsRouter.post('/:id/cancel', requireRole('ADMIN'), async (req, res) =
       if (cur.escrow < need) {
         throw new AppError(409, 'ESCROW_SHORTFALL', `Escrow is short by ${Number(need - cur.escrow) / 100} Taka. Company must fund repayment first.`);
       }
+      // Shob investment ek updateMany-te (row proti update-er bodole). Wallet-er moveFunds ekhono row proti (wallet/service.ts)
+      await tx.investment.updateMany({ where: { id: { in: active.map((i) => i.id) } }, data: { status: 'REFUNDED', paidAt: new Date() } });
       for (const i of active) {
-        await tx.investment.update({ where: { id: i.id }, data: { status: 'REFUNDED', paidAt: new Date() } });
         await moveFunds(tx, {
           userId: i.userId,
           from: 'ESCROW',
@@ -439,7 +441,11 @@ adminProductsRouter.post('/:id/settle-investments-early', requireRole('ADMIN'), 
     });
   });
 
-  await settleProduct(id).catch(() => false);
+  // Settle job pore abar chesta kore; ekhane fail hole response atkabo na, kintu log korbo (silent catch na)
+  await settleProduct(id).catch((err: unknown) => {
+    logger.error({ err, productId: id }, 'settle after bulk early settlement failed');
+    return false;
+  });
 
   for (const item of payouts) {
     toUser(

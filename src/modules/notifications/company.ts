@@ -12,7 +12,7 @@ import { iso } from '../vestora/core/format';
 import { parse } from '../vestora/core/errors';
 import { usd } from '../investor-wallet/chain';
 import { RUNNING } from '../invest/dto';
-import { roundMoney } from '../invest/round';
+import { roundMoneyMany } from '../invest/round';
 import { clip } from './service';
 
 type Db = Prisma.TransactionClient | typeof prisma;
@@ -32,12 +32,22 @@ export type CompanyNotificationType = (typeof COMPANY_NOTIFICATION_TYPES)[number
 
 export type NewCompanyNotification = { type: CompanyNotificationType; title: string; body?: string; productId?: string | null };
 
-/** `dedupeKey` dile ekbar-i (age thakle kichu hoy na) */
-export async function notifyCompany(db: Db, companyId: string, n: NewCompanyNotification, dedupeKey?: string) {
+type CompanyNotice = { companyId: string; n: NewCompanyNotification; dedupeKey?: string };
+
+/** Onek notification ek `createMany`-te. `dedupeKey` dile ekbar-i (age thakle kichu hoy na) */
+export async function notifyCompanies(db: Db, list: CompanyNotice[]) {
+  if (!list.length) return;
   await db.companyNotification.createMany({
-    data: [{ companyId, type: n.type, title: clip(n.title, 80), body: clip(n.body ?? '', 200), productId: n.productId ?? null, dedupeKey: dedupeKey ?? null }],
+    data: list.map(({ companyId, n, dedupeKey }) => ({
+      companyId, type: n.type, title: clip(n.title, 80), body: clip(n.body ?? '', 200), productId: n.productId ?? null, dedupeKey: dedupeKey ?? null,
+    })),
     skipDuplicates: true,
   });
+}
+
+/** `dedupeKey` dile ekbar-i (age thakle kichu hoy na) */
+export async function notifyCompany(db: Db, companyId: string, n: NewCompanyNotification, dedupeKey?: string) {
+  await notifyCompanies(db, [{ companyId, n, dedupeKey }]);
 }
 
 const dto = (n: CompanyNotification) => ({
@@ -129,24 +139,26 @@ export async function sendPayoutSoon(): Promise<number> {
     where: { payoutAt: { gt: now, lte: new Date(now.getTime() + PAYOUT_SOON_MS) }, status: { not: 'completed' }, investments: { some: { status: { in: [...RUNNING] } } } },
     include: { product: { select: { id: true, name: true, companyId: true, plans: true } } },
   });
-  let sent = 0;
-  for (const c of campaigns) {
-    const money = await roundMoney(prisma, c, c.product.plans[0] ?? 'low_risk');
-    if (money.shortCents <= 0n) continue;
-    await notifyCompany(
-      prisma,
-      c.product.companyId,
-      {
+  // Round money shob campaign-er 3 query-te (campaign proti 3-er bodole), notification ek createMany-te
+  const money = await roundMoneyMany(prisma, campaigns.map((c) => ({ campaign: c, plan: c.product.plans[0] ?? 'low_risk' })));
+  const short = campaigns.flatMap((c) => {
+    const shortCents = money.get(c.id)!.shortCents;
+    return shortCents > 0n ? [{ c, shortCents }] : [];
+  });
+  await notifyCompanies(
+    prisma,
+    short.map(({ c, shortCents }) => ({
+      companyId: c.product.companyId,
+      n: {
         type: 'payout_soon',
         title: `${c.product.name}: payout on ${c.payoutAt!.toISOString().slice(0, 10)}`,
-        body: `Pay ${usd(money.shortCents)} to the admin before then. If you don't, the reserve fund pays and you owe it.`,
+        body: `Pay ${usd(shortCents)} to the admin before then. If you don't, the reserve fund pays and you owe it.`,
         productId: c.product.id,
       },
-      `payout_soon:${c.id}`,
-    );
-    sent += 1;
-  }
-  return sent;
+      dedupeKey: `payout_soon:${c.id}`,
+    })),
+  );
+  return short.length;
 }
 
 export async function runCompanyNotificationTick() {

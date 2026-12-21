@@ -167,7 +167,7 @@ async function directOrRequest(req: Request, res: Response, p: FullProduct, type
   if (isAdmin(req)) {
     if (type === 'change_terms' || type === 'close') await assertStepUp(req);
     await prisma.$transaction((tx) => appliers[type]!(tx, req, p, changes, reason, now), { maxWait: 10_000, timeout: 30_000 });
-    invalidateCatalog();
+    invalidateCatalog(p.id);
     res.json(await productDto(p.id));
     return;
   }
@@ -209,7 +209,7 @@ campaignRouter.post('/:id/campaign/pause', permit('campaign.pause'), async (req,
     });
     return true;
   });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   if (paused) void mailAdmins(`Paused: ${p.name}`, `${req.staff!.name} paused ${p.name}.\nReason: ${reason}`);
   res.json(await productDto(p.id));
 });
@@ -254,7 +254,7 @@ campaignRouter.post('/:id/requests', permit('campaign.request'), async (req, res
     await assertStepUp(req);
     const now = await clockNow();
     const settlement = await prisma.$transaction((tx) => runCorrection(tx, req, p, changes, body.reason, now), { maxWait: 10_000, timeout: 60_000 });
-    invalidateCatalog();
+    invalidateCatalog(p.id);
     res.json({ settlement });
     return;
   }
@@ -348,7 +348,7 @@ adminRequestsRouter.post('/:id/approve', async (req, res) => {
     },
     { maxWait: 10_000, timeout: 60_000 },
   );
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   await applied?.after?.();
   void mailOwners(p.companyId, `Approved: ${row.type} (${p.name})`, reason ?? 'Your request is approved.');
   res.json(await requestDto(await findRequest(row.id)));
@@ -416,9 +416,11 @@ export async function runLifecycleTick() {
     include: { product: { select: { id: true, slug: true, name: true, companyId: true } } },
   });
   let changed = 0;
+  const touched = new Set<string>(); // status bodlano product: shudhu egulo catalog-e abar load
   for (const row of candidates) {
     const quick = effectiveStatus(timesOf(row), now.getTime());
     if (quick === row.status) continue;
+    touched.add(row.productId);
     changed += await prisma.$transaction(async (tx) => {
       const c = await lockCampaign(tx, row.id);
       const status = effectiveStatus(timesOf(c), now.getTime());
@@ -461,6 +463,6 @@ export async function runLifecycleTick() {
       if (claimed.count) void mailAdmins(`Waiting over 24 hours: ${r.type} (${p.name})`, r.reason);
     }
   }
-  if (changed) invalidateCatalog();
+  if (changed) invalidateCatalog([...touched]);
   return { changed };
 }

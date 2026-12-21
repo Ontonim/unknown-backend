@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { audience, markInvestor, publish, subscribe, withLive, type LiveEvent } from './live';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { audience, liveVersion, markInvestor, publish, subscribe, withLive, type LiveEvent } from './live';
 
 const listen = (rooms: string[]) => {
   const got: LiveEvent[] = [];
@@ -46,4 +47,17 @@ test('live: a background job signals the investors it touched, after it finishes
   markInvestor('u1');
   one.stop();
   staff.stop();
+});
+
+test('live: a burst of the same change reaches a screen once now and once at the end of the window', async () => {
+  const room = audience.investor('burst');
+  const l = listen([room]);
+  const before = liveVersion();
+  for (let i = 0; i < 5; i++) publish([room], 'products', 'prd_burst');
+  assert.equal(l.got.length, 1, 'first one goes at once');
+  assert.equal(liveVersion(), before + 5, 'version moves on every change, so cached answers refresh');
+  await sleep(1_100);
+  assert.equal(l.got.length, 2, 'the rest arrive as one trailing event');
+  assert.equal(l.got[1]!.id, before + 5, 'the trailing event carries the latest version');
+  l.stop();
 });

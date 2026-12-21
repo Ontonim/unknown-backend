@@ -39,11 +39,6 @@ type Investor = Awaited<ReturnType<typeof findInvestor>>;
 const maskPhone = (m: string) => `${m.slice(0, 4)} •••• •••${m.slice(-3)}`;
 const maskEmail = (e: string) => `${e.slice(0, 1)}••••${e.slice(e.indexOf('@'))}`;
 
-const totals = async (ids: string[]) => {
-  const wallets = await prisma.investorWallet.findMany({ where: { userId: { in: ids } } });
-  return new Map(wallets.map((w) => [w.userId, w.availableCents + w.lockedLowRiskCents + w.inHighRiskCents + w.pendingCents]));
-};
-
 const rowOf = (u: Investor, total: bigint) => ({
   id: u.id,
   fullName: u.kycCheck?.fullName ?? u.username,
@@ -135,17 +130,19 @@ adminInvestorsRouter.get('/', permit('investor.read'), async (req, res) => {
   let total: number;
   let users: ListUser[];
   if (sort === 'totalCents') {
-    // Balance alada table-e: id shajiye tarpor page
+    // Balance alada table-e: filter-er id-gulo DB-te wallet-er sathe JOIN kore sort ar page (ORDER BY ... LIMIT),
+    // shob user-er balance JS-e ene sort O(U log U)-er bodole. Wallet nai = 0
     const all = await prisma.user.findMany({ where, select: { id: true } });
     total = all.length;
-    const sums = await totals(all.map((u) => u.id));
-    const sign = dir === 'asc' ? 1 : -1;
-    const ids = all
-      .map((u) => u.id)
-      .sort((a, b) => sign * Number((sums.get(a) ?? 0n) - (sums.get(b) ?? 0n)) || a.localeCompare(b))
-      .slice(skip, skip + q.limit);
-    const found = await prisma.user.findMany({ where: { id: { in: ids } }, include: listInclude });
-    users = ids.map((id) => found.find((u) => u.id === id)!);
+    const ids = (
+      await prisma.$queryRaw<{ id: string }[]>`
+        SELECT u.id FROM unnest(${all.map((u) => u.id)}::text[]) AS u(id)
+        LEFT JOIN investor_wallets w ON w."userId" = u.id
+        ORDER BY COALESCE(w."availableCents" + w."lockedLowRiskCents" + w."inHighRiskCents" + w."pendingCents", 0) ${Prisma.raw(dir === 'asc' ? 'ASC' : 'DESC')}, u.id ASC
+        OFFSET ${skip} LIMIT ${q.limit}`
+    ).map((r) => r.id);
+    const found = new Map((await prisma.user.findMany({ where: { id: { in: ids } }, include: listInclude })).map((u) => [u.id, u]));
+    users = ids.map((id) => found.get(id)!);
   } else {
     [total, users] = await Promise.all([
       prisma.user.count({ where }),

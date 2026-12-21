@@ -4,7 +4,7 @@ import { prisma } from '../../lib/prisma';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
 import { payoutOf, type Plan } from '../../lib/payout';
 import { valueAt, type Series } from '../../lib/unitValue';
-import { catalog } from '../browse/catalog';
+import { catalogIndex } from '../browse/catalog';
 import { seriesInclude, seriesOf } from '../browse/series';
 import { iso } from '../vestora/core/format';
 
@@ -22,24 +22,57 @@ export const RUNNING = ['active', 'calculating'] as const;
 export const statusAt = (i: Pick<ListedInvestment, 'status' | 'maturesAt'>, now: Date) =>
   i.status === 'active' && i.maturesAt <= now ? ('calculating' as const) : i.status;
 
+/**
+ * Catalog-e na thaka (publish theke sorano) product: puro sales history load bhari, tai catalog-er moto TTL cache.
+ * Prottek id-er nijer entry; ek shathe asha request ek-i load-er opekkha kore.
+ */
+const HIDDEN_TTL_MS = 30_000;
+const hidden = new Map<string, { at: number; view: Promise<ProductView | undefined> }>();
+
+async function loadHidden(ids: string[], now: Date): Promise<Map<string, ProductView>> {
+  const rows = await prisma.listedProduct.findMany({
+    where: { id: { in: ids } },
+    include: { ...seriesInclude, company: { select: { name: true } } },
+  });
+  return new Map(
+    rows.map((p) => [p.id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: seriesOf(p, now.getTime()) }]),
+  );
+}
+
 /** Product-er naam ar series, catalog (cache) theke. List theke lukano product-er investment-o dekhate hoy */
 export async function productViews(ids: string[], now: Date): Promise<Map<string, ProductView>> {
   const wanted = new Set(ids);
   const views = new Map<string, ProductView>();
   if (!wanted.size) return views;
-  for (const p of await catalog()) {
-    if (wanted.has(p.id)) views.set(p.id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: p.series });
+  const { byId } = await catalogIndex();
+  for (const id of wanted) {
+    const p = byId.get(id);
+    if (p) views.set(id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: p.series });
   }
   const missing = [...wanted].filter((id) => !views.has(id));
-  if (missing.length) {
-    const rows = await prisma.listedProduct.findMany({
-      where: { id: { in: missing } },
-      include: { ...seriesInclude, company: { select: { name: true } } },
-    });
-    for (const p of rows) {
-      views.set(p.id, { slug: p.slug, name: p.name, imageUrl: p.imageUrl, companyName: p.company.name, series: seriesOf(p, now.getTime()) });
+  if (!missing.length) return views;
+
+  // Cache-e nai ba purono: ek query-te ek shathe load
+  const at = Date.now();
+  const stale = missing.filter((id) => {
+    const entry = hidden.get(id);
+    return !entry || at - entry.at > HIDDEN_TTL_MS;
+  });
+  if (stale.length) {
+    const loading = loadHidden(stale, now);
+    for (const id of stale) {
+      const entry = { at, view: loading.then((m) => m.get(id)) };
+      hidden.set(id, entry);
+      entry.view.catch(() => {
+        if (hidden.get(id) === entry) hidden.delete(id); // fail hole porer request abar chesta kore
+      });
     }
   }
+  const found = await Promise.all(missing.map((id) => hidden.get(id)!.view));
+  missing.forEach((id, i) => {
+    const view = found[i];
+    if (view) views.set(id, view);
+  });
   return views;
 }
 

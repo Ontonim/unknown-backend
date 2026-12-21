@@ -11,7 +11,7 @@ import { effectiveStatus } from '../browse/campaign';
 import { invalidateCatalog } from '../browse/catalog';
 import { RUNNING } from '../invest/dto';
 import { timesOf } from '../invest/service';
-import { percentInX, RATE_MAX, RATE_MIN, ROUND_SLOTS, roundMoney, slotRatesOf, slotTermsOf, X_MAX, X_MIN } from '../invest/round';
+import { percentInX, RATE_MAX, RATE_MIN, ROUND_SLOTS, roundMoneyMany, slotRatesOf, slotTermsOf, X_MAX, X_MIN, type RoundMoney } from '../invest/round';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { freeSlug } from './companies';
@@ -67,6 +67,10 @@ type Proposed = {
 };
 export const proposedOf = (p: { proposed: Prisma.JsonValue }) => (p.proposed ?? {}) as Proposed;
 
+/**
+ * Product DTO onek product-er jonno ek shathe: mot ~10 query, product sonkha jai hok (round money batch, company dena
+ * ek query). groupBy-r fol Map-e, tai join O(P) (ager `.find` loop-e O(P²)).
+ */
 export async function productDtos(products: FullProduct[]) {
   const now = await clockNow();
   const ids = products.map((p) => p.id);
@@ -84,10 +88,20 @@ export async function productDtos(products: FullProduct[]) {
     roundMoneys(products),
     companyDebts([...new Set(products.map((p) => p.companyId))]),
   ]);
+  const runningOf = new Map(running.map((r) => [r.productId, r]));
+  const autoRenewOf = new Map(autoRenew.map((r) => [r.productId, r._count]));
+  const watchersOf = new Map(watchers.map((r) => [r.productId, r._count]));
+  const pausesOf = new Map(pauses.map((r) => [r.entityId, r._count]));
+  const requestsOf = new Map<string, { id: string; type: string; status: string }[]>();
+  for (const { productId, ...r } of requests) {
+    const list = requestsOf.get(productId);
+    if (list) list.push(r);
+    else requestsOf.set(productId, [r]);
+  }
 
   return products.map((p) => {
     const c = p.reviewStatus === 'approved' ? p.campaigns.at(-1) : undefined;
-    const run = running.find((r) => r.productId === p.id);
+    const run = runningOf.get(p.id);
     const proposed = proposedOf(p);
     return {
       id: p.id,
@@ -123,12 +137,12 @@ export async function productDtos(products: FullProduct[]) {
             endsAt: iso(c.endsAt),
             runningCents: Number(run?._sum.amountCents ?? 0n),
             runningCount: run?._count ?? 0,
-            autoRenewCount: autoRenew.find((r) => r.productId === p.id)?._count ?? 0,
-            watcherCount: watchers.find((r) => r.productId === p.id)?._count ?? 0,
+            autoRenewCount: autoRenewOf.get(p.id) ?? 0,
+            watcherCount: watchersOf.get(p.id) ?? 0,
             pausedAt: c.status === 'paused' && c.pausedAt ? iso(c.pausedAt) : null,
             pausedBy: c.status === 'paused' ? c.pausedBy : null,
             pauseReason: c.status === 'paused' ? c.pauseReason : null,
-            pausesLast30Days: pauses.find((r) => r.entityId === c.id)?._count ?? 0,
+            pausesLast30Days: pausesOf.get(c.id) ?? 0,
           }
         : null,
       // Approve-er age `campaign` null; draft-e deya man gulo ekhane
@@ -138,7 +152,7 @@ export async function productDtos(products: FullProduct[]) {
       // Reserve-er kache company-r dena: ar atkay na (0016), admin approve-er shomoy shotorko
       companyDebtCents: c2n(debts.get(p.companyId) ?? 0n),
       reviewComments: p.reviewComments ?? [],
-      openRequests: requests.filter((r) => r.productId === p.id).map(({ productId: _p, ...r }) => r),
+      openRequests: requestsOf.get(p.id) ?? [],
       submittedAt: p.submittedAt && iso(p.submittedAt),
       approvedAt: p.approvedAt && iso(p.approvedAt),
       createdAt: iso(p.createdAt),
@@ -150,20 +164,28 @@ export async function productDtos(products: FullProduct[]) {
 
 const c2n = (v: bigint) => centsToNumber(v);
 
-/** Shesh campaign-er round-er taka (admin docs 09, "Round money") */
+/** Shesh campaign-er round-er taka (admin docs 09, "Round money"), product id dhore. Shob product 3 query-te */
 async function roundMoneys(products: FullProduct[]) {
-  const out = new Map<string, Awaited<ReturnType<typeof roundMoney>>>();
-  for (const p of products) {
+  const items = products.flatMap((p) => {
     const c = p.reviewStatus === 'approved' ? p.campaigns.at(-1) : undefined;
-    if (p.fundingModel !== 'round' || !c) continue;
-    out.set(p.id, await roundMoney(prisma, c, p.plans[0] ?? 'low_risk'));
-  }
-  return out;
+    return p.fundingModel === 'round' && c ? [{ productId: p.id, campaign: c, plan: p.plans[0] ?? 'low_risk' }] : [];
+  });
+  const money = await roundMoneyMany(prisma, items);
+  return new Map<string, RoundMoney>(items.map((x) => [x.productId, money.get(x.campaign.id)!]));
 }
 
+/** Company-r reserve-er dena (roundDebtCents), shob company ek query-te */
 async function companyDebts(companyIds: string[]) {
   const out = new Map<string, bigint>();
-  await Promise.all(companyIds.map(async (id) => out.set(id, await roundDebtCents(prisma, id))));
+  if (!companyIds.length) return out;
+  const rows = await prisma.campaign.findMany({
+    where: { product: { companyId: { in: companyIds } } },
+    select: { reserveCents: true, reserveRepaidCents: true, product: { select: { companyId: true } } },
+  });
+  for (const c of rows) {
+    const owed = c.reserveCents > c.reserveRepaidCents ? c.reserveCents - c.reserveRepaidCents : 0n;
+    out.set(c.product.companyId, (out.get(c.product.companyId) ?? 0n) + owed);
+  }
   return out;
 }
 
@@ -176,7 +198,7 @@ export const imagesOf = (p: { imageFileIds: string[]; imageFileId: string | null
       : [];
 
 /** Admin ar company (malik) round-er shob dekhe, slot-er % soho; investor kokhono na */
-function roundDto(p: FullProduct, c: FullProduct['campaigns'][number] | undefined, money: Awaited<ReturnType<typeof roundMoney>> | null) {
+function roundDto(p: FullProduct, c: FullProduct['campaigns'][number] | undefined, money: RoundMoney | null) {
   const proposed = proposedOf(p);
   const rates = slotRatesOf(p.slotRates);
   const terms = slotTermsOf(p.slotTerms);
@@ -477,11 +499,6 @@ export function roundProblems(
   return f;
 }
 
-/** Reserve-er kache ager round-er dena thakle company notun round khulte pare na */
-export async function roundDebtCents(db: Tx | typeof prisma, companyId: string) {
-  const rows = await db.campaign.findMany({ where: { product: { companyId } }, select: { reserveCents: true, reserveRepaidCents: true } });
-  return rows.reduce((n, c) => n + (c.reserveCents > c.reserveRepaidCents ? c.reserveCents - c.reserveRepaidCents : 0n), 0n);
-}
 const ratesJson = (list: { slotHours: number; percent: number }[]) =>
   Object.fromEntries(list.map((r) => [String(r.slotHours), Math.round(r.percent * 100) / 100]));
 const termsJson = (list: { slotHours: number; minX: number; maxX: number; reason: string }[]) =>
@@ -609,10 +626,49 @@ const listQuery = tableQuery.extend({
   companyId: z.string().max(64).optional(),
 });
 
-async function list(where: Prisma.ListedProductWhereInput, orderBy: Prisma.ListedProductOrderByWithRelationInput[]) {
-  const { reviewStatus, ...rest } = where;
-  const rows = (await prisma.listedProduct.findMany({ where: rest, include: productInclude, orderBy })).map(normalize);
-  return productDtos(reviewStatus ? rows.filter((p) => p.reviewStatus === reviewStatus) : rows);
+type ReviewStatus = NonNullable<z.output<typeof listQuery>['reviewStatus']>;
+type CampaignFilter = z.output<typeof listQuery>['campaignStatus'];
+
+/** reviewStatus filter DB-te, `normalize`-er moto: seed product (draft kintu publishedAt ache) approved */
+function reviewWhere(status: ReviewStatus | undefined): Prisma.ListedProductWhereInput {
+  if (status === 'approved') return { OR: [{ reviewStatus: 'approved' }, { reviewStatus: 'draft', publishedAt: { not: null } }] };
+  if (status === 'draft') return { reviewStatus: 'draft', publishedAt: null };
+  return status ? { reviewStatus: status } : {};
+}
+
+/**
+ * List-er ek page: DB-te filter, sort ar `skip`/`take`, tarpor shudhu page-er product-er DTO. O(P) -> O(page).
+ * campaignStatus shomoy-er upor nirbhor (effectiveStatus), tai seta thakle shudhu shesh campaign halka kore ene
+ * filter, tarpor page-er id-gulor puro product. `range` na dile shob (company app page kore na).
+ */
+async function listPage(
+  where: Prisma.ListedProductWhereInput,
+  orderBy: Prisma.ListedProductOrderByWithRelationInput[],
+  campaignStatus: CampaignFilter,
+  range?: { skip: number; take: number },
+) {
+  if (!campaignStatus) {
+    const [total, rows] = await Promise.all([
+      range ? prisma.listedProduct.count({ where }) : null,
+      prisma.listedProduct.findMany({ where, include: productInclude, orderBy, ...range }),
+    ]);
+    return { total: total ?? rows.length, rows: await productDtos(rows.map(normalize)) };
+  }
+  const now = (await clockNow()).getTime();
+  const light = await prisma.listedProduct.findMany({
+    where,
+    orderBy,
+    select: { id: true, reviewStatus: true, publishedAt: true, campaigns: { orderBy: { round: 'desc' }, take: 1 } },
+  });
+  const ids = light
+    .filter((p) => {
+      const c = normalize(p).reviewStatus === 'approved' ? p.campaigns[0] : undefined;
+      return c && effectiveStatus(timesOf(c), now) === campaignStatus;
+    })
+    .map((p) => p.id);
+  const pageIds = range ? ids.slice(range.skip, range.skip + range.take) : ids;
+  const full = new Map((await prisma.listedProduct.findMany({ where: { id: { in: pageIds } }, include: productInclude })).map((p) => [p.id, normalize(p)]));
+  return { total: ids.length, rows: await productDtos(pageIds.flatMap((id) => full.get(id) ?? [])) };
 }
 
 /* ------------------------------- company app ------------------------------ */
@@ -622,8 +678,9 @@ export const companyProductsStaffRouter = Router(); // /api/company/products
 // A34
 companyProductsStaffRouter.get('/', async (req, res) => {
   const q = parse(listQuery, req.query);
-  const rows = await list({ companyId: req.company!.id, reviewStatus: q.reviewStatus }, [{ createdAt: 'desc' }, { id: 'asc' }]);
-  res.json(q.campaignStatus ? rows.filter((p) => p.campaign?.status === q.campaignStatus) : rows);
+  // Company app puro list ney (page na)
+  const { rows } = await listPage({ companyId: req.company!.id, ...reviewWhere(q.reviewStatus) }, [{ createdAt: 'desc' }, { id: 'asc' }], q.campaignStatus);
+  res.json(rows);
 });
 
 // A35
@@ -691,7 +748,7 @@ companyProductsStaffRouter.patch('/:id', permit('product.edit_draft'), async (re
       await record(tx, req, { action: 'product.edit', entity: 'ListedProduct', entityId: p.id, label: after.name, changes, reason });
     }
   });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   res.json(await productDto(p.id));
 });
 
@@ -722,18 +779,18 @@ export const adminProductsStaffRouter = Router(); // /api/admin/products
 adminProductsStaffRouter.get('/', permit('product.review'), async (req, res) => {
   const q = parse(listQuery, req.query);
   const where: Prisma.ListedProductWhereInput = {
-    reviewStatus: q.reviewStatus,
     companyId: q.companyId,
-    ...(q.q ? { OR: [{ name: { contains: q.q, mode: 'insensitive' } }, { company: { name: { contains: q.q, mode: 'insensitive' } } }] } : {}),
+    AND: [
+      reviewWhere(q.reviewStatus),
+      q.q ? { OR: [{ name: { contains: q.q, mode: 'insensitive' } }, { company: { name: { contains: q.q, mode: 'insensitive' } } }] } : {},
+    ],
   };
   const field = q.sort?.replace(/^-/, '');
   const dir = q.sort?.startsWith('-') ? 'desc' : 'asc';
   const orderBy: Prisma.ListedProductOrderByWithRelationInput[] =
     field === 'name' ? [{ name: dir }] : field === 'submittedAt' ? [{ submittedAt: { sort: dir, nulls: 'last' } }] : [{ createdAt: field === 'createdAt' ? dir : 'desc' }];
-  let rows = await list(where, [...orderBy, { id: 'asc' }]);
-  if (q.campaignStatus) rows = rows.filter((p) => p.campaign?.status === q.campaignStatus);
-  const from = offsetOf(q.cursor);
-  res.json(page(rows.slice(from, from + q.limit), q, rows.length));
+  const { total, rows } = await listPage(where, [...orderBy, { id: 'asc' }], q.campaignStatus, { skip: offsetOf(q.cursor), take: q.limit });
+  res.json(page(rows, q, total));
 });
 
 // A40
@@ -777,7 +834,7 @@ adminProductsStaffRouter.post('/:id/approve', permit('product.review'), async (r
       productId: p.id,
     });
   });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   void mailOwners(p.companyId, `${p.name} is approved`, `${p.name} is approved and published.`);
   res.json(await productDto(p.id));
 });

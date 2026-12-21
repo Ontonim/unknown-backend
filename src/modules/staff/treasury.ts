@@ -10,15 +10,13 @@ import { clockNow } from '../../lib/clock';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
 import { runIdempotent } from '../../lib/idempotency';
 import { cacheGetOrSet } from '../../lib/cache';
-import { liveVersion } from '../../lib/live';
 import { getRules } from '../../lib/settings';
 import { DAY_MS, intervalMs, type Interval } from '../../lib/unitValue';
 import { RUNNING } from '../invest/dto';
 import { AVAILABLE, companyAccount, EXPENSES, OUTSIDE, PENDING, poolAccount, RESERVE, REVENUE } from '../invest/ledger';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
-import { mailAdmins, offsetOf, page, permit, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
-import { mapLimit } from '../../lib/concurrency';
+import { keyOf, mailAdmins, offsetOf, page, permit, type PageKey, reasonField, reasonOf, record, stepUp, tableQuery } from './core';
 import { companyLedgers, companyRounds, roundExposureCents } from './rounds';
 import { chainOn } from '../chain';
 import { CHAIN_NETWORKS } from '../chain/types';
@@ -67,8 +65,9 @@ export async function checkLedger() {
 
 async function entryDtos(rows: PlatformLedgerEntry[]) {
   const staff = await prisma.staffUser.findMany({ where: { id: { in: rows.flatMap((r) => r.actorId ?? []) } }, select: { id: true, name: true } });
+  const names = new Map(staff.map((s) => [s.id, s.name]));
   return rows.map((r) => {
-    const name = staff.find((s) => s.id === r.actorId)?.name;
+    const name = r.actorId ? names.get(r.actorId) : undefined;
     return {
       id: r.id,
       at: iso(r.at),
@@ -91,13 +90,53 @@ async function entryDtos(rows: PlatformLedgerEntry[]) {
 
 /* ----------------------------- company funding ----------------------------- */
 
-/** Due period-er investor share (browse/company.ts-er "paidToInvestorsCents" niyom) */
+type ShareRow = { productId: string; period: Date; interval: string; profitCents: bigint };
+type DuePeriod = { end: number; share: bigint };
+
+/**
+ * Due period-er investor share, product dhore (browse/company.ts-er "paidToInvestorsCents" niyom).
+ * Row product dhore Map-e bhag kora, tai O(P + F) (ager `rows.filter` product proti O(P·F)).
+ */
+function sharesDue(products: { id: string; investorSharePercent: number }[], rows: ShareRow[], dueBefore: number) {
+  const byProduct = new Map<string, ShareRow[]>();
+  for (const r of rows) {
+    const list = byProduct.get(r.productId);
+    if (list) list.push(r);
+    else byProduct.set(r.productId, [r]);
+  }
+  const periods: DuePeriod[] = [];
+  const perProduct = new Map<string, { owed: bigint; through: number | null }>();
+  for (const p of products) {
+    const share = BigInt(Math.round(p.investorSharePercent * 10_000));
+    let owed = 0n;
+    let through: number | null = null;
+    for (const r of byProduct.get(p.id) ?? []) {
+      const end = r.period.getTime() + intervalMs(r.interval as Interval);
+      if (end > dueBefore) continue;
+      const cents = r.profitCents > 0n ? (r.profitCents * share) / 1_000_000n : 0n;
+      owed += cents;
+      through = Math.max(through ?? 0, end);
+      periods.push({ end, share: cents });
+    }
+    perProduct.set(p.id, { owed, through });
+  }
+  return { periods, perProduct, totalDue: periods.reduce((n, p) => n + p.share, 0n) };
+}
+
+/** Shobcheye purono je period-er taka ekhono ashe ni. Sort O(n log n) */
+function oldestUnpaid(periods: DuePeriod[], received: bigint) {
+  let running = 0n;
+  return [...periods].sort((a, b) => a.end - b.end).find((p) => (running += p.share) > received);
+}
+
+/** Company funding (A120/A124): due share, ferot, round, ar round-er ledger entry */
 export async function companyFunding(companyId: string, now: Date) {
-  // Shob query ek shathe (protita Supabase query ~150 ms). Sales row ekhon porjonto ana hoy; due na hoya gulo niche bad jay
+  // Shob query ek shathe (protita Supabase query ~150 ms). Sales row ekhon porjonto ana hoy; due na hoya gulo niche bad jay.
+  // Ledger-er shudhu ei hisab-e lage emon type (ar tader ulto entry), company-r shob row na
   const [{ companyPaymentDueDays }, products, entries, rows, rounds] = await Promise.all([
     getRules(),
     prisma.listedProduct.findMany({ where: { companyId }, select: { id: true, name: true, investorSharePercent: true }, orderBy: { createdAt: 'asc' } }),
-    prisma.platformLedgerEntry.findMany({ where: { companyId }, orderBy: [{ at: 'desc' }, { id: 'desc' }] }),
+    prisma.platformLedgerEntry.findMany({ where: { companyId, type: { in: [...ROUND_ENTRY_TYPES, 'reversal'] } }, orderBy: [{ at: 'desc' }, { id: 'desc' }] }),
     prisma.salesRow.findMany({
       where: { product: { companyId }, period: { lte: now } },
       orderBy: { period: 'asc' },
@@ -107,23 +146,19 @@ export async function companyFunding(companyId: string, now: Date) {
   ]);
   const due = companyPaymentDueDays * DAY_MS;
   const reversed = new Set(entries.flatMap((e) => e.reversesId ?? []));
-  const live = entries.filter((e) => !reversed.has(e.id) && (e.type === 'company_sent' || e.type === 'company_received'));
-  const sum = (type: string, productId?: string) =>
-    live.reduce((n, e) => (e.type === type && (productId === undefined || e.productId === productId) ? n + e.amountCents : n), 0n);
+  // type|productId -> taka, ar type -> mot: O(E) ekbar
+  const sums = new Map<string, bigint>();
+  const add = (key: string, cents: bigint) => sums.set(key, (sums.get(key) ?? 0n) + cents);
+  for (const e of entries) {
+    if (reversed.has(e.id) || (e.type !== 'company_sent' && e.type !== 'company_received')) continue;
+    add(e.type, e.amountCents);
+    if (e.productId) add(`${e.type}|${e.productId}`, e.amountCents);
+  }
+  const sum = (type: string, productId?: string) => sums.get(productId === undefined ? type : `${type}|${productId}`) ?? 0n;
 
-  const periods: { end: number; share: bigint }[] = [];
+  const { periods, perProduct, totalDue } = sharesDue(products, rows, now.getTime() - due);
   const byProduct = products.map((p) => {
-    const share = BigInt(Math.round(p.investorSharePercent * 10_000));
-    let owed = 0n;
-    let through: number | null = null;
-    for (const r of rows.filter((x) => x.productId === p.id)) {
-      const end = r.period.getTime() + intervalMs(r.interval as Interval);
-      if (end > now.getTime() - due) continue;
-      const cents = r.profitCents > 0n ? (r.profitCents * share) / 1_000_000n : 0n;
-      owed += cents;
-      through = Math.max(through ?? 0, end);
-      periods.push({ end, share: cents });
-    }
+    const { owed, through } = perProduct.get(p.id)!;
     const sent = sum('company_sent', p.id);
     const received = sum('company_received', p.id);
     return {
@@ -136,11 +171,8 @@ export async function companyFunding(companyId: string, now: Date) {
       dueThrough: through === null ? null : iso(new Date(through)),
     };
   });
-  const totalDue = periods.reduce((n, p) => n + p.share, 0n);
   const received = sum('company_received');
-  // Shobcheye purono je period-er taka ekhono ashe ni
-  let running = 0n;
-  const oldest = periods.sort((a, b) => a.end - b.end).find((p) => (running += p.share) > received);
+  const oldest = oldestUnpaid(periods, received);
   return {
     currency: CURRENCY,
     companyId,
@@ -161,17 +193,77 @@ export async function companyFunding(companyId: string, now: Date) {
 
 const ROUND_ENTRY_TYPES = ['company_sent', 'company_received', 'round_release', 'round_repayment', 'round_debt_repaid'];
 
+/**
+ * Je company-r share ba reserve-er dena baki. companyFunding-er ek-i hisab, kintu shob company ek shathe:
+ * mot 6 query (company proti ~7 query-r bodole), tarpor Map diye company dhore. Kaj O(C + P + F + E).
+ */
 export async function companiesBehind(now: Date) {
-  const companies = await prisma.listedCompany.findMany({ select: { id: true, name: true } });
-  const fundings = await mapLimit(companies, 3, async (c) => ({ c, f: await companyFunding(c.id, now) }));
-  return fundings
-    .filter(({ f }) => f.outstandingCents > 0 || f.roundDebtCents > 0)
-    .map(({ c, f }) => ({ companyId: c.id, name: c.name, outstandingCents: f.outstandingCents + f.roundDebtCents, oldestDueAt: f.oldestDueAt }));
+  const [{ companyPaymentDueDays }, companies, products, entries, debts] = await Promise.all([
+    getRules(),
+    prisma.listedCompany.findMany({ select: { id: true, name: true } }),
+    prisma.listedProduct.findMany({ select: { id: true, companyId: true, investorSharePercent: true } }),
+    prisma.platformLedgerEntry.findMany({
+      where: { companyId: { not: null }, type: { in: ['company_received', 'reversal'] } },
+      select: { id: true, type: true, companyId: true, amountCents: true, reversesId: true },
+    }),
+    // companyRounds-er debtCents: approve howa round campaign-e reserve-er dena
+    prisma.campaign.findMany({
+      where: { product: { fundingModel: 'round', reviewStatus: 'approved' } },
+      select: { reserveCents: true, reserveRepaidCents: true, product: { select: { companyId: true } } },
+    }),
+  ]);
+  const due = companyPaymentDueDays * DAY_MS;
+  // Due hoyeche shudhu shei row (period + interval <= now - due), ar shudhu lav: lav na hole share 0, "oldest" bodlay na
+  const rows = await prisma.salesRow.findMany({
+    where: { period: { lte: new Date(now.getTime() - due) }, profitCents: { gt: 0n } },
+    select: { productId: true, period: true, interval: true, profitCents: true },
+  });
+
+  const productsOf = new Map<string, { id: string; investorSharePercent: number }[]>();
+  const companyOfProduct = new Map<string, string>();
+  for (const p of products) {
+    companyOfProduct.set(p.id, p.companyId);
+    const list = productsOf.get(p.companyId);
+    if (list) list.push(p);
+    else productsOf.set(p.companyId, [p]);
+  }
+  const rowsOf = new Map<string, ShareRow[]>();
+  for (const r of rows) {
+    const companyId = companyOfProduct.get(r.productId);
+    if (!companyId) continue;
+    const list = rowsOf.get(companyId);
+    if (list) list.push(r);
+    else rowsOf.set(companyId, [r]);
+  }
+  const reversed = new Set(entries.flatMap((e) => e.reversesId ?? []));
+  const received = new Map<string, bigint>();
+  for (const e of entries) {
+    if (e.type !== 'company_received' || reversed.has(e.id) || !e.companyId) continue;
+    received.set(e.companyId, (received.get(e.companyId) ?? 0n) + e.amountCents);
+  }
+  const debt = new Map<string, number>();
+  for (const c of debts) {
+    const owed = c.reserveCents - c.reserveRepaidCents;
+    if (owed > 0n) debt.set(c.product.companyId, (debt.get(c.product.companyId) ?? 0) + centsToNumber(owed));
+  }
+
+  return companies.flatMap((c) => {
+    const got = received.get(c.id) ?? 0n;
+    const { periods, totalDue } = sharesDue(productsOf.get(c.id) ?? [], rowsOf.get(c.id) ?? [], now.getTime() - due);
+    const outstanding = centsToNumber(totalDue > got ? totalDue - got : 0n);
+    const roundDebt = debt.get(c.id) ?? 0;
+    if (outstanding <= 0 && roundDebt <= 0) return [];
+    const oldest = oldestUnpaid(periods, got);
+    return [{ companyId: c.id, name: c.name, outstandingCents: outstanding + roundDebt, oldestDueAt: oldest ? iso(new Date(oldest.end + due)) : null }];
+  });
 }
 
-/** Protiti company-r hisab bhari (company prati ~5 query): live change porjonto ek-i uttor */
+/**
+ * Shob company-r hisab bhari, tai 30 second fixed cache. Key-te liveVersion nai: busy shomoye protita investor write-e
+ * key bodlale cache kaje lagto na. Admin 30 second purono shongkha dekhte pare.
+ */
 export async function cachedCompaniesBehind(now: Date) {
-  return (await cacheGetOrSet(`companies:behind:${liveVersion()}`, 30, () => companiesBehind(now))).data;
+  return (await cacheGetOrSet('companies:behind', 30, () => companiesBehind(now))).data;
 }
 
 /* --------------------------------- treasury -------------------------------- */
@@ -249,6 +341,22 @@ const ledgerQuery = tableQuery.extend({
   to: z.iso.datetime().optional(),
 });
 
+/** Ledger-er ek page (at desc, id desc). Keyset cursor thakle (at, id) < key, skip na: O(log n + limit) */
+function ledgerPage(where: Prisma.PlatformLedgerEntryWhereInput, cursor: string | undefined, take: number) {
+  const key = keyOf(cursor);
+  return prisma.platformLedgerEntry.findMany({
+    where: key ? { AND: [where, { OR: [{ at: { lt: key.at } }, { at: key.at, id: { lt: key.id } }] }] } : where,
+    orderBy: [{ at: 'desc' }, { id: 'desc' }],
+    skip: key ? 0 : offsetOf(cursor),
+    take,
+  });
+}
+
+const lastKey = (rows: { at: Date; id: string }[]): PageKey | undefined => {
+  const last = rows.at(-1);
+  return last && { at: last.at, id: last.id };
+};
+
 // A116
 adminTreasuryRouter.get('/ledger', permit('treasury.read'), async (req, res) => {
   const q = parse(ledgerQuery, req.query);
@@ -259,11 +367,8 @@ adminTreasuryRouter.get('/ledger', permit('treasury.read'), async (req, res) => 
     ...(q.type ? { type: q.type } : {}),
     ...(q.from || q.to ? { at: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {}),
   };
-  const [rows, total] = await Promise.all([
-    prisma.platformLedgerEntry.findMany({ where, orderBy: [{ at: 'desc' }, { id: 'desc' }], skip: offsetOf(q.cursor), take: q.limit }),
-    prisma.platformLedgerEntry.count({ where }),
-  ]);
-  res.json(page(await entryDtos(rows), q, total));
+  const [rows, total] = await Promise.all([ledgerPage(where, q.cursor, q.limit), prisma.platformLedgerEntry.count({ where })]);
+  res.json(page(await entryDtos(rows), q, total, lastKey(rows)));
 });
 
 /* ------------------------------ manual entries ----------------------------- */
@@ -399,29 +504,38 @@ adminTreasuryRouter.get('/expenses', permit('treasury.read'), async (req, res) =
     type: 'expense',
     ...(q.from || q.to ? { at: { ...(q.from ? { gte: new Date(q.from) } : {}), ...(q.to ? { lte: new Date(q.to) } : {}) } } : {}),
   };
-  const [rows, total, reversals] = await Promise.all([
-    prisma.platformLedgerEntry.findMany({ where, orderBy: [{ at: 'desc' }, { id: 'desc' }], skip: offsetOf(q.cursor), take: q.limit }),
+  const from = q.from ? new Date(q.from) : null;
+  const to = q.to ? new Date(q.to) : null;
+  // Category-r mot DB-te GROUP BY (shob expense row JS-e anar bodole). Ulto kora khoroch bad
+  const [rows, total, byCategory] = await Promise.all([
+    ledgerPage(where, q.cursor, q.limit),
     prisma.platformLedgerEntry.count({ where }),
-    prisma.platformLedgerEntry.findMany({ where: { type: 'reversal', fromAccount: EXPENSES }, select: { reversesId: true } }),
+    prisma.$queryRaw<{ category: string; cents: bigint }[]>`
+      SELECT COALESCE(e.meta->>'category', 'other') AS category, SUM(e."amountCents")::bigint AS cents
+      FROM platform_ledger e
+      WHERE e.type = 'expense'
+        AND (${from}::timestamptz IS NULL OR e.at >= ${from}::timestamptz)
+        AND (${to}::timestamptz IS NULL OR e.at <= ${to}::timestamptz)
+        AND NOT EXISTS (SELECT 1 FROM platform_ledger r WHERE r."reversesId" = e.id AND r.type = 'reversal' AND r."fromAccount" = ${EXPENSES})
+      GROUP BY 1`,
   ]);
+  // Ei page-er row-gulor moddhe kon gulo ulto kora (page-e shudhu q.limit ta)
+  const reversals = await prisma.platformLedgerEntry.findMany({
+    where: { type: 'reversal', fromAccount: EXPENSES, reversesId: { in: rows.map((r) => r.id) } },
+    select: { reversesId: true },
+  });
   const reversed = new Set(reversals.flatMap((r) => r.reversesId ?? []));
-  const all = await prisma.platformLedgerEntry.findMany({ where, select: { id: true, amountCents: true, meta: true } });
-  const byCategory = new Map<string, bigint>();
-  for (const e of all) {
-    if (reversed.has(e.id)) continue;
-    const category = String((e.meta as { category?: string } | null)?.category ?? 'other');
-    byCategory.set(category, (byCategory.get(category) ?? 0n) + e.amountCents);
-  }
   const body = page(
     (await entryDtos(rows)).map((e) => ({ ...e, reversed: reversed.has(e.id) })),
     q,
     total,
+    lastKey(rows),
   );
   res.json({
     ...body,
     categories: EXPENSE_CATEGORIES,
-    byCategory: [...byCategory].map(([category, cents]) => ({ category, cents: centsToNumber(cents) })).sort((a, b) => b.cents - a.cents),
-    totalCents: centsToNumber([...byCategory.values()].reduce((n, c) => n + c, 0n)),
+    byCategory: byCategory.map((c) => ({ category: c.category, cents: centsToNumber(c.cents) })).sort((a, b) => b.cents - a.cents),
+    totalCents: centsToNumber(byCategory.reduce((n, c) => n + c.cents, 0n)),
   });
 });
 

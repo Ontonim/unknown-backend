@@ -3,8 +3,7 @@
  *   "ekhon" (filter-e bodlay na): reserve, wallet, chalu investment, company-r hisab, shotorkota
  *   "ei shomoye" (?range=): invest, deposit, withdraw, payout, aay, khoroch, chart-er bucket
  * Shob taka cent-e; "today" Bangladesh-er midnight theke. Live: kono change hole staff-ke SSE
- * shongket jay (lib/live), dashboard abar pore; cache-er key-te live-er shesh event id thake,
- * tai change-er por purono shongkha ashe na.
+ * shongket jay (lib/live), dashboard abar pore; cache 15 second fixed (overview() dekho).
  */
 import { Router } from 'express';
 import { z } from 'zod';
@@ -16,7 +15,6 @@ import { centsToNumber, CURRENCY } from '../../lib/cents';
 import { liveVersion } from '../../lib/live';
 import { getRules } from '../../lib/settings';
 import { effectiveStatus } from '../browse/campaign';
-import { RUNNING } from '../invest/dto';
 import { timesOf } from '../invest/service';
 import { RESERVE, REVENUE } from '../invest/ledger';
 import { parse } from '../vestora/core/errors';
@@ -125,7 +123,8 @@ async function windowFigures(from: number, to: number) {
     depositsFailed, firstDepositors, byCoin, withdrawalsEnded, approval, expenseRows,
   ] = await Promise.all([
     flowTotals(from, to),
-    prisma.listedInvestment.findMany({ where: { createdAt: range, status: { not: 'cancelled' } }, distinct: ['userId'], select: { userId: true } }),
+    prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(DISTINCT "userId")::int AS n FROM listed_investments
+      WHERE status <> 'cancelled' AND "createdAt" >= ${at(from)}::timestamptz AND "createdAt" < ${at(to)}::timestamptz`,
     prisma.user.count({ where: { role: 'USER', createdAt: range } }),
     prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM (SELECT "userId" FROM listed_investments WHERE status <> 'cancelled' GROUP BY "userId"
       HAVING MIN("createdAt") >= ${at(from)}::timestamptz AND MIN("createdAt") < ${at(to)}::timestamptz) x`,
@@ -174,7 +173,7 @@ async function windowFigures(from: number, to: number) {
     withdrawals: { cents: -flows.withdrawals.cents < 0 ? flows.withdrawals.cents : Math.abs(flows.withdrawals.cents), count: flows.withdrawals.count },
     payouts: flows.payouts,
     netFlowCents: flows.deposits.cents - Math.abs(flows.withdrawals.cents),
-    investors: investors.length,
+    investors: investors[0]?.n ?? 0,
     newInvestors,
     firstTimeInvestors: firstTime[0]?.n ?? 0,
     averageInvestmentCents: flows.invested.count ? Math.round(flows.invested.cents / flows.invested.count) : 0,
@@ -348,7 +347,7 @@ export async function snapshot(now: number) {
     prisma.user.count({ where: { role: 'USER', status: 'ACTIVE', accountStatus: { not: 'closed' } } }),
     prisma.user.groupBy({ by: ['kycStatus'], where: { role: 'USER' }, _count: { _all: true } }),
     prisma.user.count({ where: { role: 'USER', accountStatus: 'frozen' } }),
-    prisma.listedInvestment.findMany({ where: { status: { in: [...RUNNING] } }, distinct: ['userId'], select: { userId: true } }),
+    prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(DISTINCT "userId")::int AS n FROM listed_investments WHERE status IN ('active', 'calculating')`,
     prisma.$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM (SELECT "userId" FROM listed_investments WHERE status <> 'cancelled' GROUP BY "userId" HAVING COUNT(*) >= 2) x`,
     prisma.listedCompany.groupBy({ by: ['status'], _count: { _all: true } }),
     prisma.campaign.count({ where: { status: 'completed', product: { fundingModel: 'round' } } }),
@@ -379,7 +378,7 @@ export async function snapshot(now: number) {
   return {
     totals: {
       investors: investorTotal,
-      activeInvestors: active.length,
+      activeInvestors: active[0]?.n ?? 0,
       repeatInvestors: repeat[0]?.n ?? 0,
       frozenInvestors: frozen,
       kyc: Object.fromEntries(['not_started', 'pending', 'approved', 'rejected'].map((k) => [k, kyc.find((x) => x.kycStatus === k)?._count._all ?? 0])),
@@ -438,16 +437,20 @@ export async function snapshot(now: number) {
   };
 }
 
+/** Overview-er cache: fixed TTL, key-te live version nai */
+const OVERVIEW_TTL_SEC = 15;
+
 /**
- * Duto bhag alada cache-e, key-te live-er shesh event id: kono change hole notun kore gona hoy,
- * na hole 8 second ek-i uttor (dashboard 10 second por por pore, tai protibar notun). Filter bodlale shudhu periodOf chole (snapshot cache theke).
+ * Duto bhag alada cache-e, 15 second fixed TTL. Key-te live-er event id rakha hoy na: busy shomoye protita investor
+ * write-e id bodlay, tokhon cache kokhono kaje lagto na ar protibar puro hisab (onek query) pool bhore ditto.
+ * Admin dashboard-e 15 second purono shongkha cholbe. Filter bodlale shudhu periodOf chole (snapshot cache theke).
  */
 export async function overview(range: Range) {
   const now = (await clockNow()).getTime();
   const v = liveVersion();
   const [snap, per] = await Promise.all([
-    cacheGetOrSet(`admin:overview:now:${v}`, 8, () => snapshot(now)),
-    cacheGetOrSet(`admin:overview:${range}:${v}`, 8, () => periodOf(range, now)),
+    cacheGetOrSet('admin:overview:now', OVERVIEW_TTL_SEC, () => snapshot(now)),
+    cacheGetOrSet(`admin:overview:${range}`, OVERVIEW_TTL_SEC, () => periodOf(range, now)),
   ]);
   return { currency: CURRENCY, generatedAt: iso(new Date(now)), version: v, ...snap.data, ...per.data };
 }

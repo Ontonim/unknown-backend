@@ -17,7 +17,7 @@ import { iso } from '../vestora/core/format';
 import { signedUrl } from '../vestora/core/storage';
 import { countryField } from '../vestora/core/validators';
 import { effectiveStatus, isShown, spaceLeftCents } from './campaign';
-import { catalog, categoryLabel, toSummary, type CatalogProduct } from './catalog';
+import { catalog, catalogIndex, categoryLabel, toSummary, type CatalogProduct } from './catalog';
 import { companyDetail, SALES_RANGES, salesSeries } from './company';
 
 export const browseRouter = Router();
@@ -32,15 +32,14 @@ const blank = (v: unknown) => (v === '' ? undefined : v);
 const optional = <T extends z.ZodType>(s: T) => z.preprocess(blank, s.optional());
 
 async function findProduct(req: Request): Promise<CatalogProduct> {
-  const slug = String(req.params.slug);
-  const product = (await catalog()).find((p) => p.slug === slug);
+  const product = (await catalogIndex()).bySlug.get(String(req.params.slug));
   if (!product) throw notFoundError('We could not find that product.');
   return product;
 }
 
-/** Login kora investor-er save kora product-er id */
+/** Login kora investor-er save kora product-er id. `authenticate` agei cholle user abar resolve kora hoy na */
 async function watchedIds(req: Request): Promise<Set<string>> {
-  const user = await findUser(req);
+  const user = req.auth ?? (await findUser(req));
   if (!user) return new Set();
   const rows = await prisma.watchlistItem.findMany({ where: { userId: user.id }, select: { productId: true } });
   return new Set(rows.map((r) => r.productId));
@@ -287,7 +286,7 @@ const watchCursor = z.object({ at: z.iso.datetime(), id: z.string() });
 browseRouter.get('/watchlist', ...investor, async (req, res) => {
   const q = parse(cursorPageQuery, req.query);
   const after = q.cursor ? decodeCursor(q.cursor, watchCursor) : null;
-  const byId = new Map((await catalog()).map((p) => [p.id, p]));
+  const { byId } = await catalogIndex();
   // Notun save age. Keyset cursor, tai majhe save/remove holeo ek product dui page-e ashe na
   const rows = await prisma.watchlistItem.findMany({
     where: {
