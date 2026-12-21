@@ -29,11 +29,12 @@ export async function redeemCode(code: string, chatId: number, username: string 
   const found = codes.get(key);
   codes.delete(key);
   if (!found || found.expiresAt <= now) return null;
-  const staff = await activeAdmin(found.staffId);
+  // Duto ek shathe (2 → 1 RTT): link list staff-er upor nirbhor kore na
+  const [staff, links] = await Promise.all([activeAdmin(found.staffId), allLinks()]);
   if (!staff) return null;
   const link: TelegramLink = { staffId: staff.id, chatId, username, linkedAt: new Date(now).toISOString() };
   const value = JSON.stringify(link);
-  const others = (await allLinks()).filter((l) => l.chatId === chatId && l.staffId !== staff.id).map((l) => PREFIX + l.staffId);
+  const others = links.filter((l) => l.chatId === chatId && l.staffId !== staff.id).map((l) => PREFIX + l.staffId);
   await prisma.$transaction(async (tx) => {
     if (others.length) await tx.appSetting.deleteMany({ where: { key: { in: others } } });
     await tx.appSetting.upsert({ where: { key: PREFIX + staff.id }, create: { key: PREFIX + staff.id, value }, update: { value } });
@@ -47,7 +48,11 @@ export async function allLinks(): Promise<TelegramLink[]> {
   const rows = await prisma.appSetting.findMany({ where: { key: { startsWith: PREFIX } } });
   return rows.map((r) => JSON.parse(r.value) as TelegramLink);
 }
-export const linkOf = async (staffId: string) => (await allLinks()).find((l) => l.staffId === staffId) ?? null;
+/** Key = PREFIX + staffId, tai shob link na pore ek row (O(L) → O(1)) */
+export async function linkOf(staffId: string): Promise<TelegramLink | null> {
+  const row = await prisma.appSetting.findUnique({ where: { key: PREFIX + staffId } });
+  return row ? (JSON.parse(row.value) as TelegramLink) : null;
+}
 export const unlink = async (staffId: string) => (await prisma.appSetting.deleteMany({ where: { key: PREFIX + staffId } })).count > 0;
 
 /** Ei chat-er admin, ekhono chalu thakle */

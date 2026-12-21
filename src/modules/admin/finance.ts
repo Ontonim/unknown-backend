@@ -8,6 +8,8 @@ import { getWalletSummary, listLedger } from '../wallet/service';
 
 export const adminFinanceRouter = Router(); // /api/admin/finance  (authenticate already applied)
 
+type TopProductRow = { id: string; title: string; invested: bigint; investments: bigint };
+
 /**
  * Admin-er "shob taka-r hisab". `balanced: true` mane:
  *   (shob deposit approve) - (shob cash-out paid) == (shob wallet-er available + locked) + (shob product-er escrow)
@@ -53,9 +55,14 @@ adminFinanceRouter.get('/users/:id/wallet', requireRole('ADMIN', 'MODERATOR'), a
   const q = z
     .object({ limit: z.coerce.number().int().min(1).max(100).default(20), cursor: z.string().max(64).optional() })
     .parse(req.query);
-  const user = await prisma.user.findUnique({ where: { id }, select: { id: true, publicId: true, username: true, role: true } });
+  // Tin-ta ek shathe (3 → 1 RTT). User na thakle wallet/ledger-er result fele dewa hoy, kichu dekhano hoy na
+  const [user, wallet, ledger] = await Promise.all([
+    prisma.user.findUnique({ where: { id }, select: { id: true, publicId: true, username: true, role: true } }),
+    getWalletSummary(id),
+    listLedger(id, q.limit, q.cursor),
+  ]);
   if (!user) throw new AppError(404, 'NOT_FOUND', 'User not found');
-  res.json({ user, wallet: await getWalletSummary(id), ledger: await listLedger(id, q.limit, q.cursor) });
+  res.json({ user, wallet, ledger });
 });
 
 /** Audit log: kon admin ki korse */
@@ -95,14 +102,19 @@ adminFinanceRouter.get('/dashboard', requireRole('ADMIN', 'MODERATOR'), async (_
       select: { id: true, title: true, escrow: true, frozen: true, company: { select: { name: true } } },
       take: 50,
     }),
-    prisma.investment.groupBy({ by: ['productId'], _sum: { amount: true }, _count: { _all: true }, orderBy: { _sum: { amount: 'desc' } }, take: 5 }),
+    // Top 5 product title shoho ek query-te (age groupBy-r por alada product.findMany, ek RTT beshi)
+    prisma.$queryRaw<TopProductRow[]>`
+      SELECT p."id", p."title", SUM(i."amount")::bigint AS "invested", COUNT(*)::bigint AS "investments"
+      FROM "investments" i JOIN "products" p ON p."id" = i."productId"
+      GROUP BY p."id", p."title"
+      ORDER BY "invested" DESC
+      LIMIT 5`,
     prisma.investment.aggregate({
       where: { status: 'ACTIVE', maturesAt: { lte: new Date(Date.now() + 86_400_000) } },
       _sum: { payableAmount: true },
       _count: { _all: true },
     }),
   ]);
-  const topProducts = await prisma.product.findMany({ where: { id: { in: top.map((x) => x.productId) } }, select: { id: true, title: true } });
   const t = poishaToTaka;
   res.json({
     investments: {
@@ -119,11 +131,6 @@ adminFinanceRouter.get('/dashboard', requireRole('ADMIN', 'MODERATOR'), async (_
     },
     maturingNext24h: { count: dueSoon._count._all, amount: t(dueSoon._sum.payableAmount ?? 0n) },
     atRiskProducts: atRisk.map((p) => ({ id: p.id, title: p.title, company: p.company.name, escrow: t(p.escrow), frozen: p.frozen })),
-    topProducts: top.map((x) => ({
-      id: x.productId,
-      title: topProducts.find((p) => p.id === x.productId)?.title ?? '',
-      investments: x._count._all,
-      invested: t(x._sum.amount ?? 0n),
-    })),
+    topProducts: top.map((x) => ({ id: x.id, title: x.title, investments: Number(x.investments), invested: t(x.invested) })),
   });
 });

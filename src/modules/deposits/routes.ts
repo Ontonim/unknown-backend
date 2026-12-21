@@ -112,6 +112,18 @@ adminDepositsRouter.get('/', requireRole('ADMIN', 'MODERATOR'), async (req, res)
 
 const idParam = z.object({ id: z.string().min(1).max(64) });
 
+/**
+ * PENDING thaklei review (conditional WHERE: double click-e duibar hoy na). Claim ar notun row ek query-te;
+ * na hole keno na, sheta bujhte ekbar porha (shudhu failure path-e).
+ */
+async function claimPending(tx: Prisma.TransactionClient, id: string, data: Prisma.DepositRequestUpdateManyMutationInput) {
+  const [d] = await tx.depositRequest.updateManyAndReturn({ where: { id, status: 'PENDING' }, data });
+  if (d) return d;
+  const exists = await tx.depositRequest.findUnique({ where: { id }, select: { status: true } });
+  if (!exists) throw new AppError(404, 'NOT_FOUND', 'Deposit request not found');
+  throw new AppError(409, 'ALREADY_REVIEWED', `Deposit is already ${exists.status}`);
+}
+
 /** Approve: user-er Available balance-e taka jog hoy (ekhi transaction-e ledger entry shoho). Double-approve hoy na. */
 adminDepositsRouter.post('/:id/approve', requireRole('ADMIN'), async (req, res) => {
   const { id } = idParam.parse(req.params);
@@ -119,16 +131,7 @@ adminDepositsRouter.post('/:id/approve', requireRole('ADMIN'), async (req, res) 
   const adminId = req.auth!.id;
 
   const result = await prisma.$transaction(async (tx) => {
-    const claimed = await tx.depositRequest.updateMany({
-      where: { id, status: 'PENDING' },
-      data: { status: 'APPROVED', reviewedById: adminId, reviewedAt: new Date(), note },
-    });
-    if (claimed.count === 0) {
-      const exists = await tx.depositRequest.findUnique({ where: { id }, select: { status: true } });
-      if (!exists) throw new AppError(404, 'NOT_FOUND', 'Deposit request not found');
-      throw new AppError(409, 'ALREADY_REVIEWED', `Deposit is already ${exists.status}`);
-    }
-    const d = await tx.depositRequest.findUniqueOrThrow({ where: { id } });
+    const d = await claimPending(tx, id, { status: 'APPROVED', reviewedById: adminId, reviewedAt: new Date(), note });
     await moveFunds(tx, {
       userId: d.userId,
       from: 'EXTERNAL',
@@ -162,16 +165,7 @@ adminDepositsRouter.post('/:id/reject', requireRole('ADMIN'), async (req, res) =
   const adminId = req.auth!.id;
 
   const result = await prisma.$transaction(async (tx) => {
-    const claimed = await tx.depositRequest.updateMany({
-      where: { id, status: 'PENDING' },
-      data: { status: 'REJECTED', reviewedById: adminId, reviewedAt: new Date(), rejectReason: reason },
-    });
-    if (claimed.count === 0) {
-      const exists = await tx.depositRequest.findUnique({ where: { id }, select: { status: true } });
-      if (!exists) throw new AppError(404, 'NOT_FOUND', 'Deposit request not found');
-      throw new AppError(409, 'ALREADY_REVIEWED', `Deposit is already ${exists.status}`);
-    }
-    const d = await tx.depositRequest.findUniqueOrThrow({ where: { id } });
+    const d = await claimPending(tx, id, { status: 'REJECTED', reviewedById: adminId, reviewedAt: new Date(), rejectReason: reason });
     await audit(tx, { actorId: adminId, action: 'DEPOSIT_REJECTED', entity: 'DepositRequest', entityId: id, meta: { reason }, ip: req.ip });
     return d;
   });

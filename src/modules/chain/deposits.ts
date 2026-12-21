@@ -26,7 +26,7 @@ import { getEmergency } from '../../lib/settings';
 import { ApiError, notFoundError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { adapterFor, coinOf, unitsToCents, type ChainAdapter } from './index';
-import { chainMismatch } from './stamp';
+import { chainMismatchCached } from './stamp';
 import { CHAIN_ASSET, CHAIN_NETWORKS, centsToCoin, type ChainNetwork, type ChainTransfer, type TxLookup } from './types';
 
 /** Address dekhanor por eto shomoy pathate */
@@ -159,19 +159,27 @@ export const depositWallets = (network: ChainNetwork, db: Tx = prisma) =>
 
 async function assertCanDeposit(userId: string, kycStatus: string, network: ChainNetwork) {
   if (kycStatus !== 'approved') throw new ApiError(403, 'kyc_required', 'Complete your identity check to deposit.');
-  await assertNotFrozen(userId);
-  if ((await getEmergency()).pauseDeposits) throw depositsPaused();
-  if (await chainMismatch()) throw depositsPaused();
-  const setting = await networkSetting(ASSET, network);
+  // Ek-ta arek-tar upor nirbhor kore na: ek RTT-te shob. Frozen hole assertNotFrozen-i reject kore (age-r moto age)
+  const [, emergency, wrongChain, setting] = await Promise.all([
+    assertNotFrozen(userId),
+    getEmergency(),
+    chainMismatchCached(),
+    networkSetting(ASSET, network),
+  ]);
+  if (emergency.pauseDeposits || wrongChain) throw depositsPaused();
   if (!setting || !openState(setting).depositsOpen) throw depositsPaused();
   return setting;
 }
 
 /** Network bachhar por: token (deposit-e Submit porjonto lagbe) */
 export async function startDeposit(userId: string, kycStatus: string, network: ChainNetwork) {
-  const setting = await assertCanDeposit(userId, kycStatus, network);
-  if (!(await depositWallets(network)).length) throw depositsPaused();
-  const { token, expiresAt } = issueToken(await tokenUser(userId), network);
+  const [setting, wallets, user] = await Promise.all([
+    assertCanDeposit(userId, kycStatus, network),
+    depositWallets(network),
+    tokenUser(userId),
+  ]);
+  if (!wallets.length) throw depositsPaused();
+  const { token, expiresAt } = issueToken(user, network);
   return { token, network, asset: ASSET, expiresAt: iso(expiresAt), minDepositCents: centsToNumber(setting.minDepositCents) };
 }
 
@@ -453,7 +461,7 @@ export async function submitTx(userId: string, id: string, token: string, txText
   if (Date.now() - r.createdAt.getTime() > SUBMIT_WINDOW_MS) throw new ApiError(409, 'deposit_too_old', `This deposit is too old to check here. ${CONTACT}`);
   if (r.submitTries >= MAX_SUBMITS) throw new ApiError(429, 'too_many_checks', `We've checked this deposit too many times. ${CONTACT}`);
 
-  if (await chainMismatch()) throw depositsPaused();
+  if (await chainMismatchCached()) throw depositsPaused();
 
   const a = adapterFor(r.network);
   const txHash = a.normalizeTx(txText);

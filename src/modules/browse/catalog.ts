@@ -95,6 +95,9 @@ function fetchRaw(ids?: string[]) {
   return prisma.listedProduct.findMany({
     where: { ...publishedWhere(Date.now()), ...(ids ? { id: { in: ids } } : {}) },
     include: { ...seriesInclude, company: true },
+    // Full load = sob product × hourly sales row: JOIN-e sob row JSON hoye ek cell-e ashe (data barle bhari), alada query 7 RTT-i thake.
+    // Kom id (per-product reload) hole JOIN: 1 RTT
+    relationLoadStrategy: ids ? 'join' : 'query',
   });
 }
 type Raw = Awaited<ReturnType<typeof fetchRaw>>[number];

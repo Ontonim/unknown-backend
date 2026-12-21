@@ -68,7 +68,12 @@ portfolioRouter.get('/summary', async (req, res) => {
   const now = await clockNow();
   const [wallet, active, paid, counts] = await Promise.all([
     getWalletSummary(userId),
-    prisma.investment.findMany({ where: { userId, status: 'ACTIVE' }, take: 5000 }),
+    // Shudhu hisab-er field (puro row na): 5000 row porjonto data onek kom
+    prisma.investment.findMany({
+      where: { userId, status: 'ACTIVE' },
+      select: { amount: true, payableAmount: true, durationDays: true, startedAt: true, maturesAt: true, status: true },
+      take: 5000,
+    }),
     prisma.investment.aggregate({ where: { userId, status: 'PAID' }, _sum: { amount: true, profitAmount: true, payableAmount: true }, _count: { _all: true } }),
     prisma.investment.count({ where: { userId } }),
   ]);

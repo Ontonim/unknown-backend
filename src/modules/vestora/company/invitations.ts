@@ -2,7 +2,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../../lib/prisma';
-import { hashPassword } from '../../../lib/password';
 import { createRegistration } from '../auth/registration';
 import { ApiError, parse } from '../core/errors';
 import { iso, sha256 } from '../core/format';
@@ -50,7 +49,7 @@ invitationsRouter.post('/:token/accept', async (req, res) => {
       country: invite.application.country,
       email: invite.email,
       phone: body.phone,
-      passwordHash: await hashPassword(body.password),
+      password: body.password,
       acceptedRiskWarning: false,
       invitationId: invite.id,
     }),

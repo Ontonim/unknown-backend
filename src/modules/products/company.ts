@@ -5,7 +5,7 @@ import { amountField } from '../../lib/money';
 import { AppError } from '../../middleware/errors';
 import { moveFunds } from '../wallet/service';
 import { taka, toStaff, toUser } from '../../lib/events';
-import { assertProductRules, listInvestors, pageQuery, productBase, productFinance, reserveFor, toOwnerProductDto } from './shared';
+import { assertProductRules, financeOf, financeRows, listInvestors, pageQuery, productBase, reserveFor, toOwnerProductDto } from './shared';
 
 /** /api/company/products  (companyRouter-er authenticate + COMPANY role agei apply hoyeche) */
 export const companyProductsRouter = Router();
@@ -19,9 +19,9 @@ async function approvedCompany(userId: string) {
   return c;
 }
 
+/** Relation filter: company porha ar product porha ek query-te (2 → 1 RTT) */
 async function ownProduct(userId: string, id: string) {
-  const c = await prisma.companyProfile.findUnique({ where: { userId } });
-  const p = c ? await prisma.product.findFirst({ where: { id, companyId: c.id } }) : null;
+  const p = await prisma.product.findFirst({ where: { id, company: { userId } } });
   if (!p) throw new AppError(404, 'NOT_FOUND', 'Product not found');
   return p;
 }
@@ -52,10 +52,9 @@ const statusEnum = z.enum(['DRAFT', 'PENDING_REVIEW', 'OPEN', 'FUNDED', 'CLOSED'
 
 companyProductsRouter.get('/', async (req, res) => {
   const q = pageQuery.extend({ status: statusEnum.optional() }).parse(req.query);
-  const company = await prisma.companyProfile.findUnique({ where: { userId: req.auth!.id } });
-  if (!company) return res.json({ items: [], nextCursor: null });
+  // Company na thakle relation filter-e khali list ashe (age alada company porha, 2 → 1 RTT)
   const rows = await prisma.product.findMany({
-    where: { companyId: company.id, ...(q.status ? { status: q.status } : {}) },
+    where: { company: { userId: req.auth!.id }, ...(q.status ? { status: q.status } : {}) },
     take: q.limit + 1,
     ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -68,8 +67,9 @@ companyProductsRouter.get('/', async (req, res) => {
 /** Product + finance (koto invest, release, escrow, shortfall...) */
 companyProductsRouter.get('/:id', async (req, res) => {
   const { id } = idParam.parse(req.params);
-  const p = await ownProduct(req.auth!.id, id);
-  res.json(toOwnerProductDto(p, await productFinance(p)));
+  // Finance-er query shudhu id lage, tai product-er shathe ek shathe (4 → 1 RTT). Onner product hole 404, finance fele dewa
+  const [p, rows] = await Promise.all([ownProduct(req.auth!.id, id), financeRows(id)]);
+  res.json(toOwnerProductDto(p, financeOf(p, rows)));
 });
 
 /** Kon user koto invest korse */
@@ -105,9 +105,10 @@ companyProductsRouter.patch('/:id', async (req, res) => {
     targetAmount: data.targetAmount ?? p.targetAmount,
     fundingEndsAt: data.fundingEndsAt,
   });
-  const claimed = await prisma.product.updateMany({ where: { id, status: p.status }, data });
-  if (claimed.count === 0) throw new AppError(409, 'NOT_EDITABLE', 'Product changed, please retry');
-  res.json(toOwnerProductDto(await prisma.product.findUniqueOrThrow({ where: { id } })));
+  // Claim ar notun row ek query-te (age updateMany + findUniqueOrThrow)
+  const [updated] = await prisma.product.updateManyAndReturn({ where: { id, status: p.status }, data });
+  if (!updated) throw new AppError(409, 'NOT_EDITABLE', 'Product changed, please retry');
+  res.json(toOwnerProductDto(updated));
 });
 
 /**
@@ -116,8 +117,11 @@ companyProductsRouter.patch('/:id', async (req, res) => {
  */
 companyProductsRouter.post('/:id/submit', async (req, res) => {
   const { id } = idParam.parse(req.params);
-  await approvedCompany(req.auth!.id);
-  const p0 = await ownProduct(req.auth!.id, id);
+  // Duto ek shathe (2 → 1 RTT); allSettled tai error-er kram age-r moto: company-r error age, tarpor 404
+  const [company, own] = await Promise.allSettled([approvedCompany(req.auth!.id), ownProduct(req.auth!.id, id)]);
+  if (company.status === 'rejected') throw company.reason;
+  if (own.status === 'rejected') throw own.reason;
+  const p0 = own.value;
   if (p0.fundingEndsAt && p0.fundingEndsAt.getTime() <= Date.now()) {
     throw new AppError(400, 'INVALID_PRODUCT', 'fundingEndsAt is in the past, edit the product first');
   }
@@ -204,8 +208,8 @@ companyProductsRouter.post('/:id/fund-repayment', async (req, res) => {
       createdBy: req.auth!.id,
     }),
   );
-  const p = await prisma.product.findUniqueOrThrow({ where: { id } });
+  const [p, rows] = await Promise.all([prisma.product.findUniqueOrThrow({ where: { id } }), financeRows(id)]);
   toStaff('product:repayment', `Repayment funds ${taka(amount)} added to "${p.title}"`, 'info', p.id);
   toUser(req.auth!.id, 'wallet:changed');
-  res.json(toOwnerProductDto(p, await productFinance(p)));
+  res.json(toOwnerProductDto(p, financeOf(p, rows)));
 });

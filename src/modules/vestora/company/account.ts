@@ -18,22 +18,26 @@ export const companyAccountRouter = Router();
 companyAccountRouter.use(noStore, requireSession, requireCompany);
 
 const DOC_TYPES = COMPANY_DOCUMENTS.map((d) => d.type) as [VCompanyDocType, ...VCompanyDocType[]];
+const DOC_TITLES = new Map<string, string>(COMPANY_DOCUMENTS.map((d) => [d.type, d.title])); // O(1) title lookup
 
 const documentRow = (type: VCompanyDocType, row?: VCompanyDocument) => ({
   type,
-  title: COMPANY_DOCUMENTS.find((d) => d.type === type)!.title,
+  title: DOC_TITLES.get(type)!,
   status: row?.status ?? 'missing',
   uploadedAt: row ? iso(row.uploadedAt) : null,
   note: row?.note ?? null,
 });
 
+/** Company-r shesh application (companyId, createdAt desc index) */
+const latestApplication = (companyId: string) => ({ where: { companyId }, orderBy: { createdAt: 'desc' as const } });
+const noApplication = () => notFoundError('No application was found for this company.');
+
 async function currentApplication(companyId: string) {
   const application = await prisma.vCompanyApplication.findFirst({
-    where: { companyId },
-    orderBy: { createdAt: 'desc' },
+    ...latestApplication(companyId),
     include: { opportunity: { select: { id: true, slug: true, fundsReleasedAt: true } }, diligence: true },
   });
-  if (!application) throw notFoundError('No application was found for this company.');
+  if (!application) throw noApplication();
   return application;
 }
 
@@ -87,7 +91,8 @@ companyAccountRouter.get('/application', async (req, res) => {
 // 19. GET /company/documents
 companyAccountRouter.get('/documents', async (req, res) => {
   const rows = await prisma.vCompanyDocument.findMany({ where: { companyId: req.vs!.user.companyId! } });
-  res.json({ data: DOC_TYPES.map((type) => documentRow(type, rows.find((r) => r.type === type))) });
+  const byType = new Map(rows.map((r) => [r.type, r])); // O(T + R), ager rows.find O(T·R)
+  res.json({ data: DOC_TYPES.map((type) => documentRow(type, byType.get(type))) });
 });
 
 const uploadSchema = z.object({ type: z.enum(DOC_TYPES, { error: 'Choose a document type from the checklist.' }) });
@@ -150,7 +155,12 @@ companyAccountRouter.post('/documents', limit('upload', 30, 3600, (req) => req.v
 
 // 20. GET /company/round  (publish howar age 404)
 companyAccountRouter.get('/round', async (req, res) => {
-  const app = await currentApplication(req.vs!.user.companyId!);
+  // Shudhu opportunityId lage: include chhara 1 query (ager opportunity + diligence shoho 3)
+  const app = await prisma.vCompanyApplication.findFirst({
+    ...latestApplication(req.vs!.user.companyId!),
+    select: { opportunityId: true },
+  });
+  if (!app) throw noApplication();
   const item = app.opportunityId ? (await catalog()).find((i) => i.id === app.opportunityId) : undefined;
   if (!item) throw notFoundError('Your round is not published yet.');
   const c = item.card;
