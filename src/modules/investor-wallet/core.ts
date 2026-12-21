@@ -3,6 +3,7 @@ import { markInvestor } from '../../lib/live';
 import { randomInt } from 'node:crypto';
 import type { NetworkSetting, Prisma, WalletTransaction } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
+import { logger } from '../../lib/logger';
 import { CURRENCY, centsToNumber } from '../../lib/cents';
 import { generateOtp, hashOtp, otpMatches } from '../../lib/otp';
 import { ApiError, notFoundError, rateLimited } from '../vestora/core/errors';
@@ -42,17 +43,25 @@ type Delta = {
 /**
  * Balance bodlanor EKMATRO jayga. Komale `WHERE column >= amount` diye atomic, tai ek shathe onek request-eo
  * negative hoy na. `false` = jotheshto nai (kichui bodlay na). Transaction history caller ek-i `tx`-e likhbe.
+ * Wallet row thakle EK query (UPDATE); row na thakle (prothom bar) toiri kore abar UPDATE.
  */
 export async function adjustWallet(tx: Tx, userId: string, delta: Delta): Promise<boolean> {
   markInvestor(userId); // live: background kaj shesh hole oi investor-er screen bodlay
-  await tx.investorWallet.upsert({ where: { userId }, create: { userId }, update: {} });
   const entries = Object.entries(delta).filter(([, v]) => v !== 0n) as [keyof Delta, bigint][];
-  if (!entries.length) return true;
-  const result = await tx.investorWallet.updateMany({
-    where: { userId, ...Object.fromEntries(entries.filter(([, v]) => v < 0n).map(([k, v]) => [k, { gte: -v }])) },
-    data: Object.fromEntries(entries.map(([k, v]) => [k, { increment: v }])),
-  });
-  return result.count === 1;
+  if (!entries.length) {
+    await tx.investorWallet.upsert({ where: { userId }, create: { userId }, update: {} });
+    return true;
+  }
+  const update = () =>
+    tx.investorWallet.updateMany({
+      where: { userId, ...Object.fromEntries(entries.filter(([, v]) => v < 0n).map(([k, v]) => [k, { gte: -v }])) },
+      data: Object.fromEntries(entries.map(([k, v]) => [k, { increment: v }])),
+    });
+  const result = await update();
+  if (result.count === 1) return true;
+  // 0 row: hoy wallet nai (toiri kore abar), noy jotheshto taka nai (toiri hoy na: false)
+  const created = await tx.investorWallet.createMany({ data: [{ userId }], skipDuplicates: true });
+  return created.count === 1 && (await update()).count === 1;
 }
 
 /** "WD-48213077": investor-ke dekhano ar support-e bola */
@@ -138,10 +147,16 @@ export const codeMatches = (hash: string, target: string, code: string) => {
   return admin ? verifyTotp(decryptSecret(admin.totpSecret), code) : otpMatches(hash, target, 'WALLET', code);
 };
 
-export async function textCode(userId: string, code: string) {
+/**
+ * SMS pathano request-er answer atkay na (asol provider dhire holeo): pechone chole, fail hole log.
+ * Transaction ager-i commit hoye geche, tai ekhane error dile-o withdraw/address theke jeto; ekhon answer thik ase.
+ */
+export function textCode(userId: string, code: string): void {
   if (actingFor(userId)) return;
-  const { mobile } = await prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { mobile: true } });
-  await sendCodeSms(mobile, code);
+  void prisma.user
+    .findUniqueOrThrow({ where: { id: userId }, select: { mobile: true } })
+    .then(({ mobile }) => sendCodeSms(mobile, code))
+    .catch((err: unknown) => logger.error({ err, userId }, 'wallet code SMS failed'));
 }
 
 export const wrongCode = (attempts: number) =>

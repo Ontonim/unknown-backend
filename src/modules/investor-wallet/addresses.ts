@@ -58,7 +58,8 @@ async function assertNotSaved(db: Tx, userId: string, asset: string, network: st
 
 /** Shesh confirm kora address (mucha shoho): mucha-jog kore niyom eranor upay nai */
 async function assertAddressGap(db: Tx, userId: string) {
-  const { newAddressEveryHours } = await getRules(db);
+  // Rule cache theke (`lib/settings`): tx diye porle cache bypass hoye tx-e ekta query beshi
+  const { newAddressEveryHours } = await getRules();
   if (newAddressEveryHours <= 0) return;
   const last = await db.withdrawalAddress.findFirst({
     where: { userId, confirmedAt: { not: null } },
@@ -96,7 +97,7 @@ export async function addAddress(req: Request, input: { label: string; asset: As
     sendCode = code;
     return { status: 201, body: { id, ...(acting() ? { codeChannel: 'admin_authenticator' } : {}) } };
   });
-  if (sendCode && !result.replayed) await textCode(userId, sendCode);
+  if (sendCode && !result.replayed) textCode(userId, sendCode);
   return result;
 }
 

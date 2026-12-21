@@ -43,11 +43,18 @@ export const openCycleOf = (db: Db, teamId: string) => db.teamCycle.findFirst({ 
 /**
  * openInvestment-e (invest ar auto-renew): investor team-e thakle team-er id ar gona obodan.
  * Team-e na thakle kichu na. Gona hobe pore, cancel shomoy par hole.
+ * `teamRules` transaction-er age (cache theke) pora thakle dao: tahole tx-e ar query na.
  */
-export async function stampFor(tx: Tx, userId: string, amountCents: bigint, lockMs: number): Promise<{ teamId?: string; teamCreditCents?: bigint }> {
+export async function stampFor(
+  tx: Tx,
+  userId: string,
+  amountCents: bigint,
+  lockMs: number,
+  teamRules?: TeamRules,
+): Promise<{ teamId?: string; teamCreditCents?: bigint }> {
   const member = await tx.teamMember.findUnique({ where: { userId }, select: { teamId: true } });
   if (!member) return {};
-  const rules = await getTeamRules(tx);
+  const rules = teamRules ?? (await getTeamRules(tx));
   return { teamId: member.teamId, teamCreditCents: teamCredit(amountCents, lockMs, rules.weightFullHours) };
 }
 

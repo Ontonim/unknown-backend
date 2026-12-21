@@ -12,7 +12,7 @@ import { assertNotFrozen, depositsPaused, networkSetting, notMine, openState, to
 import { processEvent } from './events';
 import { getEmergency } from '../../lib/settings';
 import { provider } from './provider';
-import { confirmWithdrawal, quoteWithdrawal, releaseExpired, requestWithdrawal } from './withdrawals';
+import { confirmWithdrawal, quoteWithdrawal, requestWithdrawal } from './withdrawals';
 import { cancelRequest, createRequest, currentRequest, startDeposit, submitTx, toDepositRequest } from '../chain/deposits';
 import { CHAIN_NETWORKS } from '../chain/types';
 
@@ -43,7 +43,7 @@ const timeCursor = z.object({ at: z.iso.datetime(), id: z.string() });
 wallet.get('/transactions', ...investor, async (req, res) => {
   const q = parse(historyQuery, req.query);
   const userId = req.auth!.id;
-  await releaseExpired({ userId });
+  // `releaseExpired` ekhane lage na: code-er opekkhay thaka withdraw-er history row nai (confirm-e toiri), hold chhara scheduler-er kaj
   const after = q.cursor ? decodeCursor(q.cursor, timeCursor) : null;
   const rows = await prisma.walletTransaction.findMany({
     where: {
@@ -68,11 +68,13 @@ wallet.get('/transactions/:id', ...investor, async (req, res) => {
 // 36
 wallet.get('/deposit-options', ...investor, async (_req, res) => {
   const active = provider();
+  // Network list ar emergency ek shathe (ek round trip)
+  const [settings, paused] = await Promise.all([
+    prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] }),
+    getEmergency(),
+  ]);
   // Provider ja chalate pare shudhu ta-i (amader chain: USDT TRC20 ar BEP20)
-  const rows = (await prisma.networkSetting.findMany({ orderBy: [{ sortOrder: 'asc' }, { asset: 'asc' }, { network: 'asc' }] })).filter(
-    (s) => !active?.supports || active.supports(s.asset, s.network),
-  );
-  const paused = await getEmergency();
+  const rows = settings.filter((s) => !active?.supports || active.supports(s.asset, s.network));
   res.json({
     currency: CURRENCY,
     options: rows.map((s) => ({
@@ -96,9 +98,15 @@ wallet.get('/deposit-address', ...investor, async (req, res) => {
   if (req.auth!.kycStatus !== 'approved') {
     throw new ApiError(403, 'kyc_required', 'Complete your identity check to deposit.');
   }
-  await assertNotFrozen(userId);
-  if ((await getEmergency()).pauseDeposits) throw depositsPaused();
-  const setting = await networkSetting(q.asset, q.network);
+  const key = { userId_asset_network: { userId, ...q } };
+  // Charta read ek shathe (ek round trip); error-er kram ager moto: frozen, pause, network, tarpor address
+  const [, emergency, setting, saved] = await Promise.all([
+    assertNotFrozen(userId),
+    getEmergency(),
+    networkSetting(q.asset, q.network),
+    prisma.depositAddress.findUnique({ where: key }),
+  ]);
+  if (emergency.pauseDeposits) throw depositsPaused();
   const active = provider();
   if (!setting || !active || !openState(setting).depositsOpen) throw depositsPaused();
   if (active.name === 'chain') {
@@ -106,8 +114,7 @@ wallet.get('/deposit-address', ...investor, async (req, res) => {
     throw new ApiError(409, 'deposit_request_required', 'Enter the amount first. We then show the address and the exact amount to send.');
   }
 
-  const key = { userId_asset_network: { userId, ...q } };
-  let row = await prisma.depositAddress.findUnique({ where: key });
+  let row = saved;
   if (!row) {
     const made = await active.createDepositAddress(userId, q.asset, q.network);
     // Parallel request: prothom ta thake

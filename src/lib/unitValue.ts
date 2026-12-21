@@ -49,10 +49,12 @@ export function buildSeries(input: {
   const periods: Period[] = [];
   let value = first.startUnitValue;
   let next = 0;
+  // Two-pointer: cursor shudhu bare, tai cholti formula-r index-o shudhu samne jay. O(P + F), protita period-e sob formula na
+  let fi = 0;
 
   for (let cursor = startAt; ; ) {
-    let f = first;
-    for (const x of formulas) if (x.effectiveFrom <= cursor) f = x;
+    while (fi + 1 < formulas.length && formulas[fi + 1]!.effectiveFrom <= cursor) fi++;
+    const f = formulas[fi]!;
     const width = intervalMs(f.interval);
     const end = floorTo(cursor, width) + width;
     if (end > input.now) break;
@@ -158,8 +160,18 @@ export function estimateReturns(input: {
   const lastEnd = series?.periods.at(-1)?.end;
   if (series && lastEnd && lastEnd - series.startAt >= HISTORY_MIN_DAYS * DAY_MS) {
     const duration = input.lockDays * DAY_MS;
+    // Window-er shuru binary search-e (period `end` onujayi sajano): puro series filter O(P) na, O(log P + W log P)
+    const from = now - WINDOW_DAYS * DAY_MS;
+    let low = 0;
+    let high = series.periods.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (series.periods[mid]!.end <= from) low = mid + 1;
+      else high = mid;
+    }
     const results = series.periods
-      .filter((p) => p.end > now - WINDOW_DAYS * DAY_MS && p.end - duration >= series.startAt)
+      .slice(low)
+      .filter((p) => p.end - duration >= series.startAt)
       .map((p) => payout(valueAt(series, p.end - duration), p.close))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (results.length) {

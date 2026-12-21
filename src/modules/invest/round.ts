@@ -12,6 +12,7 @@
  *  - Payout-er shomoy round-e taka kom thakle reserve deye (reserve -> round) ar campaign-e dena lekha hoy.
  */
 import type { Campaign, ListedInvestment, Prisma, PrismaClient } from '@prisma/client';
+import { cacheGetOrSet } from '../../lib/cache';
 import { ApiError, validationError } from '../vestora/core/errors';
 import { post, RESERVE } from './ledger';
 import type { Figures } from './payout';
@@ -112,12 +113,13 @@ export function roundFigures(i: Pick<ListedInvestment, 'amountCents' | 'returnPe
 
 /* --------------------------------- balance --------------------------------- */
 
+/** Account-er net (ashe - jay) EK query-te: `toAccount` ar `fromAccount` index duto BitmapOr. O(E_account) */
 export async function accountNet(db: Tx | PrismaClient, account: string): Promise<bigint> {
-  const [into, out] = await Promise.all([
-    db.platformLedgerEntry.aggregate({ where: { toAccount: account }, _sum: { amountCents: true } }),
-    db.platformLedgerEntry.aggregate({ where: { fromAccount: account }, _sum: { amountCents: true } }),
-  ]);
-  return (into._sum.amountCents ?? 0n) - (out._sum.amountCents ?? 0n);
+  const [row] = await db.$queryRaw<{ net: bigint }[]>`
+    SELECT COALESCE(SUM(CASE WHEN "toAccount" = ${account} THEN "amountCents" ELSE -"amountCents" END), 0)::bigint AS net
+    FROM platform_ledger
+    WHERE "toAccount" = ${account} OR "fromAccount" = ${account}`;
+  return row?.net ?? 0n;
 }
 
 export type RoundMoney = {
@@ -142,14 +144,17 @@ export type RoundMoney = {
   debtCents: bigint;
 };
 
+/** Cholti investment ar round net ek shathe (prisma-y 1 round trip; tx-e ek connection-e pore pore) */
 export async function roundMoney(db: Tx | PrismaClient, campaign: Campaign, plan: string): Promise<RoundMoney> {
-  const running = await db.listedInvestment.findMany({
-    where: { campaignId: campaign.id, status: { in: [...RUNNING] } },
-    select: { amountCents: true, returnPercent: true },
-  });
+  const [running, roundNetCents] = await Promise.all([
+    db.listedInvestment.findMany({
+      where: { campaignId: campaign.id, status: { in: [...RUNNING] } },
+      select: { amountCents: true, returnPercent: true },
+    }),
+    accountNet(db, roundAccount(campaign.id)),
+  ]);
   const runningCents = running.reduce((n, i) => n + i.amountCents, 0n);
   const profit = running.reduce((n, i) => n + roundProfitCents(i.amountCents, i.returnPercent ?? 0), 0n);
-  const roundNetCents = await accountNet(db, roundAccount(campaign.id));
   const low = plan === 'low_risk';
   // High risk: loss pool theke round-e ashe, tai shudhu lav-er ongsho round theke lage
   const owedFromRound = low ? runningCents + profit : running.reduce((n, i) => {
@@ -241,6 +246,21 @@ export function roundTermsAt(
 
 /* --------------------------------- tracking -------------------------------- */
 
+const REPAID_TTL_SEC = 15;
+
+/**
+ * Low risk round-e company shob pawna ferot diyeche kina. Campaign proti REPAID_TTL_SEC cache: campaign-er
+ * shob investor poll korleo cholti row (O(I_c)) 15s-e ekbar pora, tai mot O(I_c²) theke request proti O(1) amortized.
+ * Row-e pora (SQL SUM na) karon lav protita row-e alada kate (`roundProfitCents`).
+ */
+async function companyRepaid(db: Tx | PrismaClient, campaign: Campaign): Promise<boolean> {
+  const load = async () => {
+    const money = await roundMoney(db, campaign, 'low_risk');
+    return money.shortCents === 0n && money.owedCents > 0n;
+  };
+  return (await cacheGetOrSet(`round:repaid:${campaign.id}`, REPAID_TTL_SEC, load)).data;
+}
+
 export type StepState = 'done' | 'now' | 'next';
 export type InvestmentStep = { key: string; label: string; at: string | null; state: StepState };
 
@@ -274,8 +294,8 @@ export async function investmentSteps(db: Tx | PrismaClient, i: ListedInvestment
   const closed = campaign.status === 'closed' || campaign.status === 'completed' || campaign.endsAt.getTime() <= t;
   const sent = campaign.releasedCents > 0n;
   const workEnded = !!campaign.workEndsAt && campaign.workEndsAt.getTime() <= t;
-  const money = paid ? null : await roundMoney(db, campaign, 'low_risk');
-  const repaid = paid || (sent && money !== null && money.shortCents === 0n && money.owedCents > 0n);
+  // Company-ke na pathano porjonto "ferot" hote pare na: tokhon kono query lage na
+  const repaid = paid || (sent && (await companyRepaid(db, campaign)));
   return [
     step('invested', 'You invested', i.createdAt, true, true),
     step('funding_closed', 'Funding closed', campaign.endsAt, closed || paid, closed),

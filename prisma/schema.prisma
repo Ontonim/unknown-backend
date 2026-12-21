@@ -669,6 +669,7 @@ model DepositAddress {
 
   @@id([userId, asset, network])
   @@unique([network, asset, address])
+  // 0027: webhook-er case-insensitive khoja-r index (lower(address)), shudhu migration SQL-e
   @@map("deposit_addresses")
 }
 
@@ -1463,6 +1464,8 @@ model VOpportunity {
   fundsArriveAs      String             @default("One transfer at close")
   firstReportDue     DateTime?          @db.Date
   fundsReleasedAt    DateTime?
+  raisedCents        BigInt             @default(0) // 0027: in_escrow + invested commitment-er jog, vestora_commitments-er trigger rakhe (app likhbe na)
+  investorCount      Int                @default(0) // 0027: oi commitment-er alada investor, trigger rakhe
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
 

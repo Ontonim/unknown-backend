@@ -40,7 +40,7 @@ export async function moveFunds(
   if (p.amount <= 0n) throw new AppError(400, 'INVALID_AMOUNT', 'Amount must be positive');
   if (p.from === p.to) throw new Error('moveFunds: from and to are same');
   if ((p.from === 'ESCROW' || p.to === 'ESCROW') && !p.productId) throw new Error('moveFunds: productId required for ESCROW');
-  await ensureWallet(tx, p.userId);
+  // Age alada `ensureWallet` nai (+1 round trip): wallet na thakle komano 0 row = jotheshto nai, barano upsert-e toiri
 
   if (p.from === 'ESCROW') {
     const r = await tx.product.updateMany({
@@ -60,7 +60,11 @@ export async function moveFunds(
     await tx.product.update({ where: { id: p.productId }, data: { escrow: { increment: p.amount } } });
   } else if (p.to !== 'EXTERNAL') {
     const col = p.to === 'AVAILABLE' ? 'available' : 'locked';
-    await tx.wallet.update({ where: { userId: p.userId }, data: { [col]: { increment: p.amount } } });
+    await tx.wallet.upsert({
+      where: { userId: p.userId },
+      create: { userId: p.userId, available: col === 'available' ? p.amount : 0n, locked: col === 'locked' ? p.amount : 0n },
+      update: { [col]: { increment: p.amount } },
+    });
   }
 
   await tx.ledgerEntry.create({

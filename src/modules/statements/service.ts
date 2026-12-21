@@ -4,11 +4,13 @@
  */
 import type { WalletTransaction } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
+import { cacheGetOrSet } from '../../lib/cache';
 import { usd } from '../investor-wallet/chain';
 import { iso } from '../vestora/core/format';
 import { renderPdf, type Block } from './pdf';
 
 const READY_AFTER_MS = 6 * 3_600_000;
+const STATEMENT_CACHE_SEC = 600;
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 export type Period = { id: string; period: string; kind: 'monthly' | 'yearly'; start: Date; end: Date; readyAt: Date };
@@ -45,32 +47,41 @@ export async function listPeriods(userId: string, now: Date): Promise<Period[]> 
 
 const WITHDRAWAL_TYPES = new Set(['withdrawal', 'withdrawal_fee', 'network_fee']);
 
-type Investment = { id: string; amountCents: bigint; createdAt: Date; paidOutAt: Date | null; cancelledAt: Date | null };
-
 /**
  * `t` muhurte: available (khoroch kora jay), invested (running investment), waiting (cheyeche kintu jay ni).
- * Confirm na howa deposit gona hoy na.
+ * Confirm na howa deposit gona hoy na. Shudhu jog-fol DB-te (shuru theke shob row app-e ane na):
+ * deposit `completedAt`-e gona; withdraw-er row pathano na hole available-e ferot ar waiting-e; baki completed hole.
+ * Row transfer O(1); DB-te (userId, createdAt) index-er range.
  */
-export function balancesAt(t: Date, transactions: WalletTransaction[], investments: Investment[]) {
-  let available = 0n;
-  let waiting = 0n;
-  for (const x of transactions) {
-    const done = x.completedAt !== null && x.completedAt < t;
-    if (x.type === 'deposit') {
-      if (x.status === 'completed' && done) available += x.amountCents;
-    } else if (x.createdAt < t) {
-      if (WITHDRAWAL_TYPES.has(x.type)) {
-        if (!done) {
-          available += x.amountCents; // taka kete rakha, ekhono pathano hoyni
-          waiting -= x.amountCents;
-        } else if (x.status === 'completed') available += x.amountCents;
-      } else if (x.status === 'completed') available += x.amountCents;
-    }
-  }
-  const invested = investments
-    .filter((i) => i.createdAt < t && !(i.paidOutAt && i.paidOutAt < t) && !(i.cancelledAt && i.cancelledAt < t))
-    .reduce((n, i) => n + i.amountCents, 0n);
-  return { available, invested, waiting, total: available + invested + waiting };
+export async function balancesAt(userId: string, t: Date) {
+  const at = t.toISOString();
+  const [[money], invested] = await Promise.all([
+    prisma.$queryRaw<{ available: bigint; waiting: bigint }[]>`
+      SELECT
+        COALESCE(SUM(CASE
+          WHEN type = 'deposit' THEN CASE WHEN status = 'completed' AND "completedAt" < ${at}::timestamp THEN "amountCents" ELSE 0 END
+          WHEN type IN ('withdrawal', 'withdrawal_fee', 'network_fee') THEN
+            CASE WHEN "completedAt" IS NULL OR "completedAt" >= ${at}::timestamp OR status = 'completed' THEN "amountCents" ELSE 0 END
+          WHEN status = 'completed' THEN "amountCents"
+          ELSE 0 END), 0)::bigint AS available,
+        COALESCE(SUM(CASE
+          WHEN type IN ('withdrawal', 'withdrawal_fee', 'network_fee') AND ("completedAt" IS NULL OR "completedAt" >= ${at}::timestamp)
+          THEN -"amountCents" ELSE 0 END), 0)::bigint AS waiting
+      FROM wallet_transactions
+      WHERE "userId" = ${userId} AND "createdAt" < ${at}::timestamp`,
+    prisma.listedInvestment.aggregate({
+      where: {
+        userId,
+        createdAt: { lt: t },
+        AND: [{ OR: [{ paidOutAt: null }, { paidOutAt: { gte: t } }] }, { OR: [{ cancelledAt: null }, { cancelledAt: { gte: t } }] }],
+      },
+      _sum: { amountCents: true },
+    }),
+  ]);
+  const available = money?.available ?? 0n;
+  const waiting = money?.waiting ?? 0n;
+  const running = invested._sum.amountCents ?? 0n;
+  return { available, invested: running, waiting, total: available + running + waiting };
 }
 
 const COINS: Record<string, string> = { TRC20: 'Tron (TRC-20)', ERC20: 'Ethereum (ERC-20)', BEP20: 'BNB Smart Chain (BEP-20)' };
@@ -81,15 +92,45 @@ export const periodTitle = (p: Period) =>
   `Vestora statement, ${p.kind === 'monthly' ? `${MONTHS[p.start.getUTCMonth()]} ${p.start.getUTCFullYear()}` : p.period}`;
 export const fileName = (p: Period) => `vestora-statement-${p.period}.pdf`;
 
+/**
+ * Shudhu ready (shesh hoye jawa) period-er statement ashe, tai 10 min cache: ek link barbar khulle (PDF viewer, reload)
+ * abar 4-5 query + PDF banano hoy na. Cache JSON, tai Buffer base64 hoye thake.
+ */
 export async function buildStatement(userId: string, p: Period): Promise<Buffer> {
-  const [user, transactions, investments] = await Promise.all([
+  const { data } = await cacheGetOrSet(`statement:${userId}:${p.id}`, STATEMENT_CACHE_SEC, async () =>
+    (await renderStatement(userId, p)).toString('base64'),
+  );
+  return Buffer.from(data, 'base64');
+}
+
+/**
+ * Opening/closing balance DB-r jog-fol theke, activity shudhu ei period-er row (deposit `completedAt`, baki `createdAt` dhore).
+ * Age shuru theke shob row (O(H)) ana hoto; ekhon O(period-er row).
+ */
+async function renderStatement(userId: string, p: Period): Promise<Buffer> {
+  const [user, transactions, opening, closing] = await Promise.all([
     prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { publicId: true, username: true, kycCheck: { select: { fullName: true } } } }),
-    prisma.walletTransaction.findMany({ where: { userId, createdAt: { lt: p.end } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
-    prisma.listedInvestment.findMany({
-      where: { userId, createdAt: { lt: p.end } },
-      select: { id: true, amountCents: true, createdAt: true, paidOutAt: true, cancelledAt: true, product: { select: { name: true } } },
+    prisma.walletTransaction.findMany({
+      where: {
+        userId,
+        OR: [
+          { type: 'deposit', completedAt: { gte: p.start, lt: p.end } },
+          { type: { not: 'deposit' }, createdAt: { gte: p.start, lt: p.end } },
+        ],
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     }),
+    balancesAt(userId, p.start),
+    balancesAt(userId, p.end),
   ]);
+  // Ei period-er row-e je investment-er naam/poriman lage, shudhu segulo (ek query)
+  const investmentIds = [...new Set(transactions.flatMap((x) => (x.investmentId ? [x.investmentId] : [])))];
+  const investments = investmentIds.length
+    ? await prisma.listedInvestment.findMany({
+        where: { id: { in: investmentIds }, userId },
+        select: { id: true, amountCents: true, product: { select: { name: true } } },
+      })
+    : [];
   const byId = new Map(investments.map((i) => [i.id, i]));
 
   const describe = (x: WalletTransaction) => {
@@ -138,8 +179,6 @@ export async function buildStatement(userId: string, p: Period): Promise<Buffer>
     // Ek muhurter row: mul ta age, tar fee pore
     .sort((a, b) => a.at.getTime() - b.at.getTime() || Number(a.x.type.endsWith('_fee')) - Number(b.x.type.endsWith('_fee')));
 
-  const opening = balancesAt(p.start, transactions, investments);
-  const closing = balancesAt(p.end, transactions, investments);
   const name = user.kycCheck?.fullName ?? user.username;
   const money = (key: keyof typeof opening) => [usd(opening[key]), usd(closing[key])];
 

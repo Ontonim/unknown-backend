@@ -2,6 +2,7 @@
 import { Router } from 'express';
 import { prisma } from '../../../lib/prisma';
 import { cacheGetOrSet } from '../../../lib/cache';
+import { logger } from '../../../lib/logger';
 import { publicCache } from '../core/http';
 import { PLATFORM_DEFAULTS } from '../config';
 import { buildLive } from './live';
@@ -34,8 +35,9 @@ async function platformSettings() {
     for (const key of Object.keys(PLATFORM_DEFAULTS) as (keyof typeof PLATFORM_DEFAULTS)[]) {
       if (typeof saved[key] === typeof PLATFORM_DEFAULTS[key]) Object.assign(settings, { [key]: saved[key] });
     }
-  } catch {
-    /* bhul JSON: default */
+  } catch (err) {
+    // Bhul JSON: default dekhay, kintu admin-er setting kaj korche na seta log-e thake
+    logger.warn({ err }, 'vestora platform settings JSON is invalid; using defaults');
   }
   return settings;
 }

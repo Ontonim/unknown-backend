@@ -36,13 +36,12 @@ async function claimPending(
   data: Prisma.WithdrawRequestUpdateManyMutationInput,
   extraWhere: Prisma.WithdrawRequestWhereInput = {},
 ) {
-  const claimed = await tx.withdrawRequest.updateMany({ where: { id, status: 'PENDING', ...extraWhere }, data });
-  if (claimed.count === 0) {
-    const exists = await tx.withdrawRequest.findFirst({ where: { id, ...extraWhere }, select: { status: true } });
-    if (!exists) throw new AppError(404, 'NOT_FOUND', 'Cash-out request not found');
-    throw new AppError(409, 'ALREADY_REVIEWED', `Cash-out request is already ${exists.status}`);
-  }
-  return tx.withdrawRequest.findUniqueOrThrow({ where: { id } });
+  // Claim ar notun row EK query-te; na hole tokhon-i kharap path-er jonno pora
+  const [claimed] = await tx.withdrawRequest.updateManyAndReturn({ where: { id, status: 'PENDING', ...extraWhere }, data });
+  if (claimed) return claimed;
+  const exists = await tx.withdrawRequest.findFirst({ where: { id, ...extraWhere }, select: { status: true } });
+  if (!exists) throw new AppError(404, 'NOT_FOUND', 'Cash-out request not found');
+  throw new AppError(409, 'ALREADY_REVIEWED', `Cash-out request is already ${exists.status}`);
 }
 
 /* ============================== USER / COMPANY ============================== */

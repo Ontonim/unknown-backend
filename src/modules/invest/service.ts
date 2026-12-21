@@ -3,13 +3,15 @@
  *
  * Taka-r niyom: wallet, investment, campaign pool, history ar ledger EK-I transaction-e.
  * Deadlock na hote lock-er order shob jaygay ek: investment row -> campaign row -> wallet row.
+ * Invest/cancel campaign row shudhu SHESH-e lock kore (notun row insert-er pore), tai ek product-e
+ * onek invest ek shathe holeo lock ~4 round trip (pool UPDATE, investor songkha, wallet, COMMIT) dhora thake.
  */
-import type { Campaign, ListedInvestment, Prisma } from '@prisma/client';
+import { Prisma, type Campaign, type ListedInvestment } from '@prisma/client';
 import { z } from 'zod';
 import { AppError } from '../../middleware/errors';
 import { centsToNumber } from '../../lib/cents';
 import { type Plan } from '../../lib/payout';
-import { feesAt, getEmergency, getRules } from '../../lib/settings';
+import { feesAt, getEmergency, getRules, getTeamRules, type Emergency, type TeamRules } from '../../lib/settings';
 import { acting, actingFor } from '../../lib/actAs';
 import { DAY_MS, valueAt } from '../../lib/unitValue';
 import { effectiveStatus, spaceLeftCents, type CampaignTimes } from '../browse/campaign';
@@ -58,10 +60,35 @@ export const timesOf = (c: Campaign): CampaignTimes => ({
   targetCapCents: centsToNumber(c.targetCapCents),
 });
 
-/** Row lock kore taja obostha: ek shathe onek invest-eo pool over-fill hoy na */
+/**
+ * Row lock kore taja obostha: ek shathe onek invest-eo pool over-fill hoy na.
+ * Lock ar pora EK query-te (`SELECT *`): Campaign-er kono field-e `@map` nai, tai column = field.
+ */
 export async function lockCampaign(tx: Tx, id: string): Promise<Campaign> {
-  await tx.$queryRaw`SELECT id FROM campaigns WHERE id = ${id} FOR UPDATE`;
-  return tx.campaign.findUniqueOrThrow({ where: { id } });
+  const [row] = await tx.$queryRaw<Campaign[]>`SELECT * FROM campaigns WHERE id = ${id} FOR UPDATE`;
+  if (!row) throw new Error(`campaign ${id} not found`);
+  return row;
+}
+
+/** Invest-er product ar tar shesh round-er campaign, lock chhara (ek query). Pool/status-er asol check shesh-e UPDATE-e */
+export type InvestTarget = Prisma.ListedProductGetPayload<{ include: { campaigns: true } }>;
+
+export async function investTarget(db: Tx, productSlug: string): Promise<InvestTarget | null> {
+  return db.listedProduct.findFirst({
+    where: { slug: productSlug, publishedAt: { lte: new Date() } },
+    include: { campaigns: { orderBy: { round: 'desc' }, take: 1 } },
+  });
+}
+
+/**
+ * Invest-er setting: transaction-er AGE cache theke pora (`lib/settings`), tai tx-er bhitore setting query lage na.
+ * Ekta round trip (cache miss hole), parallel.
+ */
+export type InvestSettings = { emergency: Emergency; transactionFeePercent: number; cancelWindowMinutes: number; teamRules: TeamRules };
+
+export async function investSettings(now: Date): Promise<InvestSettings> {
+  const [emergency, fees, rules, teamRules] = await Promise.all([getEmergency(), feesAt(now), getRules(), getTeamRules()]);
+  return { emergency, transactionFeePercent: fees.transactionFeePercent, cancelWindowMinutes: rules.cancelWindowMinutes, teamRules };
 }
 
 /** Campaign shesh hole shei muhurter pool-i "raised" (porer payout pool komay). Lock kora row-te call koro */
@@ -90,27 +117,69 @@ export type NewInvestment = {
   renewedFromId?: string;
   /** Funding round: lock kora shesh, % ar slot (classic-e nai) */
   round?: { maturesAt: Date; returnPercent: number; slotHours: number | null; resultReason: string | null };
+  /** Round notification-er naam: caller-er hate thakle dao (abar query na) */
+  productName?: string;
 };
 
-/**
- * Available theke taka niye product-er pool-e. Caller age campaign lock kore status ar jayga check korbe.
- * Notun invest (44) ar auto-renew duto-i ei function.
- */
-export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedInvestment> {
-  // Ek-i UPDATE-e Available kome, plan-er ongsho bare; Available kom hole kichui bodlay na
-  const moved = await adjustWallet(tx, n.userId, { availableCents: -n.amountCents, [bucketOf(n.plan)]: n.amountCents });
-  if (!moved) throw new AppError(422, 'insufficient_funds', "You don't have enough Available in your wallet for this amount.");
+/** Investment ar tar bodlano campaign (pool, investor songkha): caller-ke campaign abar porte hoy na */
+export type Opened = ListedInvestment & { campaign: Campaign };
 
-  const earlier = await tx.listedInvestment.findFirst({
-    where: { userId: n.userId, campaignId: n.campaignId, status: { not: 'cancelled' } },
-    select: { id: true },
+/** Notun invest-er campaign shorto, pool-e jog korar UPDATE-er WHERE-e check hoy. `earlyAccess`: team-er age-khola janala */
+export type CampaignGuard = { earlyAccess: boolean };
+
+const notEnoughSpace = (space: number) =>
+  new AppError(409, 'not_enough_space', `Only ${usd(BigInt(space))} of space is left.`, { spaceLeftCents: space });
+
+/** Guard-er UPDATE 0 row: lock kora taja campaign dekhe kon error */
+async function whyNotOpen(tx: Tx, campaignId: string, now: Date) {
+  const fresh = await tx.campaign.findUniqueOrThrow({ where: { id: campaignId } });
+  return effectiveStatus(timesOf(fresh), now.getTime()) === 'paused' ? campaignPaused() : campaignClosed();
+}
+
+/**
+ * Pool-e taka jog, tarpor investor songkha. Ekhanei campaign row lock hoy (COMMIT porjonto).
+ * `guard` dile UPDATE-er WHERE status/somoy check kore, ar cap chharale throw (rollback): lock age nite hoy na.
+ * Investor songkha alada query: pool UPDATE lock pawar POR shuru, tai age commit howa ek-i user-er invest/cancel dekhe.
+ * `none` filter `(productId, userId)` index-e: O(log n + oi user-er oi product-e investment).
+ */
+async function addToPool(tx: Tx, n: NewInvestment, investmentId: string, guard?: CampaignGuard): Promise<Campaign> {
+  const where: Prisma.CampaignWhereInput = guard
+    ? {
+        id: n.campaignId,
+        status: { notIn: ['paused', 'closed', 'completed'] },
+        endsAt: { gt: n.now },
+        ...(guard.earlyAccess ? {} : { OR: [{ status: { not: 'scheduled' } }, { startsAt: { lte: n.now } }] }),
+      }
+    : { id: n.campaignId };
+  const [added] = await tx.campaign.updateManyAndReturn({ where, data: { poolCents: { increment: n.amountCents } } });
+  if (!added) throw guard ? await whyNotOpen(tx, n.campaignId, n.now) : new Error(`campaign ${n.campaignId} not found`);
+  if (guard && added.poolCents > added.targetCapCents) {
+    const before = added.poolCents - n.amountCents;
+    throw notEnoughSpace(spaceLeftCents({ ...timesOf(added), poolCents: centsToNumber(before) }));
+  }
+  const counted = await tx.campaign.updateMany({
+    where: {
+      id: n.campaignId,
+      investments: { none: { productId: n.productId, userId: n.userId, status: { not: 'cancelled' }, id: { not: investmentId } } },
+    },
+    data: { investorCount: { increment: 1 } },
   });
-  const { now, round, ...data } = n;
-  const { transactionFeePercent } = await feesAt(now, tx);
-  const { cancelWindowMinutes } = await getRules(tx);
+  return counted.count ? { ...added, investorCount: added.investorCount + 1 } : added;
+}
+
+/**
+ * Available theke taka niye product-er pool-e. Notun invest (44) ar auto-renew duto-i ei function.
+ * Order: notun row (investment, event, history, ledger: kono lock nai) -> campaign pool (lock) -> wallet.
+ * `guard` dile (notun invest) pool UPDATE-ei status ar cap check; na dile (auto-renew) caller age check kore.
+ * `settings` (transaction-er age pora) dile fee/rule/team rule tx-e pora hoy na; na dile (payout-er auto-renew) tx theke.
+ */
+export async function openInvestment(tx: Tx, n: NewInvestment, settings?: InvestSettings, guard?: CampaignGuard): Promise<Opened> {
+  const { now, round, productName, ...data } = n;
+  const transactionFeePercent = settings ? settings.transactionFeePercent : (await feesAt(now, tx)).transactionFeePercent;
+  const cancelWindowMinutes = settings ? settings.cancelWindowMinutes : (await getRules(tx)).cancelWindowMinutes;
   const maturesAt = round ? round.maturesAt : new Date(now.getTime() + n.lockDays * DAY_MS);
   // Investor team (0021): tokhon je team-e, ar lock shomoy diye gona obodan. Job pore cycle-e jog kore.
-  const team = await stampFor(tx, n.userId, n.amountCents, maturesAt.getTime() - now.getTime());
+  const team = await stampFor(tx, n.userId, n.amountCents, maturesAt.getTime() - now.getTime(), settings?.teamRules);
   const investment = await tx.listedInvestment.create({
     data: {
       ...data,
@@ -125,21 +194,17 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
   });
   if (round && !n.renewedFromId) {
     // Funding round (0016): invest howar shathe investor-ke
-    const product = await tx.listedProduct.findUniqueOrThrow({ where: { id: n.productId }, select: { name: true } });
+    const name = productName ?? (await tx.listedProduct.findUniqueOrThrow({ where: { id: n.productId }, select: { name: true } })).name;
     await notify(tx, {
       userId: n.userId,
       type: 'invested',
       title: `You invested ${usd(n.amountCents)}`,
-      body: `${product.name}. You can cancel within ${ROUND_CANCEL_MINUTES} minutes.`,
+      body: `${name}. You can cancel within ${ROUND_CANCEL_MINUTES} minutes.`,
       link: { kind: 'investment', id: investment.id },
     });
   }
   await tx.listedInvestmentEvent.createMany({
     data: (['invested', 'started'] as const).map((type) => ({ investmentId: investment.id, type, at: now, actorId: acting()?.staffId })),
-  });
-  await tx.campaign.update({
-    where: { id: n.campaignId },
-    data: { poolCents: { increment: n.amountCents }, ...(earlier ? {} : { investorCount: { increment: 1 } }) },
   });
   await tx.walletTransaction.create({
     data: {
@@ -156,7 +221,11 @@ export async function openInvestment(tx: Tx, n: NewInvestment): Promise<ListedIn
   await post(tx, { userId: n.userId, investmentId: investment.id, productId: n.productId, at: now }, [
     { type: 'invest', from: AVAILABLE, to: poolAccount(n.productId), amountCents: n.amountCents },
   ]);
-  return investment;
+  const campaign = await addToPool(tx, n, investment.id, guard);
+  // Ek-i UPDATE-e Available kome, plan-er ongsho bare; Available kom hole kichui bodlay na (throw = puro tx rollback)
+  const moved = await adjustWallet(tx, n.userId, { availableCents: -n.amountCents, [bucketOf(n.plan)]: n.amountCents });
+  if (!moved) throw new AppError(422, 'insufficient_funds', "You don't have enough Available in your wallet for this amount.");
+  return { ...investment, campaign };
 }
 
 export type InvestRequest = {
@@ -169,26 +238,30 @@ export type InvestRequest = {
   autoRenew: boolean;
 };
 
-/** 44: shob check transaction-er bhitore. `view` transaction-er age load kora (pool connection atke na jay) */
-export async function invest(tx: Tx, userId: string, input: InvestRequest, view: ProductView | undefined, now: Date) {
+/** Transaction-er AGE pora (cache ar lock chhara read): setting ar product + shesh campaign */
+export type InvestPreload = { settings: InvestSettings; target: InvestTarget | null };
+
+/**
+ * 44: user-er check transaction-er bhitore; product ar campaign-er check lock chhara (agam error-er jonno),
+ * ar asol status/cap check shesh-e pool UPDATE-e (`addToPool`), tai cap kokhono chharay na.
+ * `view` ar `pre` transaction-er age load kora (cache): pool connection kom shomoy atke thake.
+ * `pre` na dile (script) ager moto tx theke pora.
+ */
+export async function invest(tx: Tx, userId: string, input: InvestRequest, view: ProductView | undefined, now: Date, pre?: InvestPreload): Promise<Opened> {
   const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { kycStatus: true, accountStatus: true } });
   if (user.kycStatus !== 'approved') throw kycRequired();
   if (user.accountStatus === 'frozen' && !actingFor(userId)) throw accountFrozen();
-  const emergency = await getEmergency(tx);
+  const emergency = pre ? pre.settings.emergency : await getEmergency(tx);
   if (emergency.pauseInvestments) throw new ApiError(409, 'campaign_paused', emergency.platformNotice ?? 'Investing is paused for now. Your money is still in your wallet.');
 
-  const product = await tx.listedProduct.findFirst({
-    where: { slug: input.productSlug, publishedAt: { lte: new Date() } },
-    include: { campaigns: { orderBy: { round: 'desc' }, take: 1, select: { id: true } } },
-  });
-  const latest = product?.campaigns[0];
-  if (!product || !latest || !view) throw productNotFound();
-
-  const campaign = await lockCampaign(tx, latest.id);
+  const product = pre ? pre.target : await investTarget(tx, input.productSlug);
+  const campaign = product?.campaigns[0];
+  if (!product || !campaign || !view) throw productNotFound();
   const times = timesOf(campaign);
   let status = effectiveStatus(times, now.getTime());
   // Team early access (dhap 3): 5+ active member-er team public khola-r 4 ghonta age theke
-  if (status === 'scheduled' && (await earlyAccessFor(tx, userId, campaign.startsAt, now))) {
+  const earlyAccess = status === 'scheduled' && (await earlyAccessFor(tx, userId, campaign.startsAt, now));
+  if (earlyAccess) {
     status = campaign.poolCents >= campaign.targetCapCents ? 'fully_funded' : 'live';
   }
   if (status === 'paused') throw campaignPaused();
@@ -207,76 +280,58 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
     throw new ApiError(422, 'above_maximum', `The most you can invest in this product is ${usd(product.maxInvestmentCents)}`);
   }
   const space = spaceLeftCents(times);
-  if (input.amountCents > space) {
-    throw new AppError(409, 'not_enough_space', `Only ${usd(BigInt(space))} of space is left.`, { spaceLeftCents: space });
-  }
+  if (input.amountCents > space) throw notEnoughSpace(space);
 
-  return openInvestment(tx, {
-    userId,
-    productId: product.id,
-    campaignId: campaign.id,
-    plan: input.plan,
-    lockDays: terms ? terms.lockDays : input.lockDays!,
-    amountCents,
-    autoRenew: terms ? false : input.autoRenew,
-    acceptedRiskAt: now,
-    startUnitValue: terms || !view.series ? 1 : valueAt(view.series, now.getTime()),
-    now,
-    ...(terms ? { round: { maturesAt: terms.maturesAt, returnPercent: terms.returnPercent, slotHours: terms.slotHours, resultReason: terms.resultReason } } : {}),
-  });
+  return openInvestment(
+    tx,
+    {
+      userId,
+      productId: product.id,
+      productName: product.name,
+      campaignId: campaign.id,
+      plan: input.plan,
+      lockDays: terms ? terms.lockDays : input.lockDays!,
+      amountCents,
+      autoRenew: terms ? false : input.autoRenew,
+      acceptedRiskAt: now,
+      startUnitValue: terms || !view.series ? 1 : valueAt(view.series, now.getTime()),
+      now,
+      ...(terms ? { round: { maturesAt: terms.maturesAt, returnPercent: terms.returnPercent, slotHours: terms.slotHours, resultReason: terms.resultReason } } : {}),
+    },
+    pre?.settings,
+    { earlyAccess },
+  );
 }
 
 /* ---------------------------------- cancel --------------------------------- */
 
 /**
  * 45 (investor: nijer, 15 minute) ar A101 (admin: je kono "active"). Puro taka Available-e, fee nai.
- * Investor dubar cancel korle ek-i cancelled investment ferot.
+ * Investor dubar cancel korle ek-i cancelled investment ferot (`campaign` tokhon null: kichu bodlay ni).
  */
 export async function cancelInvestment(
   tx: Tx,
   id: string,
   by: { investorId: string } | { adminId: string },
   now: Date,
-): Promise<ListedInvestment> {
+): Promise<ListedInvestment & { campaign: Campaign | null }> {
   const adminId = 'adminId' in by ? by.adminId : null;
   const refuse = () => (adminId ? new ApiError(409, 'not_active', 'Only an active investment can be cancelled.') : cancelWindowPassed());
   const where: Prisma.ListedInvestmentWhereInput = 'investorId' in by ? { id, userId: by.investorId } : { id };
-  const found = await tx.listedInvestment.findFirst({ where });
-  if (!found) throw investmentNotFound();
-  if (found.status === 'cancelled' && !adminId) return found;
-
-  const claimed = await tx.listedInvestment.updateMany({
-    where: { id, status: 'active', maturesAt: { gt: now }, ...(adminId ? {} : { cancellableUntil: { gte: now } }) },
+  // Claim ar notun row EK query-te; na hole tokhon-i kharap path-er jonno pora
+  const [investment] = await tx.listedInvestment.updateManyAndReturn({
+    where: { ...where, status: 'active', maturesAt: { gt: now }, ...(adminId ? {} : { cancellableUntil: { gte: now } }) },
     data: { status: 'cancelled', cancelledAt: now },
   });
-  const investment = await tx.listedInvestment.findUniqueOrThrow({ where: { id } });
-  if (claimed.count !== 1) {
-    // Parallel cancel: onno request age korese
-    if (investment.status === 'cancelled' && !adminId) return investment;
+  if (!investment) {
+    const found = await tx.listedInvestment.findFirst({ where });
+    if (!found) throw investmentNotFound();
+    // Age-i cancel (ba parallel cancel): ek-i answer
+    if (found.status === 'cancelled' && !adminId) return { ...found, campaign: null };
     throw refuse();
   }
 
-  const { userId, productId, campaignId, amountCents } = investment;
-  const campaign = await lockCampaign(tx, campaignId);
-  // Round-er taka company-te gele pool theke ferot deya jay na
-  if (investment.returnPercent !== null && campaign.releasedCents > 0n) {
-    throw new ApiError(409, 'round_released', "This round's money was already sent to the company.");
-  }
-  const back = await adjustWallet(tx, userId, { availableCents: amountCents, [bucketOf(investment.plan)]: -amountCents });
-  if (!back) throw new Error(`investment ${id}: invested balance is smaller than the investment`);
-
-  const others = await tx.listedInvestment.findFirst({ where: { userId, campaignId, status: { not: 'cancelled' } }, select: { id: true } });
-  await tx.campaign.update({
-    where: { id: campaignId },
-    data: {
-      poolCents: { decrement: amountCents < campaign.poolCents ? amountCents : campaign.poolCents },
-      ...(!others && campaign.investorCount > 0 ? { investorCount: { decrement: 1 } } : {}),
-      // Campaign bondho hoyar por cancel: "raised" theke-o bad
-      ...(campaign.raisedAtCloseCents !== null && campaign.raisedAtCloseCents >= amountCents
-        ? { raisedAtCloseCents: { decrement: amountCents } }
-        : {}),
-    },
-  });
+  const { userId, productId, amountCents } = investment;
   await tx.listedInvestmentEvent.create({ data: { investmentId: id, type: 'cancelled', at: now, actorId: adminId } });
   await tx.walletTransaction.create({
     data: {
@@ -293,23 +348,58 @@ export async function cancelInvestment(
   await post(tx, { userId, investmentId: id, productId, at: now, actorId: adminId }, [
     { type: 'invest_cancel', from: poolAccount(productId), to: AVAILABLE, amountCents },
   ]);
+  // Lock ekhan theke COMMIT porjonto: campaign -> wallet
+  const campaign = await takeFromPool(tx, investment);
+  const back = await adjustWallet(tx, userId, { availableCents: amountCents, [bucketOf(investment.plan)]: -amountCents });
+  if (!back) throw new Error(`investment ${id}: invested balance is smaller than the investment`);
   // Team cycle-e gona hoye thakle (admin cancel, cancel shomoy-er pore) obodan bad
   await uncountInvestment(tx, investment);
-  return investment;
+  return { ...investment, campaign };
+}
+
+/**
+ * Cancel-er pool theke bad, EK UPDATE-e (ekhanei campaign lock): pool-er beshi kome na, campaign bondho-r por
+ * "raised" theke-o bad, ar round-er taka company-te gele (releasedCents > 0) 0 row = throw.
+ * Tarpor investor songkha: lock pawar POR alada query, tai age commit howa ek-i user-er invest dekhe.
+ */
+async function takeFromPool(tx: Tx, i: ListedInvestment): Promise<Campaign> {
+  const roundOnly = i.returnPercent !== null ? Prisma.sql`AND "releasedCents" <= 0` : Prisma.empty;
+  const [updated] = await tx.$queryRaw<Campaign[]>`
+    UPDATE campaigns SET
+      "poolCents" = "poolCents" - LEAST(${i.amountCents}, "poolCents"),
+      "raisedAtCloseCents" = CASE WHEN "raisedAtCloseCents" >= ${i.amountCents} THEN "raisedAtCloseCents" - ${i.amountCents} ELSE "raisedAtCloseCents" END
+    WHERE id = ${i.campaignId} ${roundOnly}
+    RETURNING *`;
+  // Round-er taka company-te gele pool theke ferot deya jay na
+  if (!updated) throw new ApiError(409, 'round_released', "This round's money was already sent to the company.");
+  const left = await tx.campaign.updateMany({
+    where: {
+      id: i.campaignId,
+      investorCount: { gt: 0 },
+      investments: { none: { productId: i.productId, userId: i.userId, status: { not: 'cancelled' } } },
+    },
+    data: { investorCount: { decrement: 1 } },
+  });
+  return left.count ? { ...updated, investorCount: updated.investorCount - 1 } : updated;
 }
 
 /* -------------------------------- auto-renew ------------------------------- */
 
-/** 46: shudhu running investment-e */
+/**
+ * 46: shudhu running investment-e. Shadharon path EK query (bodlao ar row ferot);
+ * na bodlale tokhon-i pora, kon error ta bujhte.
+ */
 export async function setAutoRenew(userId: string, id: string, autoRenew: boolean, db: Tx): Promise<ListedInvestment> {
-  // Funding round investment-e auto-renew nai
+  // Funding round investment-e auto-renew nai: `returnPercent: null` shudhu classic
+  const [changed] = await db.listedInvestment.updateManyAndReturn({
+    where: { id, userId, status: { in: [...RUNNING] }, ...(autoRenew ? { returnPercent: null } : {}) },
+    data: { autoRenew },
+  });
+  if (changed) return changed;
   const current = await db.listedInvestment.findFirst({ where: { id, userId } });
-  if (current && autoRenew && isRoundInvestment(current)) {
+  if (!current) throw investmentNotFound();
+  if (autoRenew && isRoundInvestment(current)) {
     throw validationError({ autoRenew: 'A funding round investment cannot renew.' }, 'A funding round investment cannot renew.');
   }
-  const changed = await db.listedInvestment.updateMany({ where: { id, userId, status: { in: [...RUNNING] } }, data: { autoRenew } });
-  const investment = await db.listedInvestment.findFirst({ where: { id, userId } });
-  if (!investment) throw investmentNotFound();
-  if (changed.count !== 1) throw validationError({ autoRenew: 'This investment has ended.' }, 'This investment has ended.');
-  return investment;
+  throw validationError({ autoRenew: 'This investment has ended.' }, 'This investment has ended.');
 }

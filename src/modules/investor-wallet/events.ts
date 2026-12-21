@@ -6,7 +6,7 @@
  *  - $20-er kom ba bhul coin/network: `failed`, balance bodlay na, ferot-o na
  */
 import { audience, withLive } from '../../lib/live';
-import { Prisma } from '@prisma/client';
+import { Prisma, type DepositAddress } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { notify } from '../notifications/service';
@@ -44,9 +44,9 @@ async function applyEvent(providerName: string, event: ProviderEvent): Promise<E
 
 async function deposit(tx: Tx, e: Extract<ProviderEvent, { type: 'deposit' }>, providerName: string): Promise<EventOutcome> {
   // Address kar: network bhul hole-o investor khuje failed dekhai
-  const owners = await tx.depositAddress.findMany({
-    where: { address: { equals: e.address, mode: 'insensitive' } },
-  });
+  // lower(address) = lower(...) form-e likhle 0027-er expression index kaje lage (Prisma-r insensitive ILIKE seta pare na)
+  const owners = await tx.$queryRaw<Pick<DepositAddress, 'userId' | 'asset' | 'network' | 'address'>[]>`
+    SELECT "userId", asset, network, address FROM deposit_addresses WHERE lower(address) = lower(${e.address})`;
   const matching = owners.filter((o) => sameAddress(o.network, o.address, e.address));
   const exact = matching.find((o) => o.asset === e.asset && o.network === e.network);
   const owner = exact ?? matching[0];

@@ -83,7 +83,7 @@ const teamOf = (db: Db, userId: string) =>
 export async function earlyAccessFor(db: Db, userId: string, startsAt: Date, now: Date): Promise<boolean> {
   const m = await teamOf(db, userId);
   if (!m || m.team.status !== 'active') return false;
-  const r = await getTeamRules(db);
+  const r = await getTeamRules(); // cache theke: tx diye porle cache bypass, tx-e +1 query
   return benefitsFor(m.team.activeMembers, r).earlyAccess && inEarlyWindow(startsAt, now, r.earlyAccessHours);
 }
 
@@ -91,7 +91,7 @@ export async function earlyAccessFor(db: Db, userId: string, startsAt: Date, now
 export async function feeWaiverFor(db: Db, userId: string): Promise<boolean> {
   const m = await teamOf(db, userId);
   if (!m || m.team.status !== 'active') return false;
-  return benefitsFor(m.team.activeMembers, await getTeamRules(db)).feeWaiver;
+  return benefitsFor(m.team.activeMembers, await getTeamRules()).feeWaiver;
 }
 
 /** Team page ar /me-r progress bar. Team page-e kono taka-r shongkha nai, tai "active" howar $ niyom /benefits-e */

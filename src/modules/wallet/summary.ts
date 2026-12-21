@@ -9,12 +9,14 @@ import { iso } from '../vestora/core/format';
 import { releaseExpired } from '../investor-wallet/withdrawals';
 
 export async function investorWalletSummary(userId: string) {
-  await releaseExpired({ userId }); // code confirm na kora withdraw-er hold chhere
   const now = await clockNow();
-  const [w, upcoming] = await Promise.all([
-    prisma.investorWallet.findUnique({ where: { userId } }),
+  const findWallet = () => prisma.investorWallet.findUnique({ where: { userId } });
+  let [w, upcoming] = await Promise.all([
+    findWallet(),
     prisma.listedInvestment.groupBy({ by: ['plan'], where: { userId, status: 'active', maturesAt: { gt: now } }, _min: { maturesAt: true } }),
   ]);
+  // Code confirm na kora withdraw-er hold `pending`-e thake: pending na thakle chharar kichu nai (ek round trip bache)
+  if (w && w.pendingCents > 0n && (await releaseExpired({ userId })) > 0) w = await findWallet();
   const next = (plan: string) => {
     const at = upcoming.find((u) => u.plan === plan)?._min.maturesAt;
     return at ? iso(at) : null;

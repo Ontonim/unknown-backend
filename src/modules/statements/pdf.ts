@@ -5,7 +5,8 @@
  * Simabaddhota: PDF-er built-in Helvetica font (embed hoy na), tai puro PDF/UA na; ar shudhu Latin (WinAnsi) okkhor,
  * baki "?" hoye jay. PDF/UA ba Bangla lagle embedded font-wala library lagbe.
  */
-import { deflateSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { deflate } from 'node:zlib';
 
 export type Align = 'left' | 'right';
 export type Block =
@@ -164,8 +165,12 @@ function layout(blocks: Block[]) {
 
 const xml = (text: string) => text.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'));
 
-export function renderPdf(title: string, blocks: Block[]): Buffer {
+const deflateAsync = promisify(deflate);
+
+/** Page-er content compress libuv thread pool-e, parallel (`deflateSync` main thread atkato, onno request opekkha korto) */
+export async function renderPdf(title: string, blocks: Block[]): Promise<Buffer> {
   const { pages, root } = layout(blocks);
+  const compressed = await Promise.all(pages.map((p) => deflateAsync(Buffer.from(p.ops.join('\n'), 'latin1'))));
   const objects: Buffer[] = [];
   const reserve = () => objects.push(Buffer.alloc(0)); // object number = index (1 theke)
   const set = (n: number, body: string) => (objects[n - 1] = Buffer.from(body, 'latin1'));
@@ -207,12 +212,12 @@ export function renderPdf(title: string, blocks: Block[]): Buffer {
   );
   set(structRoot!, `<< /Type /StructTreeRoot /K [${nodeIds.get(root)} 0 R] /ParentTree ${parentTree} 0 R /ParentTreeNextKey ${pages.length} >>`);
   set(parentTree!, `<< /Nums [${pages.map((p, i) => `${i} [${p.tagged.map((node) => `${nodeIds.get(node)} 0 R`).join(' ')}]`).join(' ')}] >>`);
-  pages.forEach((p, i) => {
+  pages.forEach((_page, i) => {
     set(
       pageIds[i]!,
       `<< /Type /Page /Parent ${pageTree} 0 R /MediaBox [0 0 ${PAGE.width} ${PAGE.height}] /Resources << /Font << /F1 ${regular} 0 R /F2 ${bold} 0 R >> >> /Contents ${contentIds[i]} 0 R /StructParents ${i} /Tabs /S >>`,
     );
-    stream(contentIds[i]!, '/Filter /FlateDecode', deflateSync(Buffer.from(p.ops.join('\n'), 'latin1')));
+    stream(contentIds[i]!, '/Filter /FlateDecode', compressed[i]!);
   });
 
   const chunks: Buffer[] = [Buffer.from('%PDF-1.7\n%\xE2\xE3\xCF\xD3\n', 'latin1')];

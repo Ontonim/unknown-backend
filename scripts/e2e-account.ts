@@ -314,12 +314,7 @@ export async function accountChecks({ base, call, expect, signUp, admin }: Accou
   const investors = await prisma.listedInvestment.findMany({ where: { userId: { not: holder.id } }, distinct: ['userId'], select: { userId: true } });
   assert.ok(investors.length > 5);
   for (const { userId } of investors) {
-    const [wallet, txns, investments] = await Promise.all([
-      prisma.investorWallet.findUniqueOrThrow({ where: { userId } }),
-      prisma.walletTransaction.findMany({ where: { userId } }),
-      prisma.listedInvestment.findMany({ where: { userId } }),
-    ]);
-    const b = balancesAt(future, txns, investments);
+    const [wallet, b] = await Promise.all([prisma.investorWallet.findUniqueOrThrow({ where: { userId } }), balancesAt(userId, future)]);
     assert.deepEqual([b.available, b.invested], [wallet.availableCents, wallet.inHighRiskCents + wallet.lockedLowRiskCents], userId);
   }
 

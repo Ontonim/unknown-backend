@@ -4,7 +4,7 @@
  */
 import { Router } from 'express';
 import { z } from 'zod';
-import type { ListedInvestment, Prisma } from '@prisma/client';
+import type { Campaign, ListedInvestment, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
 import { centsToNumber, CURRENCY } from '../../lib/cents';
@@ -14,7 +14,7 @@ import type { Plan } from '../../lib/payout';
 import { DAY_MS, estimateReturns } from '../../lib/unitValue';
 import { authenticate, requireRole } from '../../middleware/auth';
 import { effectiveStatus } from '../browse/campaign';
-import { catalog, patchCampaign } from '../browse/catalog';
+import { catalogIndex, patchCampaign } from '../browse/catalog';
 import { ApiError, parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { portfolioSummary, productViews, RUNNING, toInvestment, toInvestments, type ProductView } from './dto';
@@ -25,6 +25,8 @@ import {
   cancelInvestment,
   invest,
   investmentNotFound,
+  investSettings,
+  investTarget,
   kycRequired,
   lockDaysField,
   planField,
@@ -43,11 +45,12 @@ const idOf = (raw: unknown) => {
 
 const one = async (row: ListedInvestment, now: Date) => (await toInvestments([row], now))[0]!;
 
-/** Pool bodlale product page shathe shathe notun songkha dekhay (puro catalog abar load na kore) */
-async function refreshCampaign(campaignId: string) {
-  const c = await prisma.campaign.findUniqueOrThrow({ where: { id: campaignId } });
+/**
+ * Pool bodlale product page shathe shathe notun songkha dekhay (puro catalog abar load na kore).
+ * Transaction-er UPDATE-er ferot deya campaign theke: commit-er por abar porte hoy na.
+ */
+const refreshCampaign = (c: Campaign) =>
   patchCampaign(c.productId, { poolCents: centsToNumber(c.poolCents), investorCount: c.investorCount });
-}
 
 /* ------------------------------- 28. estimate ------------------------------- */
 
@@ -62,7 +65,7 @@ const estimateQuery = z.object({
 investRouter.get('/products/:slug/estimate', ...investor, async (req, res) => {
   if (req.auth!.kycStatus !== 'approved') throw kycRequired();
   const q = parse(estimateQuery, { ...req.query, amount: req.query.amountCents });
-  const product = (await catalog()).find((p) => p.slug === String(req.params.slug));
+  const product = (await catalogIndex()).bySlug.get(String(req.params.slug));
   if (!product) throw productNotFound();
   const now = await clockNow();
   if (effectiveStatus(product.campaign, now.getTime()) !== 'live') throw campaignClosed();
@@ -121,17 +124,19 @@ investRouter.post('/investments', ...investor, async (req, res) => {
   const body = parse(investBody, req.body);
   const userId = req.auth!.id;
   const now = await clockNow();
-  // Transaction-er age load (cache). Product na paoa gele-o replay cholte hobe, tai error bhitore
-  const listed = (await catalog()).find((p) => p.slug === body.productSlug);
+  // Transaction-er age load (cache ar lock chhara read): product view, setting, product + campaign.
+  // Product na paoa gele-o replay cholte hobe, tai error bhitore
+  const [{ bySlug }, settings, target] = await Promise.all([catalogIndex(), investSettings(now), investTarget(prisma, body.productSlug)]);
+  const listed = bySlug.get(body.productSlug);
   const view: ProductView | undefined = listed && (await productViews([listed.id], now)).get(listed.id);
 
-  let campaignId: string | null = null;
+  let campaign: Campaign | null = null;
   const result = await runIdempotent(req, async (tx) => {
-    const row = await invest(tx, userId, body, view, now);
-    campaignId = row.campaignId;
-    return { status: 201, body: toInvestment(row, view!, now) };
+    const opened = await invest(tx, userId, body, view, now, { settings, target });
+    campaign = opened.campaign;
+    return { status: 201, body: toInvestment(opened, view!, now) };
   });
-  if (campaignId && !result.replayed) await refreshCampaign(campaignId);
+  if (campaign && !result.replayed) await refreshCampaign(campaign);
   res.status(result.status).json(result.body);
 });
 
@@ -144,13 +149,13 @@ investRouter.post('/investments/:id/cancel', ...investor, async (req, res) => {
   const own = await prisma.listedInvestment.findFirst({ where: { id, userId }, select: { productId: true } });
   const view = own ? (await productViews([own.productId], now)).get(own.productId) : undefined;
 
-  let campaignId: string | null = null;
+  let campaign: Campaign | null = null;
   const result = await runIdempotent(req, async (tx) => {
-    const row = await cancelInvestment(tx, id, { investorId: userId }, now);
-    campaignId = row.campaignId;
-    return { status: 200, body: toInvestment(row, view!, now) };
+    const cancelled = await cancelInvestment(tx, id, { investorId: userId }, now);
+    campaign = cancelled.campaign;
+    return { status: 200, body: toInvestment(cancelled, view!, now) };
   });
-  if (campaignId && !result.replayed) await refreshCampaign(campaignId);
+  if (campaign && !result.replayed) await refreshCampaign(campaign);
   res.status(result.status).json(result.body);
 });
 
@@ -216,18 +221,25 @@ investRouter.get('/investments/:id', ...investor, async (req, res) => {
 
 /** Round investment-er dhap (0016): investor shudhu dhap dekhe, admin/company-r taka na */
 investRouter.get('/investments/:id/progress', ...investor, async (req, res) => {
-  const row = await mine(req.params.id, req.auth!.id);
-  if (row.returnPercent === null) return void res.json({ steps: [] });
-  const campaign = await prisma.campaign.findUniqueOrThrow({ where: { id: row.campaignId } });
-  res.json({ steps: await investmentSteps(prisma, row, campaign, await clockNow()) });
+  const id = idOf(req.params.id);
+  const userId = req.auth!.id;
+  // Investment ar tar campaign parallel (ek round trip); campaign-o shudhu nijer investment diye khoja
+  const [row, campaign, now] = await Promise.all([
+    mine(id, userId),
+    prisma.campaign.findFirst({ where: { investments: { some: { id, userId } } } }),
+    clockNow(),
+  ]);
+  if (row.returnPercent === null || !campaign) return void res.json({ steps: [] });
+  res.json({ steps: await investmentSteps(prisma, row, campaign, now) });
 });
 
 /** Eki muhurter event ei krome */
 const EVENT_ORDER = ['invested', 'started', 'calculating', 'cancelled', 'paid_out', 'renewed'];
 
 investRouter.get('/investments/:id/events', ...investor, async (req, res) => {
-  const row = await mine(req.params.id, req.auth!.id);
-  const events = await prisma.listedInvestmentEvent.findMany({ where: { investmentId: row.id } });
+  const id = idOf(req.params.id);
+  // Malikana check ar event parallel: event shudhu `mine` thik hole pathano hoy
+  const [, events] = await Promise.all([mine(id, req.auth!.id), prisma.listedInvestmentEvent.findMany({ where: { investmentId: id } })]);
   res.json(
     events
       .sort((a, b) => a.at.getTime() - b.at.getTime() || EVENT_ORDER.indexOf(a.type) - EVENT_ORDER.indexOf(b.type))
