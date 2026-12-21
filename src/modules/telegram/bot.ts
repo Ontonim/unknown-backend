@@ -28,6 +28,8 @@ const MARK = 'telegram_wd:';
 const SWEEP_MS = 5_000;
 const CODE_WAIT_MS = 3 * 60_000;
 const MAX_WRONG = 5;
+/** Telegram-er choto kaj (button muche fela, code delete): fail holeo asol kaj chole, kintu log thake */
+const softFail = (what: string) => (err: unknown) => logger.warn({ err: err instanceof Error ? err.message : 'failed' }, what);
 
 const waiting = new Map<number, { id: string; until: number }>(); // chat -> je withdraw-er code chaichi
 const wrong = new Map<string, number>(); // staff -> bhul code
@@ -175,7 +177,7 @@ export async function sweep() {
       } else {
         if (now.text && !(await toAll(chats, now.text)).length) continue;
         if (mark.last === 'review') {
-          for (const x of mark.messages) await tg('editMessageReplyMarkup', { chat_id: x.chat, message_id: x.id, reply_markup: { inline_keyboard: [] } }).catch(() => undefined);
+          for (const x of mark.messages) await tg('editMessageReplyMarkup', { chat_id: x.chat, message_id: x.id, reply_markup: { inline_keyboard: [] } }).catch(softFail('telegram button clear failed'));
         }
       }
       if (now.final) await prisma.appSetting.deleteMany({ where: { key: MARK + w.id } });
@@ -217,7 +219,7 @@ async function askCode(chatId: number, id: string, now: number) {
 
 async function takeCode(chatId: number, messageId: number, code: string, now: number) {
   // Code chat-e pore thakuk na
-  await tg('deleteMessage', { chat_id: chatId, message_id: messageId }).catch(() => undefined);
+  await tg('deleteMessage', { chat_id: chatId, message_id: messageId }).catch(softFail('telegram code delete failed'));
   const staff = await staffOfChat(chatId);
   if (!staff) return void (await say(chatId, NOT_CONNECTED));
   const ask = waiting.get(chatId);
@@ -259,7 +261,7 @@ async function takeCode(chatId: number, messageId: number, code: string, now: nu
 export async function handleUpdate(u: TgUpdate, now = Date.now()) {
   const cb = u.callback_query;
   if (cb) {
-    await tg('answerCallbackQuery', { callback_query_id: cb.id }).catch(() => undefined);
+    await tg('answerCallbackQuery', { callback_query_id: cb.id }).catch(softFail('telegram callback answer failed'));
     const chat = cb.message?.chat;
     const id = /^c:([0-9a-f-]{36})$/.exec(cb.data ?? '')?.[1];
     if (!chat || chat.type !== 'private' || cb.from.id !== chat.id || !id) return;

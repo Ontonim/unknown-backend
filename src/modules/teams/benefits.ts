@@ -13,7 +13,7 @@ import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { clockNow } from '../../lib/clock';
 import { getTeamRules, type TeamRules } from '../../lib/settings';
-import { notificationRow, notify, teamsMuted } from '../notifications/service';
+import { notificationRow, notifyMany, teamsMuted } from '../notifications/service';
 import { isRoundProduct } from '../invest/round';
 import { benefitLevel, benefitsFor, inEarlyWindow } from './rules';
 import { checkMilestones } from './recruit';
@@ -69,7 +69,7 @@ export async function refreshBenefits(tx: Tx, teamId: string): Promise<boolean> 
   if (level === team.benefitLevel) return active !== team.activeMembers;
   const n = benefitNotice(team, team.benefitLevel, level, active, r);
   const members = await tx.teamMember.findMany({ where: { teamId }, select: { userId: true } });
-  for (const m of members) await notify(tx, { userId: m.userId, ...n, link: { kind: 'team', id: team.slug } });
+  await notifyMany(tx, members.map((m) => ({ userId: m.userId, ...n, link: { kind: 'team' as const, id: team.slug } })));
   await tx.teamEvent.create({ data: { teamId, type: level > team.benefitLevel ? 'benefit_unlocked' : 'benefit_lost', meta: { level, activeMembers: active } } });
   return true;
 }

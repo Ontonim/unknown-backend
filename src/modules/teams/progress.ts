@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma';
 import { getTeamRules } from '../../lib/settings';
 import { ApiError, forbidden } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
-import { boardProgress, boardRows, openCycleOf, type BoardRow } from './cycles';
+import { boardProgress, openCycleOf, rankedBoard, type BoardRow } from './cycles';
 import { benefitsOf } from './benefits';
 import { rewardStateOf } from './rewards';
 import { canManage, cycleState, needPercent, percentOf } from './rules';
@@ -174,7 +174,7 @@ export async function remind(slug: string, userId: string, username: string) {
 /* -------------------------------- leaderboard -------------------------------- */
 
 const rankOf = async (teamId: string) => {
-  const [row] = await boardRows(prisma, { teamId });
+  const row = (await rankedBoard()).byId.get(teamId);
   return row ? Number(row.rank) : null;
 };
 
@@ -196,11 +196,12 @@ const boardDto = (r: BoardRow, mine: boolean) => {
 
 /** GET /api/teams/leaderboard */
 export async function leaderboard(userId: string, limit: number) {
-  const [rows, member] = await Promise.all([
-    boardRows(prisma, { limit }),
+  const [board, member] = await Promise.all([
+    rankedBoard(),
     prisma.teamMember.findUnique({ where: { userId }, select: { teamId: true } }),
   ]);
-  const mine = member ? (await boardRows(prisma, { teamId: member.teamId }))[0] : undefined;
+  const rows = board.rows.slice(0, limit);
+  const mine = member ? board.byId.get(member.teamId) : undefined;
   return {
     teams: rows.map((r) => boardDto(r, r.id === member?.teamId)),
     myTeam: mine ? boardDto(mine, true) : null,

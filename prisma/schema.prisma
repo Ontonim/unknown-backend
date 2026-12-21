@@ -744,6 +744,7 @@ model CryptoWithdrawal {
   fromAddress     String?
   broadcastAt     DateTime?
   chainNote       String?
+  chainSeenAt     DateTime? // 0026: watcher chain-e safol dekhechhe; leavingCents RPC na kore etai dekhe
 
   user User @relation(fields: [userId], references: [id], onDelete: Restrict)
 
@@ -837,6 +838,7 @@ model ListedInvestment {
   @@index([status, maturesAt, id]) // payout job
   @@index([productId, userId])
   @@index([campaignId, status])
+  // 0026: team tick-er partial index ("cancellableUntil") WHERE "teamCountedAt" IS NULL AND "teamId" IS NOT NULL, shudhu migration SQL-e
   @@map("listed_investments")
 }
 
@@ -885,6 +887,7 @@ model PlatformLedgerEntry {
   @@index([fromAccount])
   @@index([toAccount])
   @@index([at(sort: Desc), id(sort: Desc)])
+  @@index([reference]) // 0026: chain deposit-e reserve top-up khoja
   @@map("platform_ledger")
 }
 
@@ -1363,6 +1366,7 @@ model VRegistration {
   @@index([email])
   @@index([phone])
   @@index([invitationId])
+  @@index([createdAt]) // 0026: ghonta-r cleanup
   @@map("vestora_registrations")
 }
 
@@ -1400,6 +1404,7 @@ model VLoginAttempt {
   lockedUntil DateTime?
   updatedAt   DateTime  @default(now())
 
+  @@index([updatedAt]) // 0026: ghonta-r cleanup
   @@map("vestora_login_attempts")
 }
 

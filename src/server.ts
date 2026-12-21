@@ -4,7 +4,7 @@ process.env.UV_THREADPOOL_SIZE ??= '8';
 import http from 'node:http';
 import { env } from './config/env';
 import { logger } from './lib/logger';
-import { prisma } from './lib/prisma';
+import { disconnectPrisma } from './lib/prisma';
 import { redis, cacheMode } from './lib/cache';
 import { initRealtime, closeRealtime } from './lib/realtime';
 import { createApp } from './app';
@@ -39,7 +39,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info(`${signal} received, shutting down gracefully...`);
-  stopScheduler();
+  await stopScheduler().catch((err) => logger.warn({ err }, 'scheduler lease release failed'));
   stopVestoraCleanup();
   stopWalletCleanup();
   stopChainWatcher();
@@ -48,7 +48,7 @@ async function shutdown(signal: string) {
   force.unref();
   server.close(async () => {
     await closeRealtime().catch(() => undefined);
-    await prisma.$disconnect().catch(() => undefined);
+    await disconnectPrisma().catch(() => undefined);
     redis?.disconnect();
     process.exit(0);
   });

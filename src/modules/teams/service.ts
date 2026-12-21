@@ -12,7 +12,7 @@ import { normalizeMobile } from '../auth/schema';
 import { notify, type NotificationType } from '../notifications/service';
 import { canManage, canRemove, moderatorLimit, moderatorsToDemote, pickSuccessor, visibleMembers } from './rules';
 import { getTeamRules } from '../../lib/settings';
-import { boardRows, closeCycles, memberJoined, memberLeft } from './cycles';
+import { closeCycles, memberJoined, memberLeft, rankedBoard } from './cycles';
 import { benefitsOf } from './benefits';
 import { teamFeatures } from './recruit';
 import { noteReferrer, tellReferrals } from './commission';
@@ -170,24 +170,35 @@ export async function passLeadership(tx: Tx, team: InvestorTeam, leaderId: strin
 export const logoUrl = (t: Pick<InvestorTeam, 'id' | 'logoKey'>) =>
   t.logoKey ? `${apiPublicUrl}/api/team-logos/${t.id}?v=${encodeURIComponent(t.logoKey.split('/').pop()!.slice(0, 8))}` : null;
 
-async function teamCard(db: Db, t: InvestorTeam) {
-  const leader = await db.teamMember.findFirst({ where: { teamId: t.id, role: 'leader' }, select: { user: { select: { username: true } } } });
-  return { slug: t.slug, name: t.name, description: t.description, logoUrl: logoUrl(t), memberCount: t.memberCount, leader: leader?.user.username ?? null };
+/** Onek team-er leader-er username ek query-te: teamId -> username */
+async function leadersOf(db: Db, teamIds: string[]) {
+  const rows = teamIds.length
+    ? await db.teamMember.findMany({ where: { teamId: { in: teamIds }, role: 'leader' }, select: { teamId: true, user: { select: { username: true } } } })
+    : [];
+  return new Map(rows.map((r) => [r.teamId, r.user.username]));
 }
 
-const joinDto = async (r: { id: string; kind: TeamJoinKind; expiresAt: Date; createdAt: Date; team: InvestorTeam }) => ({
-  id: r.id, kind: r.kind, createdAt: iso(r.createdAt), expiresAt: iso(r.expiresAt), team: await teamCard(prisma, r.team),
+const cardOf = (t: InvestorTeam, leaders: Map<string, string>) => ({
+  slug: t.slug, name: t.name, description: t.description, logoUrl: logoUrl(t), memberCount: t.memberCount, leader: leaders.get(t.id) ?? null,
+});
+
+async function teamCard(db: Db, t: InvestorTeam) {
+  return cardOf(t, await leadersOf(db, [t.id]));
+}
+
+const joinDto = (r: { id: string; kind: TeamJoinKind; expiresAt: Date; createdAt: Date; team: InvestorTeam }, leaders: Map<string, string>) => ({
+  id: r.id, kind: r.kind, createdAt: iso(r.createdAt), expiresAt: iso(r.expiresAt), team: cardOf(r.team, leaders),
 });
 
 /** Team page: je dekhche tar role onujayi */
 export async function teamView(slug: string, userId: string) {
   const team = await prisma.investorTeam.findUnique({ where: { slug } });
   if (!team || team.status === 'closed') throw noTeam();
-  const [rows, mine, pending, [board]] = await Promise.all([
+  const [rows, mine, pending, board] = await Promise.all([
     prisma.teamMember.findMany({ where: { teamId: team.id }, include: { user: { select: { username: true } } }, orderBy: [{ role: 'asc' }, { joinedAt: 'asc' }] }),
     prisma.teamMember.findUnique({ where: { userId }, select: { teamId: true } }),
     prisma.teamJoinRequest.findMany({ where: { teamId: team.id, userId, ...live() } }),
-    boardRows(prisma, { teamId: team.id }),
+    rankedBoard().then((b) => b.byId.get(team.id)),
   ]);
   const role = rows.find((m) => m.userId === userId)?.role ?? null;
   const shown = visibleMembers(rows, { userId, role }, team.memberVisibility);
@@ -222,9 +233,11 @@ export async function myTeams(userId: string) {
     prisma.teamMember.findUnique({ where: { userId }, include: { team: true } }),
     prisma.teamJoinRequest.findMany({ where: { userId, ...live(), team: { status: 'active' } }, include: { team: true }, orderBy: { createdAt: 'desc' }, take: 100 }),
   ]);
-  const open = await Promise.all(rows.map(joinDto));
+  // Shob team-er leader ekbare (ager moto invite proti ekta query na)
+  const leaders = await leadersOf(prisma, [...new Set([...rows.map((r) => r.teamId), ...(member ? [member.teamId] : [])])]);
+  const open = rows.map((r) => joinDto(r, leaders));
   return {
-    team: member ? { ...(await teamCard(prisma, member.team)), myRole: member.role } : null,
+    team: member ? { ...cardOf(member.team, leaders), myRole: member.role } : null,
     invites: open.filter((r) => r.kind === 'invite'),
     requests: open.filter((r) => r.kind === 'request'),
   };

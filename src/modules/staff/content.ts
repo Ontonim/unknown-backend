@@ -215,12 +215,29 @@ export async function runDataLateTick() {
     select: { id: true, productId: true, product: { select: { name: true, companyId: true } } },
     take: 200,
   });
+  // Ek query-te mark: shudhu notun bosha gula ferot ashe (age mail hoye thakle bad)
+  const added = stuck.length
+    ? await prisma.appSetting.createManyAndReturn({ data: stuck.map((i) => ({ key: STUCK + i.id, value: '1' })), skipDuplicates: true, select: { key: true } })
+    : [];
+  const fresh = new Set(added.map((a) => a.key));
   const told = new Set<string>();
   for (const i of stuck) {
-    const added = await prisma.appSetting.createMany({ data: [{ key: `stuck_mailed:${i.id}`, value: '1' }], skipDuplicates: true });
-    if (!added.count || told.has(i.productId)) continue;
+    if (!fresh.has(STUCK + i.id) || told.has(i.productId)) continue;
     told.add(i.productId);
     await mailOwners(i.product.companyId, `Payouts are waiting: ${i.product.name}`, `Investors' payouts for ${i.product.name} are waiting for sales data.`);
   }
+  await dropStuckMarks(now);
   return { mailed };
+}
+
+const STUCK = 'stuck_mailed:';
+const STUCK_SWEEP_MS = 3_600_000;
+let lastStuckSweep = 0;
+
+/** Ghonta-y ekbar: payout hoye gele (ar calculating na) mark muche, jate app_settings bhore na jay */
+async function dropStuckMarks(now: Date) {
+  if (now.getTime() - lastStuckSweep < STUCK_SWEEP_MS) return;
+  lastStuckSweep = now.getTime();
+  await prisma.$executeRaw`DELETE FROM app_settings s WHERE s.key LIKE ${STUCK + '%'}
+    AND NOT EXISTS (SELECT 1 FROM listed_investments i WHERE i.id = substring(s.key FROM ${STUCK.length + 1}) AND i.status = 'calculating')`;
 }

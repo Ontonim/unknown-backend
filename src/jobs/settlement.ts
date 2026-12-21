@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
 import { audience, withLive } from '../lib/live';
-import { prisma } from '../lib/prisma';
+import { asJob, prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
 import { clockNow } from '../lib/clock';
 import { taka, toMarket, toStaff, toUser } from '../lib/events';
@@ -42,23 +44,25 @@ export async function runSettlementTick(): Promise<TickResult> {
   });
   result.closedProducts = closed.count;
 
-  // 2) Payouts (batch-e batch-e, overdue shob shesh na hoa porjonto)
-  const skipped = new Set<string>();
+  // 2) Payouts (batch-e batch-e, overdue shob shesh na hoa porjonto).
+  // Keyset cursor (maturesAt, id): skip kora row ar abar ashe na, ar query-te notIn list bare na. O(N) mot.
+  let after: { maturesAt: Date; id: string } | null = null;
   for (let guard = 0; guard < 500; guard++) {
-    const due = await prisma.investment.findMany({
-      where: { status: 'ACTIVE', maturesAt: { lte: now }, id: { notIn: [...skipped] }, product: { frozen: false } },
-      orderBy: { maturesAt: 'asc' },
+    const cursor: Prisma.InvestmentWhereInput = after
+      ? { OR: [{ maturesAt: { gt: after.maturesAt } }, { maturesAt: after.maturesAt, id: { gt: after.id } }] }
+      : {};
+    const due: { id: string; maturesAt: Date }[] = await prisma.investment.findMany({
+      where: { status: 'ACTIVE', maturesAt: { lte: now }, product: { frozen: false }, ...cursor },
+      orderBy: [{ maturesAt: 'asc' }, { id: 'asc' }],
       take: BATCH,
-      select: { id: true },
+      select: { id: true, maturesAt: true },
     });
     if (due.length === 0) break;
+    after = due[due.length - 1]!;
     for (const { id } of due) {
       const r = await payoutInvestment(id, now);
       if (r === 'paid') result.paid++;
-      else if (r === 'shortfall') {
-        result.shortfall++;
-        skipped.add(id);
-      } else skipped.add(id);
+      else if (r === 'shortfall') result.shortfall++;
     }
   }
 
@@ -175,9 +179,41 @@ export async function settleProduct(productId: string): Promise<boolean> {
 let timer: NodeJS.Timeout | null = null;
 let running = false;
 
+/**
+ * Leader lease (`app_settings`): onek server-e shudhu ekta scheduler chalay. Je lease dhore ache se-i renew kore;
+ * lease purono hole (leader bondho) onno server ney. Advisory lock na, karon transaction pooler-e session lock thake na.
+ */
+const LEADER_KEY = 'scheduler_leader';
+const instanceId = randomUUID();
+const leaseSec = () => Math.max(env.SCHEDULER_INTERVAL_SEC * 4, 120);
+
+async function holdLease(): Promise<boolean> {
+  const rows = await prisma.$queryRaw<{ value: string }[]>`
+    INSERT INTO app_settings (key, value, "updatedAt") VALUES (${LEADER_KEY}, ${instanceId}, (now() AT TIME ZONE 'utc'))
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = EXCLUDED."updatedAt"
+    WHERE app_settings.value = EXCLUDED.value OR app_settings."updatedAt" < (now() AT TIME ZONE 'utc') - make_interval(secs => ${leaseSec()}::float8)
+    RETURNING value`;
+  return rows.length === 1;
+}
+
+/** Shutdown-e lease chhere dey, jate onno server shathe shathe nite pare */
+async function releaseLease() {
+  await prisma.appSetting.deleteMany({ where: { key: LEADER_KEY, value: instanceId } });
+}
+
 async function safeTick() {
   if (running) return; // ager tick ekhono cholche
   running = true;
+  try {
+    if (await holdLease()) await asJob(runJobs);
+  } catch (err) {
+    logger.error({ err }, 'scheduler lease failed');
+  } finally {
+    running = false;
+  }
+}
+
+async function runJobs() {
   // Duto alada: ekta fail korleo onno-ta chole
   await runSettlementTick().catch((err) => logger.error({ err }, 'settlement tick failed')); // purono BDT marketplace
   // Live: kichu bodlale admin, company (market shune) ar chhoya investor-ra shathe shathe dekhe
@@ -189,7 +225,6 @@ async function safeTick() {
   await runDataLateTick().catch((err) => logger.error({ err }, 'data late job failed')); // admin doc 04
   await withLive('treasury', [audience.staff], runLedgerCheckTick, (r) => r !== null).catch((err) => logger.error({ err }, 'ledger check failed')); // admin doc 09, ghonta-y
   await sendPendingEmails().catch((err) => logger.error({ err }, 'email job failed')); // demo: console
-  running = false;
 }
 
 /** Server chalu hole ekbar sathe sathe (catch-up) ar tarpor protibar SCHEDULER_INTERVAL_SEC-e */
@@ -201,7 +236,8 @@ export function startScheduler() {
   logger.info(`settlement scheduler started (every ${env.SCHEDULER_INTERVAL_SEC}s)`);
 }
 
-export function stopScheduler() {
+export async function stopScheduler(): Promise<void> {
   if (timer) clearInterval(timer);
   timer = null;
+  await releaseLease();
 }
