@@ -111,6 +111,8 @@ export function createApp() {
   app.use('/api/notifications', notificationsRouter);
   app.use('/api/teams', teamsRouter); // investor team
   app.use('/api/team-logos', teamLogosRouter);
+  // Investor wallet (doc 05) AGE: `walletRouter`-er router-level `authenticate` na hole protita request-e dubar cholto
+  app.use('/api/wallet', investorWalletRouter);
   app.use('/api/wallet', walletRouter);
   app.use('/api/deposits', depositsRouter);
   app.use('/api/withdrawals', withdrawalsRouter);
@@ -119,8 +121,7 @@ export function createApp() {
   app.use('/api/legacy/investments', investmentsRouter); // purono BDT (age /api/investments chilo)
   app.use('/api/legacy/portfolio', portfolioRouter);
   app.use('/api/legacy/admin', adminRouter); // purono BDT (age /api/admin chilo)
-  // Investor wallet (doc 05), browse (doc 04), invest ar portfolio (doc 06, 07)
-  app.use('/api/wallet', investorWalletRouter);
+  // Withdrawal address (doc 05), browse (doc 04), invest ar portfolio (doc 06, 07)
   app.use('/api/withdrawal-addresses', withdrawalAddressRouter);
   app.use('/api', investRouter);
   app.use('/api', browseRouter);

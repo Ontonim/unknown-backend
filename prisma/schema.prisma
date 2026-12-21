@@ -93,6 +93,10 @@ model User {
   // admin user list: cursor pagination + filter
   @@index([createdAt(sort: Desc), id(sort: Desc)])
   @@index([role, status])
+  // 0028: investor search ar legacy /users-er contains (ILIKE/LIKE '%q%') trigram
+  @@index([username(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([mobile(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([email(ops: raw("gin_trgm_ops"))], type: Gin)
   @@map("users")
 }
 
@@ -277,6 +281,7 @@ model KycCheck {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([submittedAt, userId])
+  @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin) // 0028: investor search
   @@map("kyc_checks")
 }
 
@@ -633,6 +638,7 @@ model WalletTransaction {
   @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([userId, type, createdAt(sort: Desc), id(sort: Desc)])
   @@index([withdrawalId])
+  // 0028: txHash equals insensitive-er index (lower("txHash")), shudhu migration SQL-e
   @@map("wallet_transactions")
 }
 
@@ -889,6 +895,7 @@ model PlatformLedgerEntry {
   @@index([toAccount])
   @@index([at(sort: Desc), id(sort: Desc)])
   @@index([reference]) // 0026: chain deposit-e reserve top-up khoja
+  @@index([companyId]) // 0028: companyFunding / companiesBehind
   @@map("platform_ledger")
 }
 
@@ -1846,6 +1853,7 @@ model StaffSession {
   staff StaffUser @relation(fields: [staffId], references: [id], onDelete: Cascade)
 
   @@index([staffId, revokedAt])
+  @@index([usedRefresh], type: Gin) // 0028: refresh reuse check (usedRefresh has)
   @@map("staff_sessions")
 }
 

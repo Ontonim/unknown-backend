@@ -54,5 +54,6 @@ test('live: a new investor sign-up reaches admins only', () => {
   run('/api/auth/register', 409); // failed: nothing
   stopStaff();
   stopMarket();
-  assert.deepEqual(got, ['staff:signups', 'staff:signups']);
+  // Ditiyo sign-up ek second-er moddhe: coalesce hoye janala shesh-e jay (stop-er pore), tai ekhane ekta
+  assert.deepEqual(got, ['staff:signups']);
 });

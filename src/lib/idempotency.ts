@@ -60,9 +60,8 @@ export async function runIdempotent(req: Request, work: Work): Promise<Idempoten
     return { status: row.statusCode, body: row.response, replayed: true };
   };
 
-  const saved = await prisma.idempotencyKey.findUnique({ where });
-  if (saved) return replay(saved);
-
+  // Age alada findUnique nai: prothombar-er request (beshirbhag) ek round trip kom. Key thakle niche
+  // insert P2002 dey, tokhon saved answer pora hoy (shudhu retry-te ekta query beshi)
   try {
     return await prisma.$transaction(async (tx) => {
       // Age key insert: parallel request ekhanei atke jay (unique index)

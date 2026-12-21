@@ -24,6 +24,16 @@ if (redis) {
 
 export const cacheMode: 'redis' | 'memory' = redis ? 'redis' : 'memory';
 
+/** Cache fail holeo request DB theke chole, kintu chupchap na: minute-e sorbocho ekta warn (Redis down hole log bhore na) */
+const WARN_EVERY_MS = 60_000;
+let lastWarnAt = 0;
+function cacheFailed(op: string, err: unknown): void {
+  const now = Date.now();
+  if (now - lastWarnAt < WARN_EVERY_MS) return;
+  lastWarnAt = now;
+  logger.warn({ err, op }, 'cache failed, using DB');
+}
+
 export async function cacheGet<T>(key: string): Promise<T | null> {
   try {
     if (redis) {
@@ -32,12 +42,13 @@ export async function cacheGet<T>(key: string): Promise<T | null> {
     }
     const e = mem.get(key);
     if (!e) return null;
-    if (e.exp < Date.now()) {
-      mem.delete(key);
-      return null;
-    }
+    mem.delete(key);
+    if (e.exp < Date.now()) return null;
+    // LRU: hit hole Map-er shesh-e jay, tai bhora thakle shobcheye kom bebohrito-ta age jay. O(1)
+    mem.set(key, e);
     return JSON.parse(e.v) as T;
-  } catch {
+  } catch (err) {
+    cacheFailed('get', err);
     return null;
   }
 }
@@ -51,10 +62,11 @@ export async function cacheSet(key: string, value: unknown, ttlSec: number): Pro
       await redis.set(key, raw, 'EX', ttl);
       return;
     }
+    mem.delete(key);
     if (mem.size >= MEM_MAX) mem.delete(mem.keys().next().value as string);
     mem.set(key, { v: raw, exp: Date.now() + ttl * 1000 });
-  } catch {
-    /* soft-fail */
+  } catch (err) {
+    cacheFailed('set', err);
   }
 }
 
@@ -68,8 +80,8 @@ export async function cacheDel(...keys: string[]): Promise<void> {
       return;
     }
     keys.forEach((k) => mem.delete(k));
-  } catch {
-    /* soft-fail */
+  } catch (err) {
+    cacheFailed('del', err);
   }
 }
 
@@ -78,7 +90,8 @@ export async function cacheVersion(ns: string): Promise<number> {
   try {
     if (redis) return Number((await redis.get(`ver:${ns}`)) ?? 1);
     return memCounters.get(ns) ?? 1;
-  } catch {
+  } catch (err) {
+    cacheFailed('version', err);
     return 1;
   }
 }
@@ -90,8 +103,8 @@ export async function cacheBump(ns: string): Promise<void> {
       return;
     }
     memCounters.set(ns, (memCounters.get(ns) ?? 1) + 1);
-  } catch {
-    /* soft-fail */
+  } catch (err) {
+    cacheFailed('bump', err);
   }
 }
 

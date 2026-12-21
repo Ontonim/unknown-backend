@@ -28,10 +28,43 @@ bus.setMaxListeners(0); // protiti khola tab ekta listener
 
 let seq = 0;
 
+/**
+ * Ek audience + type + product-er event COALESCE_MS-e sorbocho duto: prothom-ta shathe shathe,
+ * janala-r moddhe aro asle shesh-e ekta. Burst-e (onek invest ek shathe) protiti khola screen
+ * protiti write-e refetch kore na. Publish O(1); memory O(cholti janala).
+ */
+const COALESCE_MS = 1_000;
+type Window = { audience: string; type: string; productId?: string; pending: boolean };
+const windows = new Map<string, Window>();
+
+function emitNow(a: string, type: string, productId?: string): void {
+  bus.emit(a, { id: seq, type, ...(productId ? { productId } : {}), at: Date.now() } satisfies LiveEvent);
+}
+
+function closeWindow(key: string): void {
+  const w = windows.get(key);
+  windows.delete(key);
+  // Janala-r moddhe notun change hoyeche: shesh-e ekta, ar notun janala khole
+  if (w?.pending) emitCoalesced(w.audience, w.type, w.productId);
+}
+
+function emitCoalesced(a: string, type: string, productId?: string): void {
+  const key = `${a}|${type}|${productId ?? ''}`;
+  const open = windows.get(key);
+  if (open) {
+    open.pending = true;
+    return;
+  }
+  emitNow(a, type, productId);
+  windows.set(key, { audience: a, type, productId, pending: false });
+  setTimeout(() => closeWindow(key), COALESCE_MS).unref();
+}
+
 /** Change commit howar por dako. Ek audience ek event-e ekbar-i pay. */
 export function publish(audiences: Iterable<string>, type: string, productId?: string): void {
-  const event: LiveEvent = { id: ++seq, type, ...(productId ? { productId } : {}), at: Date.now() };
-  for (const a of new Set(audiences)) bus.emit(a, event);
+  // seq protibar bare (coalesce holeo), tai liveVersion-er cache key shathe shathe bodlay
+  seq++;
+  for (const a of new Set(audiences)) emitCoalesced(a, type, productId);
 }
 
 /** Shesh event-er id: cache-er key-te dile change-er por purono uttor ashe na */

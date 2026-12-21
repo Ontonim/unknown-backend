@@ -6,7 +6,7 @@ import { prisma } from '../../lib/prisma';
 import { fakeVerify, hashPassword, verifyPassword } from '../../lib/password';
 import { ApiError, notFoundError, parse, validationError } from '../vestora/core/errors';
 import { iso, newToken, sha256 } from '../vestora/core/format';
-import { ACCESS_MS, appUrl, IDLE_MS, mail, mailAdmins, MAX_SESSION_MS, record, staffAuth, staffDto, STEP_UP_MS, type Actor } from './core';
+import { ACCESS_MS, appUrl, forgetStaffAuth, IDLE_MS, mail, mailAdmins, MAX_SESSION_MS, record, staffAuth, staffDto, STEP_UP_MS, type Actor } from './core';
 import { decryptSecret, encryptSecret, newSecret, otpauthUrl, verifyTotp } from './totp';
 
 const CHALLENGE_MS = 5 * 60_000;
@@ -46,8 +46,12 @@ export function mailInvite(s: { email: string; kind: string }, token: string, su
   void mail(s.email, subject, `${subject}\n${link}\nThe link works for 7 days.`);
 }
 
-export const endSessions = (db: Prisma.TransactionClient | typeof prisma, staffId: string | string[]) =>
-  db.staffSession.updateMany({ where: { staffId: Array.isArray(staffId) ? { in: staffId } : staffId, revokedAt: null }, data: { revokedAt: new Date() } });
+/** Write request DB theke pore (shathe shathe atke); cache mucha porar request-er jonno */
+export async function endSessions(db: Prisma.TransactionClient | typeof prisma, staffId: string | string[]): Promise<Prisma.BatchPayload> {
+  const ended = await db.staffSession.updateMany({ where: { staffId: Array.isArray(staffId) ? { in: staffId } : staffId, revokedAt: null }, data: { revokedAt: new Date() } });
+  forgetStaffAuth(staffId);
+  return ended;
+}
 
 async function challenge(staffId: string) {
   const token = `chl_${newToken()}`;
@@ -199,6 +203,7 @@ staffRouter.post('/auth/logout', staffAuth, async (req, res) => {
     await tx.staffSession.update({ where: { id: req.staff!.sessionId }, data: { revokedAt: new Date() } });
     await record(tx, req, { action: 'auth.sign_out', entity: 'StaffUser', entityId: req.staff!.id, label: req.staff!.name, companyId: req.staff!.companyId });
   });
+  forgetStaffAuth(req.staff!.id);
   res.status(204).end();
 });
 

@@ -30,6 +30,17 @@ const authKey = (id: string) => `auth:user:${id}`;
 /** Status/role change hole (suspend etc.) cache muche dao, tahole poroborti request-e-i kaj korbe */
 export const invalidateAuthUser = (id: string) => cacheDel(authKey(id));
 
+/** User-er role/status (30s cache). Request auth ar Socket.IO handshake dutoi ek-i key: reconnect burst-e DB-te jay na */
+export async function cachedAuthUser(id: string): Promise<AuthUser | null> {
+  const { data } = await cacheGetOrSet<AuthUser | null>(authKey(id), 30, () =>
+    prisma.user.findUnique({
+      where: { id },
+      select: { id: true, publicId: true, username: true, role: true, status: true, kycStatus: true },
+    }),
+  );
+  return data;
+}
+
 /**
  * Bearer access token verify kore.
  * Role/status DB (30s cache) theke ashe, token-er role claim-er upor bharsha kora hoy na,
@@ -50,22 +61,14 @@ async function resolveUser(req: Request): Promise<AuthUser> {
   const { sub, sid } = claims;
 
   // User ar session ek shathe pora hoy (cache miss-e ek round trip bache)
-  const [{ data: user }, alive] = await Promise.all([
-    cacheGetOrSet<AuthUser | null>(authKey(sub), 30, () =>
-      prisma.user.findUnique({
-        where: { id: sub },
-        select: { id: true, publicId: true, username: true, role: true, status: true, kycStatus: true },
-      }),
-    ),
-    sid ? sessionAlive(sid) : true,
-  ]);
+  const [user, alive] = await Promise.all([cachedAuthUser(sub), sid ? sessionAlive(sid) : true]);
   if (!user) throw ended();
   if (user.status === 'SUSPENDED') throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Please contact support.');
   if (user.status !== 'ACTIVE') throw new AppError(403, 'OTP_REQUIRED', 'Confirm your phone number first.');
   // Sign out, password bodol ba device muchle ei token ar chole na. (sid chhara purono token 15 minute-e nijei shesh)
   if (sid) {
     if (!alive) throw ended();
-    await touchSession(sid);
+    touchSession(sid, user.id);
   }
   return { ...user, sessionId: sid };
 }

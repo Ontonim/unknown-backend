@@ -2,7 +2,7 @@
 import { getRules } from '../../lib/settings';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import type { Prisma, UnitValueFormula } from '@prisma/client';
+import { Prisma, type UnitValueFormula } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { clockNow } from '../../lib/clock';
 import { DAY_MS, floorTo, intervalMs, valueAt, type Interval } from '../../lib/unitValue';
@@ -14,7 +14,7 @@ import { iso, newId } from '../vestora/core/format';
 import { readMultipart } from '../vestora/core/upload';
 import { actorOf, assertStepUp, offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from './core';
 import { findProduct, productOf } from './products';
-import { intervalAt, salesRowDto, sameValues, unusual, valuesOf, writeRows, type RowValues, type RowWrite } from './sales-rows';
+import { intervalAt, salesRowDto, sameValues, unusualCheck, valuesOf, writeRows, type RowValues, type RowWrite } from './sales-rows';
 import { applyChange, transact } from './unit-values';
 
 type Product = Awaited<ReturnType<typeof findProduct>>;
@@ -22,23 +22,49 @@ const formulasOf = (productId: string) => prisma.unitValueFormula.findMany({ whe
 
 /* ---------------------------------- status -------------------------------- */
 
-/** Late: porer period shesh howar ek interval por-o row nai (admin docs 04) */
-export async function salesStatus(productId: string, now: Date) {
-  const [last, formulas, campaign] = await Promise.all([
-    prisma.salesRow.findFirst({ where: { productId }, orderBy: { period: 'desc' }, select: { period: true, interval: true } }),
-    formulasOf(productId),
-    prisma.campaign.findFirst({ where: { productId }, orderBy: { round: 'asc' }, select: { startsAt: true } }),
+export type SalesStatus = { lastPeriod: string | null; expectedBy: string | null; late: boolean };
+
+/**
+ * Late: porer period shesh howar ek interval por-o row nai (admin docs 04). Onek product ek shathe: shesh row
+ * `DISTINCT ON`, formula ar prothom campaign `IN` diye, mot 4 query (product proti 3 + rules-er bodole), Map join.
+ */
+export async function salesStatuses(productIds: string[], now: Date): Promise<Map<string, SalesStatus>> {
+  const ids = [...new Set(productIds)];
+  if (!ids.length) return new Map();
+  const [lasts, formulas, campaigns, { dataLateAfterMinutes }] = await Promise.all([
+    prisma.$queryRaw<{ productId: string; period: Date; interval: string }[]>`
+      SELECT DISTINCT ON ("productId") "productId", period, "interval" FROM sales_rows
+      WHERE "productId" IN (${Prisma.join(ids)}) ORDER BY "productId", period DESC`,
+    prisma.unitValueFormula.findMany({ where: { productId: { in: ids } }, orderBy: { effectiveFrom: 'asc' } }),
+    prisma.campaign.findMany({ where: { productId: { in: ids } }, orderBy: [{ productId: 'asc' }, { round: 'asc' }], distinct: ['productId'], select: { productId: true, startsAt: true } }),
+    getRules(),
   ]);
-  const width = intervalMs((last?.interval as Interval) ?? intervalAt(formulas, now.getTime()));
-  const lastPeriod = last?.period.getTime() ?? (campaign ? floorTo(campaign.startsAt.getTime(), width) - width : null);
-  if (lastPeriod === null) return { lastPeriod: null, expectedBy: null, late: false };
-  const expectedBy = lastPeriod + 2 * width;
-  return {
-    lastPeriod: last ? iso(last.period) : null,
-    expectedBy: iso(new Date(expectedBy)),
-    late: now.getTime() > expectedBy + (await getRules()).dataLateAfterMinutes * 60_000,
-  };
+  const lastOf = new Map(lasts.map((r) => [r.productId, r]));
+  const startOf = new Map(campaigns.map((c) => [c.productId, c.startsAt]));
+  const formulasOfProduct = new Map<string, UnitValueFormula[]>();
+  for (const f of formulas) {
+    const list = formulasOfProduct.get(f.productId);
+    if (list) list.push(f);
+    else formulasOfProduct.set(f.productId, [f]);
+  }
+  return new Map(
+    ids.map((id): [string, SalesStatus] => {
+      const last = lastOf.get(id);
+      const startsAt = startOf.get(id);
+      const width = intervalMs((last?.interval as Interval) ?? intervalAt(formulasOfProduct.get(id) ?? [], now.getTime()));
+      const lastPeriod = last?.period.getTime() ?? (startsAt ? floorTo(startsAt.getTime(), width) - width : null);
+      if (lastPeriod === null) return [id, { lastPeriod: null, expectedBy: null, late: false }];
+      const expectedBy = lastPeriod + 2 * width;
+      return [id, {
+        lastPeriod: last ? iso(last.period) : null,
+        expectedBy: iso(new Date(expectedBy)),
+        late: now.getTime() > expectedBy + dataLateAfterMinutes * 60_000,
+      }];
+    }),
+  );
 }
+
+export const salesStatus = async (productId: string, now: Date) => (await salesStatuses([productId], now)).get(productId)!;
 
 /* ---------------------------------- A50, A51 ------------------------------ */
 
@@ -97,7 +123,7 @@ salesRouter.put('/:id/sales/:period', permit('sales.write'), async (req, res) =>
     });
     return saved!;
   });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   res.json(salesRowDto(row));
 });
 
@@ -162,7 +188,7 @@ async function previewCsv(p: Product, text: string): Promise<ImportRow[]> {
   for (const x of parsed) {
     if (x.values) history.set(x.period!.getTime(), { period: x.period!, revenueCents: BigInt(x.values.revenueCents), profitCents: BigInt(x.values.profitCents) });
   }
-  const all = [...history.values()];
+  const isUnusual = unusualCheck([...history.values()]);
   const { unusualValueFactor } = await getRules();
 
   return parsed.map((x): ImportRow => {
@@ -178,7 +204,7 @@ async function previewCsv(p: Product, text: string): Promise<ImportRow[]> {
       row: x.row,
       period,
       action: old ? 'change' : 'new',
-      message: unusual({ period: x.period!, ...values }, all, unusualValueFactor),
+      message: isUnusual({ period: x.period!, ...values }, unusualValueFactor),
       before: old ? valuesOf(old) : null,
       after: values,
     };
@@ -243,15 +269,17 @@ salesRouter.post('/:id/sales/import/:importId/commit', permit('sales.write'), as
           return { ...r.after!, period, interval: intervalAt(formulas, period.getTime()) };
         });
       await writeRows(tx, p.id, writes, actorOf(req));
+      // Audit-e prothom 200: age kete tarpor Map lookup (ager protita write-e rows.find, O(N²))
+      const before = new Map(rows.map((r) => [r.period, r.before]));
       await record(tx, req, {
         action: 'sales.write', entity: 'SalesImport', entityId: found.id, label: p.name, companyId: p.companyId,
-        changes: writes.map((w) => ({ field: iso(w.period), before: rows.find((r) => r.period === iso(w.period))?.before ?? null, after: w.revenueCents })).slice(0, 200),
+        changes: writes.slice(0, 200).map((w) => ({ field: iso(w.period), before: before.get(iso(w.period)) ?? null, after: w.revenueCents })),
       });
       return tx.salesImport.update({ where: { id: found.id }, data: { rows: rows as unknown as Prisma.InputJsonValue, summary: summaryOf(rows) } });
     },
     { maxWait: 10_000, timeout: 120_000 },
   );
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   res.json(importDto(committed));
 });
 
@@ -285,7 +313,19 @@ async function adminCandles(productId: string, from: Date, to: Date, now: Date, 
   const product = await db.listedProduct.findUniqueOrThrow({ where: { id: productId }, include: seriesInclude });
   const series = seriesOf(product, now.getTime());
   if (!series) return [];
-  const paid = await db.listedInvestment.findMany({ where: { productId, status: 'paid_out' }, select: { createdAt: true, maturesAt: true } });
+  // Shudhu range-er candle-e lage emon paid investment: shuru/shesh [from, to + 2 din) (period shesh + width porjonto, width <= 1 din)
+  const near = { gte: from, lt: new Date(to.getTime() + 2 * DAY_MS) };
+  const paid = await db.listedInvestment.findMany({
+    where: { productId, status: 'paid_out', OR: [{ createdAt: near }, { maturesAt: near }] },
+    select: { createdAt: true, maturesAt: true },
+  });
+  // width -> paid investment-er shuru/shesh-er period boundary: candle proti O(1) (ager protita candle-e shob investment)
+  const usedAt = new Map<number, Set<number>>();
+  const usedBoundaries = (width: number) => {
+    let set = usedAt.get(width);
+    if (!set) usedAt.set(width, (set = new Set(paid.flatMap((i) => [floorTo(i.createdAt.getTime(), width), floorTo(i.maturesAt.getTime(), width)]))));
+    return set;
+  };
   const edits = new Map(product.overrides.map((o) => [o.t.getTime(), o]));
   const manual = new Set(product.manual.map((m) => m.period.getTime()));
   let previous = series.startValue;
@@ -305,7 +345,7 @@ async function adminCandles(productId: string, from: Date, to: Date, now: Date, 
       source: edit || manual.has(period.start) ? 'manual' : 'formula',
       editedBy: edit?.editedBy ?? null,
       // Paid-out investment ei period-er sesh value diye shuru ba sesh hoyeche
-      usedInPayouts: paid.some((i) => floorTo(i.createdAt.getTime(), width) === period.end || floorTo(i.maturesAt.getTime(), width) === period.end),
+      usedInPayouts: usedBoundaries(width).has(period.end),
     });
   }
   return out;
@@ -421,7 +461,7 @@ adminUnitValueRouter.put('/:id/unit-value-formula', permit('unit_value.edit'), s
       }],
     });
   });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   res.json(formulaDto(await formulasOf(p.id), now));
 });
 
@@ -438,7 +478,7 @@ async function editSeries(req: Request, p: Product, body: { settlePayouts?: bool
     if (!body.dryRun && body.settlePayouts === undefined && (used || result.settlement.investmentsAffected > 0)) throw needSettleChoice();
     return result;
   });
-  if (!body.dryRun) invalidateCatalog();
+  if (!body.dryRun) invalidateCatalog(p.id);
   return result;
 }
 
@@ -530,6 +570,6 @@ testSalesRouter.post('/:id/generate-sales', async (req, res) => {
     await writeRows(tx, p.id, rows, actorOf(req));
     await record(tx, req, { action: 'test.generate_sales', entity: 'ListedProduct', entityId: p.id, label: p.name, companyId: p.companyId });
   }, { maxWait: 10_000, timeout: 120_000 });
-  invalidateCatalog();
+  invalidateCatalog(p.id);
   res.json({ created: rows.length });
 });

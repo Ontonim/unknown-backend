@@ -32,12 +32,17 @@ export async function investmentRows(rows: ListedInvestment[], now: Date) {
   // Calculation-e jei product lage, shudhu segulo, ek shathe
   const needed = [...new Set(rows.filter((r) => r.status === 'paid_out' || isStuckRow(r)).map((r) => r.productId))];
   const loaded = new Map<string, LoadedProduct>(await mapLimit(needed, 3, async (id) => [id, await loadProduct(id, now)] as const));
+  // Join Map diye: O(n) (ager loop-e `.find`, O(n²))
+  const userOf = new Map(users.map((u) => [u.id, u]));
+  const companyOf = new Map(products.map((p) => [p.id, p.companyId]));
+  const staffName = new Map(staff.map((s) => [s.id, s.name]));
+  const actorOfInvestment = new Map(invested.map((e) => [e.investmentId, e.actorId])); // (investmentId, type) unique
 
   const result = [];
   for (const [i, r] of rows.entries()) {
-    const user = users.find((u) => u.id === r.userId)!;
+    const user = userOf.get(r.userId)!;
     const investor = { id: r.userId, name: user.kycCheck?.fullName ?? user.username };
-    const adminId = invested.find((e) => e.investmentId === r.id)?.actorId;
+    const adminId = actorOfInvestment.get(r.id);
     const paid = r.status === 'paid_out';
     const isStuck = isStuckRow(r);
 
@@ -52,10 +57,10 @@ export async function investmentRows(rows: ListedInvestment[], now: Date) {
       status: statusAt(r, now),
       investor,
       productId: r.productId,
-      companyId: products.find((x) => x.id === r.productId)!.companyId,
+      companyId: companyOf.get(r.productId)!,
       transactionFeePercent: r.feePercent,
       createdBy: adminId
-        ? { kind: 'admin', id: adminId, name: staff.find((s) => s.id === adminId)?.name ?? 'Admin', onBehalfOf: { kind: 'investor', ...investor } }
+        ? { kind: 'admin', id: adminId, name: staffName.get(adminId) ?? 'Admin', onBehalfOf: { kind: 'investor', ...investor } }
         : { kind: 'investor', ...investor, onBehalfOf: null },
       calculation: {
         startUnitValue: r.startUnitValue,

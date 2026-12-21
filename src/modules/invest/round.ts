@@ -67,21 +67,6 @@ export function percentInX(percent: number, t: Pick<SlotTerm, 'minX' | 'maxX'>) 
   return x >= t.minX - 1e-9 && x <= t.maxX + 1e-9;
 }
 
-/**
- * Company-r hisab ei round-e (admin docs 09): positive = admin company-ke debe, negative = company admin-ke debe.
- * round net - cholti investment-er lav (loss hole jog) - reserve-er dena. Reserve-er ghatti ba ferot eta bodlay na.
- */
-export async function roundBalanceCents(db: Tx | PrismaClient, campaign: Campaign): Promise<bigint> {
-  const running = await db.listedInvestment.findMany({
-    where: { campaignId: campaign.id, status: { in: [...RUNNING] } },
-    select: { amountCents: true, returnPercent: true },
-  });
-  const profit = running.reduce((n, i) => n + roundProfitCents(i.amountCents, i.returnPercent ?? 0), 0n);
-  const net = await accountNet(db, roundAccount(campaign.id));
-  const debt = campaign.reserveCents - campaign.reserveRepaidCents;
-  return net - profit - (debt > 0n ? debt : 0n);
-}
-
 /** Percent 2 decimal porjonto, basis point-e */
 const basisPoints = (percent: number) => BigInt(Math.round(percent * 100));
 
@@ -146,13 +131,64 @@ export type RoundMoney = {
 
 /** Cholti investment ar round net ek shathe (prisma-y 1 round trip; tx-e ek connection-e pore pore) */
 export async function roundMoney(db: Tx | PrismaClient, campaign: Campaign, plan: string): Promise<RoundMoney> {
-  const [running, roundNetCents] = await Promise.all([
+  const [running, roundNet] = await Promise.all([
     db.listedInvestment.findMany({
       where: { campaignId: campaign.id, status: { in: [...RUNNING] } },
       select: { amountCents: true, returnPercent: true },
     }),
     accountNet(db, roundAccount(campaign.id)),
   ]);
+  return moneyOf(campaign, plan, running, roundNet);
+}
+
+/**
+ * Round money ar company-r hisab ei round-e (admin docs 09), `balanceCents`: positive = admin company-ke debe,
+ * negative = company admin-ke debe. round net - cholti investment-er lav (loss hole jog) - reserve-er dena.
+ */
+export type RoundMoneyWithBalance = RoundMoney & { balanceCents: bigint };
+type RunningRow = { amountCents: bigint; returnPercent: number | null };
+
+/**
+ * Onek campaign-er round money 3 ta query-te (campaign proti 6 query-r bodole): cholti investment ek `findMany`,
+ * round account-er net duto `groupBy`, tarpor Map join. Query O(1), kaj O(I + R).
+ * Investment row-e ana hoy (SQL SUM na) karon lav protita row-e alada kate (roundProfitCents), tai shongkha huhu ek.
+ */
+export async function roundMoneyMany(
+  db: Tx | PrismaClient,
+  items: { campaign: Campaign; plan: string }[],
+): Promise<Map<string, RoundMoneyWithBalance>> {
+  if (!items.length) return new Map();
+  const ids = [...new Set(items.map((x) => x.campaign.id))];
+  const accounts = ids.map(roundAccount);
+  const [running, into, out] = await Promise.all([
+    db.listedInvestment.findMany({
+      where: { campaignId: { in: ids }, status: { in: [...RUNNING] } },
+      select: { campaignId: true, amountCents: true, returnPercent: true },
+    }),
+    db.platformLedgerEntry.groupBy({ by: ['toAccount'], where: { toAccount: { in: accounts } }, _sum: { amountCents: true } }),
+    db.platformLedgerEntry.groupBy({ by: ['fromAccount'], where: { fromAccount: { in: accounts } }, _sum: { amountCents: true } }),
+  ]);
+  const byCampaign = new Map<string, RunningRow[]>();
+  for (const r of running) {
+    const list = byCampaign.get(r.campaignId);
+    if (list) list.push(r);
+    else byCampaign.set(r.campaignId, [r]);
+  }
+  const net = new Map<string, bigint>();
+  for (const r of into) net.set(r.toAccount, (net.get(r.toAccount) ?? 0n) + (r._sum.amountCents ?? 0n));
+  for (const r of out) net.set(r.fromAccount, (net.get(r.fromAccount) ?? 0n) - (r._sum.amountCents ?? 0n));
+  return new Map(
+    items.map(({ campaign, plan }) => {
+      const rows = byCampaign.get(campaign.id) ?? [];
+      const roundNet = net.get(roundAccount(campaign.id)) ?? 0n;
+      const money = moneyOf(campaign, plan, rows, roundNet);
+      // owed - running = cholti investment-er lav (loss hole negative)
+      return [campaign.id, { ...money, balanceCents: roundNet - (money.owedCents - money.runningCents) - money.debtCents }];
+    }),
+  );
+}
+
+function moneyOf(campaign: Pick<Campaign, 'reserveCents' | 'reserveRepaidCents'>, plan: string, running: RunningRow[], roundNetCents: bigint): RoundMoney {
   const runningCents = running.reduce((n, i) => n + i.amountCents, 0n);
   const profit = running.reduce((n, i) => n + roundProfitCents(i.amountCents, i.returnPercent ?? 0), 0n);
   const low = plan === 'low_risk';

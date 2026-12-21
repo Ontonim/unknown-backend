@@ -66,7 +66,8 @@ export async function salesSeries(product: CatalogProduct, range: SalesRange, no
   };
 }
 
-export async function companyDetail(slug: string, watched: Set<string>, now = Date.now()) {
+/** User chhara company page (shobar ek): `companyDetail` eta cache kore, `watched` pore jog kore */
+async function loadCompany(slug: string, now: number) {
   const company = await prisma.listedCompany.findUnique({
     where: { slug },
     include: {
@@ -123,10 +124,7 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
     investorCount: Number(investors!.count),
     revenue12m: bucket(revenueRows, from12m, month, nextMonth).map((p) => ({ month: p.period, revenueCents: centsToNumber(p.revenue) })),
     // Company page-e "scheduled"-o dekhay (admin docs 03)
-    liveCampaigns: mine
-      .filter((p) => isShown(p.campaign, now))
-      .sort((a, b) => a.campaign.endsAt - b.campaign.endsAt)
-      .map((p) => toSummary(p, watched.has(p.id), now)),
+    liveCampaigns: mine.filter((p) => isShown(p.campaign, now)).sort((a, b) => a.campaign.endsAt - b.campaign.endsAt),
     trackRecord: completed
       .filter((c) => c.estimatedPercentAtOpen !== null && c.actualPercent !== null && c.raisedAtCloseCents !== null)
       .reverse()
@@ -154,4 +152,25 @@ export async function companyDetail(slug: string, watched: Set<string>, now = Da
     // Trust profile (0014): legal, contact, leadership, admin-er verification check. Tax ID kokhono na.
     ...publicTrustOf(company),
   };
+}
+
+/**
+ * Company page-e ~5 query + catalog: shobar jonno ek-i, tai slug dhore `COMPANY_TTL_MS` process cache
+ * (ek shathe onek request = ek load). Na paoa slug cache-e thake na. Admin-er bodol TTL-er moddhe ashe.
+ */
+const COMPANY_TTL_MS = 30_000;
+const companies = new Map<string, { at: number; data: ReturnType<typeof loadCompany> }>();
+
+export async function companyDetail(slug: string, watched: Set<string>, now = Date.now()) {
+  let entry = companies.get(slug);
+  if (!entry || now - entry.at > COMPANY_TTL_MS) {
+    const fresh = { at: now, data: loadCompany(slug, now) };
+    companies.set(slug, fresh);
+    fresh.data.catch(() => {
+      if (companies.get(slug) === fresh) companies.delete(slug);
+    });
+    entry = fresh;
+  }
+  const company = await entry.data;
+  return { ...company, liveCampaigns: company.liveCampaigns.map((p) => toSummary(p, watched.has(p.id), now)) };
 }

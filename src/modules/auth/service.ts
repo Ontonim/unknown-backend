@@ -65,11 +65,18 @@ async function createSession(user: User, ctx: Ctx, sessionId: string = randomUUI
   };
 }
 
+/** Ei koy din-e bebohrito device "chena": purono shob token scan kore na (token barte thake, O(T) → O(T_recent)) */
+const KNOWN_DEVICE_DAYS = 90;
+
 /** Password (ar lagle code) mile gele: session, ar age na dekha device hole `new_device` notification */
 async function signIn(user: User, ctx: Ctx) {
-  const known = await prisma.refreshToken.groupBy({ by: ['userAgent'], where: { userId: user.id, NOT: { sessionId: { startsWith: ACT_AS_PREFIX } } } });
+  const since = new Date(Date.now() - KNOWN_DEVICE_DAYS * 86_400_000);
+  // Duto alada, tai ek shathe (−1 RTT)
+  const [known, updated] = await Promise.all([
+    prisma.refreshToken.groupBy({ by: ['userAgent'], where: { userId: user.id, lastActiveAt: { gte: since }, NOT: { sessionId: { startsWith: ACT_AS_PREFIX } } } }),
+    prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } }),
+  ]);
   const name = deviceName(ctx.userAgent);
-  const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
   const session = await createSession(updated, ctx);
   if (user.role === 'USER' && known.length && name !== UNKNOWN_DEVICE && !known.some((k) => deviceName(k.userAgent) === name)) {
     await notify(prisma, {
@@ -147,7 +154,18 @@ export async function availability(input: z.infer<typeof availabilitySchema>) {
   return { available, message };
 }
 
+const taken = (username: string, input: { username: string }) =>
+  username === input.username
+    ? new AppError(409, 'USERNAME_TAKEN', 'That username is taken. Try another one.')
+    : new AppError(409, 'MOBILE_TAKEN', 'That mobile number already has an account. Sign in instead.');
+
 export async function register(input: z.infer<typeof registerSchema>) {
+  // Naam/number neya thakle scrypt-er age-i 409 (CPU noshto hoy na). Transaction-er bhitore abar check: ek shathe duita signup
+  const clash = await prisma.user.findFirst({
+    where: { OR: [{ username: input.username }, { mobile: input.mobile }], status: { not: 'PENDING_OTP' } },
+    select: { username: true },
+  });
+  if (clash) throw taken(clash.username, input);
   const passwordHash = await hashPassword(input.password);
 
   const create = () =>
@@ -156,13 +174,7 @@ export async function register(input: z.infer<typeof registerSchema>) {
         where: { OR: [{ username: input.username }, { mobile: input.mobile }] },
       });
       for (const c of clashes) {
-        if (c.status !== 'PENDING_OTP') {
-          throw new AppError(
-            409,
-            c.username === input.username ? 'USERNAME_TAKEN' : 'MOBILE_TAKEN',
-            c.username === input.username ? 'That username is taken. Try another one.' : 'That mobile number already has an account. Sign in instead.',
-          );
-        }
+        if (c.status !== 'PENDING_OTP') throw taken(c.username, input);
       }
       // OTP verify na kora (porittakto) registration gulo muche notun-ta banai
       if (clashes.length) await tx.user.deleteMany({ where: { id: { in: clashes.map((c) => c.id) } } });

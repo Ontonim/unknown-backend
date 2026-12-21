@@ -2,10 +2,11 @@
  * Staff app-er common jinish (admin docs 00): permission, step-up, reason, act-as company, audit, list.
  */
 import type { Request, RequestHandler } from 'express';
-import type { Prisma, StaffUser } from '@prisma/client';
+import type { Prisma, StaffSession, StaffUser } from '@prisma/client';
 import { z } from 'zod';
 import { env, demoMode } from '../../config/env';
 import { audit } from '../../lib/audit';
+import { logger } from '../../lib/logger';
 import { prisma } from '../../lib/prisma';
 import { ApiError, forbidden, notFoundError, parse } from '../vestora/core/errors';
 import { iso, sha256 } from '../vestora/core/format';
@@ -52,12 +53,55 @@ export const isAdmin = (req: Request) => req.staff!.kind === 'admin';
 
 const unauthenticated = () => new ApiError(401, 'unauthenticated', 'Please sign in to continue.');
 
+/**
+ * Porar request-e (GET/HEAD/OPTIONS) staff session ar company AUTH_CACHE_MS memory-te thake: protiti admin
+ * screen-er protiti request-e DB round trip lage na. Write request shobshomoy DB theke pore, tai revoke,
+ * suspend ba company bondho write-e shathe shathe kaj kore; porar request-e sorbocho AUTH_CACHE_MS deri.
+ * Process-er nijer cache: onek server-e `forgetStaffAuth` shudhu nijer-ta muche, baki-ra TTL-e.
+ */
+const AUTH_CACHE_MS = 10_000;
+const AUTH_CACHE_MAX = 5_000;
+export type Cached<T> = { value: T; until: number };
+type SessionRow = StaffSession & { staff: StaffUser };
+const sessionCache = new Map<string, Cached<SessionRow | null>>();
+const companyCache = new Map<string, Cached<ActingCompany | null>>();
+
+export const isRead = (req: Request) => ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+
+/** `fresh` hole shobshomoy DB; na hole cache-e thakle seta. O(1) */
+export async function remember<T>(cache: Map<string, Cached<T>>, key: string, fresh: boolean, load: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const hit = fresh ? undefined : cache.get(key);
+  if (hit && hit.until > now) return hit.value;
+  const value = await load();
+  if (!cache.has(key) && cache.size >= AUTH_CACHE_MAX) cache.delete(cache.keys().next().value as string);
+  cache.set(key, { value, until: now + AUTH_CACHE_MS });
+  return value;
+}
+
+/**
+ * Ei staff-der session bondho/bodlale dako: shudhu tader cache muche, tai baki admin-der porar request DB-te
+ * jay na (ager moto shob clear hoye miss burst hoy na). Tader company-r entry-o muche (company suspend-e
+ * session bondho hoy). O(n) memory scan, n <= AUTH_CACHE_MAX; kono DB query nai.
+ */
+export function forgetStaffAuth(staffIds: string | string[]): void {
+  const ids = new Set(Array.isArray(staffIds) ? staffIds : [staffIds]);
+  for (const [key, hit] of sessionCache) {
+    if (!hit.value || !ids.has(hit.value.staffId)) continue;
+    sessionCache.delete(key);
+    if (hit.value.staff.companyId) companyCache.delete(hit.value.staff.companyId);
+  }
+}
+
 /** Staff token. Investor token ekhane kaj kore na (S2), ulto-tao na. */
 export const staffAuth: RequestHandler = async (req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   const token = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1];
   if (!token) throw unauthenticated();
-  const session = await prisma.staffSession.findUnique({ where: { accessHash: sha256(token) }, include: { staff: true } });
+  const accessHash = sha256(token);
+  const session = await remember(sessionCache, accessHash, !isRead(req), () =>
+    prisma.staffSession.findUnique({ where: { accessHash }, include: { staff: true } }),
+  );
   const now = Date.now();
   if (
     !session ||
@@ -70,8 +114,12 @@ export const staffAuth: RequestHandler = async (req, res, next) => {
     throw unauthenticated();
   }
   if (now - session.lastActiveAt.getTime() > 60_000) {
-    // Request-ke ataka na: shudhu idle timeout-er jonno, minute-e ekbar
-    void prisma.staffSession.update({ where: { id: session.id }, data: { lastActiveAt: new Date() } }).catch(() => {});
+    // Request-ke ataka na: shudhu idle timeout-er jonno, minute-e ekbar. Cache-er row-o bodlai, nahole
+    // TTL shesh na howa porjonto protiti request abar update pathato
+    session.lastActiveAt = new Date(now);
+    void prisma.staffSession
+      .update({ where: { id: session.id }, data: { lastActiveAt: session.lastActiveAt } })
+      .catch((err) => logger.warn({ err }, 'staff session touch failed'));
   }
   req.staff = { ...session.staff, permissions: permissionsOf(session.staff), sessionId: session.id };
   next();
@@ -96,7 +144,12 @@ export const companyContext: RequestHandler = async (req, _res, next) => {
     throw new ApiError(422, 'act_as_company_required', 'Choose a company to act as.');
   }
   const id = s.kind === 'admin' ? header! : s.companyId;
-  const company = id ? await prisma.listedCompany.findUnique({ where: { id }, select: { id: true, name: true, status: true } }) : null;
+  // Write-e shobshomoy DB: suspended company-r write shathe shathe atke
+  const company = id
+    ? await remember(companyCache, id, !isRead(req), () =>
+        prisma.listedCompany.findUnique({ where: { id }, select: { id: true, name: true, status: true } }),
+      )
+    : null;
   if (!company) throw notFoundError('We could not find that company.');
   req.company = company;
   req.auth = { id: s.id, publicId: '', username: s.name, role: 'COMPANY', status: 'ACTIVE', kycStatus: 'not_started' };
@@ -182,22 +235,42 @@ export const tableQuery = z.object({
   q: z.string().trim().max(100).optional(),
 });
 
+/** Cursor-er bhitor: `offset` (purono) ba `offset.ms.id` (keyset: ager page-er shesh row-er time ar id) */
+const cursorParts = (cursor: string | undefined) => (cursor ? Buffer.from(cursor, 'base64url').toString().split('.') : []);
+
 export const offsetOf = (cursor: string | undefined) => {
-  const n = cursor ? Number(Buffer.from(cursor, 'base64url').toString()) : 0;
+  const n = Number(cursorParts(cursor)[0] ?? 0);
   return Number.isInteger(n) && n >= 0 ? n : 0;
 };
 
-const cursorAt = (offset: number) => Buffer.from(String(offset)).toString('base64url');
+/** Time desc, id desc table-er shesh row */
+export type PageKey = { at: Date; id: string };
 
-/** Ek page: porer ar ager page-er cursor, ar ei page koto number theke shuru (admin table-e "26–50 of 312"). */
-export function page<T>(rows: T[], q: { cursor?: string; limit?: number }, total: number) {
+/**
+ * Next page keyset diye: `WHERE (time, id) < key`, skip lage na, tai O(log n + limit), O(offset) na.
+ * Offset-only cursor (ager page, purono link) hole null, tokhon skip.
+ */
+export function keyOf(cursor: string | undefined): PageKey | null {
+  const [, ms, id] = cursorParts(cursor);
+  const at = new Date(Number(ms));
+  return id && !Number.isNaN(at.getTime()) ? { at, id } : null;
+}
+
+const cursorAt = (offset: number, key?: PageKey) =>
+  Buffer.from(key ? `${offset}.${key.at.getTime()}.${key.id}` : String(offset)).toString('base64url');
+
+/**
+ * Ek page: porer ar ager page-er cursor, ar ei page koto number theke shuru (admin table-e "26–50 of 312").
+ * `last` dile nextCursor keyset (shape ek-i, cursor opaque).
+ */
+export function page<T>(rows: T[], q: { cursor?: string; limit?: number }, total: number, last?: PageKey) {
   const offset = offsetOf(q.cursor);
   const next = offset + rows.length;
   const size = q.limit ?? (rows.length || 25);
   const prev = offset > 0 ? Math.max(0, offset - size) : null;
   return {
     data: rows,
-    nextCursor: next < total && rows.length ? cursorAt(next) : null,
+    nextCursor: next < total && rows.length ? cursorAt(next, last) : null,
     prevCursor: prev === null ? null : cursorAt(prev),
     offset,
     total,

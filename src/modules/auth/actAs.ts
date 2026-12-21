@@ -13,6 +13,7 @@ import type { Acting } from '../../lib/actAs';
 import { AppError } from '../../middleware/errors';
 import { ApiError, parse } from '../vestora/core/errors';
 import { sha256 } from '../vestora/core/format';
+import { isRead, remember, type Cached } from '../staff/core';
 import { endSessions } from './sessions';
 
 export const ACT_AS_PREFIX = 'actas-';
@@ -33,33 +34,45 @@ export async function wrongActingCode(id: string) {
   if (s.codeAttempts >= MAX_CODE_ATTEMPTS) await endActAs(id);
 }
 
+async function loadActing(sid: string): Promise<Acting | null> {
+  const s = await prisma.actAsSession.findUnique({ where: { sessionId: sid }, select: { id: true, userId: true, staffId: true, endsAt: true, endedAt: true } });
+  if (!s || s.endedAt || !s.endsAt) return null;
+  const staff = await prisma.staffUser.findUnique({ where: { id: s.staffId }, select: { id: true, name: true, status: true, totpSecret: true } });
+  if (!staff || staff.status !== 'active' || !staff.totpSecret) return null;
+  return { id: s.id, userId: s.userId, staffId: staff.id, adminName: staff.name, endsAt: s.endsAt, totpSecret: staff.totpSecret };
+}
+
+/**
+ * Process memory-te (staff auth-er moto, AUTH_CACHE_MS): porar request-e 2 ta query bache. Write shobshomoy DB
+ * theke, tai admin suspend hole write shathe shathe atke. Session shesh hole `sessionAlive` age-i 401 dey.
+ */
+const actingCache = new Map<string, Cached<Acting | null>>();
+
 /** `authenticate` theke: act-as session hole context, na hole null */
 export async function actingSession(req: Request, res: Response): Promise<Acting | null> {
   const sid = req.auth?.sessionId;
   if (!sid?.startsWith(ACT_AS_PREFIX)) return null;
-  const s = await prisma.actAsSession.findUnique({ where: { sessionId: sid } });
-  if (!s || s.endedAt || !s.endsAt || s.endsAt <= new Date()) throw ended();
-  const staff = await prisma.staffUser.findUnique({ where: { id: s.staffId } });
-  if (!staff || staff.status !== 'active' || !staff.totpSecret) throw ended();
+  const a = await remember(actingCache, sid, !isRead(req), () => loadActing(sid));
+  if (!a || a.endsAt <= new Date()) throw ended();
 
   const path = req.baseUrl + req.path;
   if (req.method !== 'GET') {
     res.on('finish', () => {
       if (res.statusCode >= 400) return;
       void audit(prisma, {
-        actorId: staff.id,
+        actorId: a.staffId,
         actorKind: 'admin',
-        actorName: staff.name,
-        onBehalfOf: { kind: 'investor', id: s.userId },
+        actorName: a.adminName,
+        onBehalfOf: { kind: 'investor', id: a.userId },
         action: 'investor.act_as.write',
         entity: 'User',
-        entityId: s.userId,
+        entityId: a.userId,
         meta: { method: req.method, path },
         ip: req.ip,
       }).catch((err) => logger.error({ err }, 'act-as audit failed'));
     });
   }
-  return { id: s.id, userId: s.userId, staffId: staff.id, adminName: staff.name, endsAt: s.endsAt, totpSecret: staff.totpSecret };
+  return a;
 }
 
 export const actAsExchangeRouter = Router(); // /api/auth/act-as

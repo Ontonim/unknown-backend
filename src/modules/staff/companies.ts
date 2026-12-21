@@ -1,7 +1,7 @@
 /** Applications, company, profile, team: admin docs 02, A16-A28, A30-A33 */
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import type { ListedCompany, Prisma, StaffUser, VCompanyApplication } from '@prisma/client';
+import { Prisma, type ListedCompany, type ListedDocument, type StaffUser, type VCompanyApplication } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { invalidateCatalog } from '../browse/catalog';
 import { ApiError, forbidden, notFoundError, parse, validationError } from '../vestora/core/errors';
@@ -234,11 +234,14 @@ adminApplicationsRouter.post('/:id/mark-duplicate', async (req, res) => {
 
 /* ------------------------------ companies --------------------------------- */
 
+const companyDocsOrder: Prisma.ListedDocumentOrderByWithRelationInput[] = [{ sortOrder: 'asc' }, { id: 'asc' }];
+
 async function profileOf(c: ListedCompany) {
-  const documents = await prisma.listedDocument.findMany({
-    where: { companyId: c.id, productId: null },
-    orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
-  });
+  const documents = await prisma.listedDocument.findMany({ where: { companyId: c.id, productId: null }, orderBy: companyDocsOrder });
+  return profileFrom(c, documents);
+}
+
+function profileFrom(c: ListedCompany, documents: ListedDocument[]) {
   return {
     id: c.id,
     slug: c.slug,
@@ -261,25 +264,52 @@ async function profileOf(c: ListedCompany) {
   };
 }
 
-/** `CompanyProfile` (A28): the profile plus how many products it lists and what they raised. */
-async function companyProfileDto(c: ListedCompany) {
-  const [profile, productCount, raised] = await Promise.all([
-    profileOf(c),
-    prisma.listedProduct.count({ where: { companyId: c.id } }),
-    prisma.listedInvestment.aggregate({ where: { product: { companyId: c.id }, status: { not: 'cancelled' } }, _sum: { amountCents: true } }),
+/**
+ * `CompanyProfile` (A28): the profile plus how many products it lists and what they raised.
+ * Onek company ek shathe: 3 query (`IN` / `GROUP BY companyId`), company proti 3 query-r bodole, tarpor Map join.
+ */
+async function companyProfileDtos(cs: ListedCompany[]) {
+  const ids = cs.map((c) => c.id);
+  if (!ids.length) return [];
+  const [documents, counts, raised] = await Promise.all([
+    prisma.listedDocument.findMany({ where: { companyId: { in: ids }, productId: null }, orderBy: companyDocsOrder }),
+    prisma.listedProduct.groupBy({ by: ['companyId'], where: { companyId: { in: ids } }, _count: { _all: true } }),
+    prisma.$queryRaw<{ companyId: string; cents: bigint }[]>`
+      SELECT p."companyId", SUM(i."amountCents")::bigint AS cents
+      FROM listed_investments i JOIN listed_products p ON p.id = i."productId"
+      WHERE p."companyId" IN (${Prisma.join(ids)}) AND i.status <> 'cancelled'
+      GROUP BY p."companyId"`,
   ]);
-  return { ...profile, productCount, raisedCents: Number(raised._sum.amountCents ?? 0n) };
+  const docsOf = new Map<string, ListedDocument[]>();
+  for (const d of documents) {
+    if (!d.companyId) continue;
+    const list = docsOf.get(d.companyId);
+    if (list) list.push(d);
+    else docsOf.set(d.companyId, [d]);
+  }
+  const countOf = new Map(counts.map((r) => [r.companyId, r._count._all]));
+  const raisedOf = new Map(raised.map((r) => [r.companyId, r.cents]));
+  return cs.map((c) => ({
+    ...profileFrom(c, docsOf.get(c.id) ?? []),
+    productCount: countOf.get(c.id) ?? 0,
+    raisedCents: Number(raisedOf.get(c.id) ?? 0n),
+  }));
 }
 
-export async function companyAdminDto(c: ListedCompany) {
-  return {
-    ...(await companyProfileDto(c)),
+const companyProfileDto = async (c: ListedCompany) => (await companyProfileDtos([c]))[0]!;
+
+export async function companyAdminDtos(cs: ListedCompany[]) {
+  const profiles = await companyProfileDtos(cs);
+  return cs.map((c, i) => ({
+    ...profiles[i]!,
     status: c.status,
     applicationId: c.applicationId,
     suspendedAt: c.suspendedAt && iso(c.suspendedAt),
     suspensionReason: c.suspensionReason,
-  };
+  }));
 }
+
+export const companyAdminDto = async (c: ListedCompany) => (await companyAdminDtos([c]))[0]!;
 
 async function findCompany(id: string) {
   const c = await prisma.listedCompany.findUnique({ where: { id } });
@@ -413,7 +443,7 @@ adminCompaniesStaffRouter.get('/', async (req, res) => {
     }),
     prisma.listedCompany.count({ where }),
   ]);
-  res.json(page(await Promise.all(rows.map(companyAdminDto)), q, total));
+  res.json(page(await companyAdminDtos(rows), q, total));
 });
 
 // A23

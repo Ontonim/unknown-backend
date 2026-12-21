@@ -11,6 +11,7 @@ import { prisma } from '../../lib/prisma';
 import { audit } from '../../lib/audit';
 import { clockNow } from '../../lib/clock';
 import { centsToNumber } from '../../lib/cents';
+import { mapLimit } from '../../lib/concurrency';
 import { runIdempotent } from '../../lib/idempotency';
 import { cursorPageQuery, decodeCursor, pageOf } from '../../lib/pagination';
 import { intervalMs, valueAt, type Series } from '../../lib/unitValue';
@@ -149,7 +150,7 @@ adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), permit('pay
     });
     return { status: 200, body: { id: row.id } };
   });
-  if (!result.replayed) invalidateCatalog();
+  if (!result.replayed) invalidateCatalog(row.productId);
   const after = await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } });
   res.json({ ...(await adminView(after)), calculation: calculationDto(figures, window.periods) });
 });
@@ -157,14 +158,14 @@ adminPlanInvestmentsRouter.post('/:id/payout', requireRole('ADMIN'), permit('pay
 // A101: jekono somoy cancel (active). Notification nai
 adminPlanInvestmentsRouter.post('/:id/cancel', requireRole('ADMIN'), permit('investment.cancel'), stepUp, async (req, res) => {
   const input = parse(z.object({ reason }), req.body);
-  const { id } = await find(req);
+  const { id, productId } = await find(req);
   const adminId = req.auth!.id;
   const now = await clockNow();
   await prisma.$transaction(async (tx) => {
     await cancelInvestment(tx, id, { adminId }, now);
     await audit(tx, { actorId: adminId, action: 'investment.cancel', entity: 'ListedInvestment', entityId: id, meta: { reason: input.reason }, ip: req.ip });
   }, payoutTransaction);
-  invalidateCatalog();
+  invalidateCatalog(productId);
   res.json(await adminView(await prisma.listedInvestment.findUniqueOrThrow({ where: { id } })));
 });
 
@@ -228,11 +229,12 @@ adminPayoutsRouter.get('/stuck', requireRole('ADMIN'), permit('investment.read')
     take: q.limit + 1,
   });
   const page = pageOf(rows, q.limit, (i) => ({ at: i.maturesAt.toISOString(), id: i.id }));
-  const products = new Map<string, LoadedProduct>();
+  // Alada product-gulo ek shathe load (3 ta kore), ager loop-e ekta ekta await-er bodole
+  const productIds = [...new Set(page.data.map((i) => i.productId))];
+  const products = new Map<string, LoadedProduct>(await mapLimit(productIds, 3, async (id) => [id, await loadProduct(id, now)] as const));
   const data = [];
   for (const i of page.data) {
-    let loaded = products.get(i.productId);
-    if (!loaded) products.set(i.productId, (loaded = await loadProduct(i.productId, now)));
+    const loaded = products.get(i.productId)!;
     const window = loaded.series ? windowOf({ ...loaded, series: loaded.series }, i) : null;
     data.push({
       investmentId: i.id,
@@ -304,7 +306,7 @@ adminTestRouter.post('/investments/:id/mature', async (req, res) => {
   await audit(prisma, { actorId: req.auth!.id, action: 'test.investment.mature', entity: 'ListedInvestment', entityId: row.id, ip: req.ip });
   const matured = await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } });
   await payIfReady(matured, await loadProduct(row.productId, now), now);
-  invalidateCatalog();
+  invalidateCatalog(row.productId);
   res.json(await adminView(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } })));
 });
 
@@ -319,7 +321,7 @@ adminTestRouter.post('/investments/:id/pay-out-now', async (req, res) => {
     await prisma.listedInvestment.updateMany({ where: { id: row.id, status: { in: [...RUNNING] }, maturesAt: { gt: now } }, data: { maturesAt: now } });
     await audit(prisma, { actorId: req.auth!.id, action: 'test.investment.pay_out_now', entity: 'ListedInvestment', entityId: row.id, ip: req.ip });
     await payIfReady(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } }), await loadProduct(row.productId, now), now);
-    invalidateCatalog();
+    invalidateCatalog(row.productId);
     res.json(await adminView(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } })));
     return;
   }
@@ -336,6 +338,6 @@ adminTestRouter.post('/investments/:id/pay-out-now', async (req, res) => {
     if (!paid) throw new ApiError(409, 'not_active', 'This investment has ended.');
     await audit(tx, { actorId: req.auth!.id, action: 'test.investment.pay_out_now', entity: 'ListedInvestment', entityId: row.id, ip: req.ip });
   }, payoutTransaction);
-  invalidateCatalog();
+  invalidateCatalog(row.productId);
   res.json(await adminView(await prisma.listedInvestment.findUniqueOrThrow({ where: { id: row.id } })));
 });
