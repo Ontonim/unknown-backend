@@ -349,6 +349,7 @@ model ListedCompany {
   bankName           String?
   trustChecks        String[] @default([]) // admin-only: registration | tax | address | owner_identity | bank_account | financials | site_visit
 
+  @@index([website(ops: raw("gin_trgm_ops"))], type: Gin) // 0029: Vestora website duplicate check (ILIKE '%host%')
   @@map("listed_companies")
 }
 
@@ -1075,6 +1076,7 @@ model AuditLog {
   @@index([entity, entityId])
   @@index([actorId, createdAt(sort: Desc)])
   @@index([companyId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc), id(sort: Desc)]) // 0030: /audit action filter, message.send list (keyset order)
   @@map("audit_logs")
 }
 
@@ -1134,6 +1136,7 @@ model Product {
   @@index([status, createdAt(sort: Desc), id(sort: Desc)])
   @@index([companyId, createdAt(sort: Desc)])
   @@index([status, fundingEndsAt])
+  // 0030: at-risk partial index ("companyId") WHERE "atRisk", shudhu migration SQL-e
   @@map("products")
 }
 
@@ -1716,6 +1719,8 @@ model VCompanyApplication {
   @@index([country, registrationNumber, createdAt])
   @@index([companyId, createdAt(sort: Desc)])
   @@index([status, decidedAt])
+  @@index([contactEmail, adminStatus]) // 0029: email duplicate / waiting_for_company khoja
+  @@index([website(ops: raw("gin_trgm_ops"))], type: Gin) // 0029: website duplicate check (ILIKE '%host%')
   @@map("vestora_company_applications")
 }
 

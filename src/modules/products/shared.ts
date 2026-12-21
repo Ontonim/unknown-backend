@@ -67,7 +67,7 @@ export function toProductDto(p: Product, company?: { name: string } | null) {
 }
 
 /** Company + Admin DTO: public info + review/finance info */
-export function toOwnerProductDto(p: Product, fin?: Awaited<ReturnType<typeof productFinance>>) {
+export function toOwnerProductDto(p: Product, fin?: ReturnType<typeof financeOf>) {
   return {
     ...toProductDto(p),
     rejectReason: p.rejectReason,
@@ -88,17 +88,26 @@ export function toOwnerProductDto(p: Product, fin?: Awaited<ReturnType<typeof pr
  *  shortfall   = obligations - escrow (company ke eta fund-repayment korte hobe)
  *  releasable  = admin company-ke ekhono jeta dite pare (invested - already released)
  */
-export async function productFinance(p: Product) {
-  const [active, paid, next] = await Promise.all([
-    prisma.investment.aggregate({ where: { productId: p.id, status: 'ACTIVE' }, _sum: { payableAmount: true, amount: true }, _count: { _all: true } }),
-    prisma.investment.aggregate({ where: { productId: p.id, status: 'PAID' }, _sum: { payableAmount: true }, _count: { _all: true } }),
-    prisma.investment.findFirst({ where: { productId: p.id, status: 'ACTIVE' }, orderBy: { maturesAt: 'asc' }, select: { maturesAt: true } }),
+export const productFinance = async (p: Product) => financeOf(p, await financeRows(p.id));
+
+/**
+ * Finance-er DB kaj: char-ta ek shathe (1 RTT). Shudhu productId lage, tai product porar shathe-o chalano jay.
+ * investorCount = COUNT(DISTINCT): age groupBy shob userId memory-te anto (O(U) data), ekhon ek-ta shongkhya.
+ */
+export const financeRows = (productId: string) =>
+  Promise.all([
+    prisma.investment.aggregate({ where: { productId, status: 'ACTIVE' }, _sum: { payableAmount: true, amount: true }, _count: { _all: true } }),
+    prisma.investment.aggregate({ where: { productId, status: 'PAID' }, _sum: { payableAmount: true }, _count: { _all: true } }),
+    prisma.investment.findFirst({ where: { productId, status: 'ACTIVE' }, orderBy: { maturesAt: 'asc' }, select: { maturesAt: true } }),
+    prisma.$queryRaw<[{ n: bigint }]>`SELECT COUNT(DISTINCT "userId") AS "n" FROM "investments" WHERE "productId" = ${productId}`,
   ]);
+
+/** Hisab (DB chhara) */
+export function financeOf(p: Product, [active, paid, next, [{ n: investors }]]: Awaited<ReturnType<typeof financeRows>>) {
   const obligations = active._sum.payableAmount ?? 0n;
   const shortfall = obligations > p.escrow ? obligations - p.escrow : 0n;
-  const investors = await prisma.investment.groupBy({ by: ['userId'], where: { productId: p.id } });
   return {
-    investorCount: investors.length,
+    investorCount: Number(investors),
     activeInvestments: active._count._all,
     activePrincipal: t(active._sum.amount ?? 0n),
     obligations: t(obligations),

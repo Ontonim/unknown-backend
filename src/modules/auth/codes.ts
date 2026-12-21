@@ -3,6 +3,7 @@
  * 5 minute, 5 chesta, ghonta-y seemito. DB-te shudhu hash; ek code ekbar-i.
  */
 import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { generateOtp, hashOtp, otpMatches } from '../../lib/otp';
 import { AppError, rateLimitedError } from '../../middleware/errors';
@@ -36,6 +37,7 @@ export async function sendSecurityCode(user: { id: string; mobile: string }, pur
       where: { userId: user.id, purpose: { in: purposes }, createdAt: { gt: new Date(Date.now() - 3_600_000) } },
       orderBy: { createdAt: 'desc' },
       select: { createdAt: true },
+      take: limit,
     });
     const oldestCounted = recent[limit - 1];
     if (oldestCounted) {
@@ -62,34 +64,42 @@ export async function redeemCode(
   id: string,
   code: string,
   purposes: CodePurpose[],
-  errors: { gone: () => AppError; expired: () => AppError },
+  errors: CodeErrors,
   userId?: string,
 ) {
-  const dead = () => new AppError(422, 'otp_expired', 'That code has expired. Start again to get a new one.');
-  const row = await prisma.securityCode.findFirst({ where: { id, purpose: { in: purposes }, ...(userId ? { userId } : {}) } });
-  if (!row || row.usedAt) throw errors.gone();
-  if (row.voidedAt || row.attempts >= CODE_MAX_ATTEMPTS) throw dead();
-  if (row.expiresAt <= new Date()) throw errors.expired();
-
-  // Compare-er AGE attempt gona (atomic), tai ek shathe onek request diye 5-er beshi guess hoy na
-  const counted = await prisma.securityCode.updateMany({
-    where: { id, usedAt: null, voidedAt: null, attempts: { lt: CODE_MAX_ATTEMPTS } },
+  const now = new Date();
+  const scope: Prisma.SecurityCodeWhereInput = { id, purpose: { in: purposes }, ...(userId ? { userId } : {}) };
+  // Compare-er AGE attempt gona ar row porha ek query-te (atomic), tai ek shathe onek request diye 5-er beshi guess hoy na
+  const [row] = await prisma.securityCode.updateManyAndReturn({
+    where: { ...scope, usedAt: null, voidedAt: null, attempts: { lt: CODE_MAX_ATTEMPTS }, expiresAt: { gt: now } },
     data: { attempts: { increment: 1 } },
   });
-  if (counted.count !== 1) {
-    // Parallel request age-i thik code diye niye gele "gone", na hole chesta shesh
-    const now = await prisma.securityCode.findUniqueOrThrow({ where: { id }, select: { usedAt: true } });
-    throw now.usedAt ? errors.gone() : dead();
-  }
+  if (!row) throw await redeemFailure(scope, errors, now);
+
   const admin = acting();
   if (admin ? !verifyTotp(decryptSecret(admin.totpSecret), code) : !otpMatches(row.codeHash, id, row.purpose, code)) {
     if (admin) await wrongActingCode(admin.id);
-    const { attempts } = await prisma.securityCode.findUniqueOrThrow({ where: { id }, select: { attempts: true } });
     throw new AppError(422, 'invalid_otp', "That code isn't right. Check the text message and try again.", {
-      attemptsLeft: Math.max(0, CODE_MAX_ATTEMPTS - attempts),
+      attemptsLeft: Math.max(0, CODE_MAX_ATTEMPTS - row.attempts), // RETURNING-er man: alada porha lage na
     });
   }
   const used = await prisma.securityCode.updateMany({ where: { id, usedAt: null }, data: { usedAt: new Date() } });
   if (used.count !== 1) throw errors.gone();
   return row;
+}
+
+type CodeErrors = { gone: () => AppError; expired: () => AppError };
+
+const codeDead = () => new AppError(422, 'otp_expired', 'That code has expired. Start again to get a new one.');
+
+/** Claim hoy ni: keno, sheta bujhte ekbar porha (shudhu failure path-e) */
+async function redeemFailure(scope: Prisma.SecurityCodeWhereInput, errors: CodeErrors, now: Date): Promise<AppError> {
+  const row = await prisma.securityCode.findFirst({
+    where: scope,
+    select: { usedAt: true, voidedAt: true, attempts: true, expiresAt: true },
+  });
+  if (!row || row.usedAt) return errors.gone();
+  if (row.voidedAt || row.attempts >= CODE_MAX_ATTEMPTS) return codeDead();
+  if (row.expiresAt <= now) return errors.expired();
+  return codeDead(); // ei muhurte onno request bodle diyeche
 }

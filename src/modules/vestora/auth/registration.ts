@@ -3,11 +3,13 @@
  * Security: code 10 minute, proti code-e 5 attempt, proti phone-e ghonta-y 5 SMS,
  * DB-te shudhu code-er hash, response-e code kokhono na.
  */
+import { randomUUID } from 'node:crypto';
 import type { Prisma, VAccountType, VRegistration, VUser } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
 import { env } from '../../../config/env';
 import { prisma } from '../../../lib/prisma';
 import { generateOtp, hashOtp, otpMatches } from '../../../lib/otp';
+import { hashPassword } from '../../../lib/password';
 import {
   OTP_LENGTH,
   OTP_MAX_ATTEMPTS,
@@ -17,8 +19,9 @@ import {
   REGISTRATION_TTL_SEC,
 } from '../config';
 import { ApiError, rateLimited } from '../core/errors';
-import { addSeconds, iso, newId } from '../core/format';
+import { addSeconds, iso, newId, sqlUtc } from '../core/format';
 import { sendCodeSms } from '../core/notify';
+import { saveSession, type SessionDraft } from '../core/session';
 import { maskPhone } from '../core/validators';
 
 const PURPOSE = 'VESTORA_REGISTER';
@@ -32,7 +35,7 @@ export type NewRegistration = {
   country: string;
   email: string;
   phone: string;
-  passwordHash: string;
+  password: string; // plain: hash ekhanei, email/phone check-er shathe parallel
   acceptedRiskWarning: boolean;
   invitationId?: string;
 };
@@ -47,8 +50,10 @@ export const phoneTaken = () =>
   });
 const registrationNotFound = () =>
   new ApiError(404, 'registration_not_found', 'This registration was not found. Please start again.');
+const tooManySends = (wait: number) =>
+  rateLimited(wait, 'Too many codes were sent to this number. Please try again later.');
 
-export async function assertAvailable(email: string, phone: string) {
+async function assertAvailable(email: string, phone: string) {
   const clash = await prisma.vUser.findMany({ where: { OR: [{ email }, { phone }] }, select: { email: true } });
   if (clash.some((u) => u.email === email)) throw emailTaken();
   if (clash.length) throw phoneTaken();
@@ -69,12 +74,27 @@ async function hourlyWaitSec(db: Tx | typeof prisma, phone: string, now: Date): 
   return Math.ceil((addSeconds(sends[sends.length - 1]!.sentAt, 3600).getTime() - now.getTime()) / 1000);
 }
 
+/**
+ * Ghonta-r limit-er bhitore thakle SMS send likhe rakhe; limit shesh hole 429 (wait shudhu tokhon gona hoy).
+ * Count + insert ek statement = 1 RTT. Phone lock-er POR call koro: alada statement bole snapshot lock-er porer,
+ * tai parallel request-er commit kora send-o gona hoy. Big O: (phone, sentAt) index, O(log N + k), k ≤ 5.
+ */
+async function recordSend(tx: Tx, phone: string, now: Date) {
+  const inserted = await tx.$executeRaw`
+    INSERT INTO "vestora_otp_sends" ("id", "phone", "sentAt")
+    SELECT ${randomUUID()}, ${phone}, ${sqlUtc(now)}
+    WHERE (SELECT count(*) FROM "vestora_otp_sends"
+           WHERE "phone" = ${phone} AND "sentAt" > ${sqlUtc(addSeconds(now, -3600))}) < ${OTP_MAX_SENDS_PER_HOUR}`;
+  if (inserted !== 1) throw tooManySends(Math.max(1, await hourlyWaitSec(tx, phone, now)));
+}
+
 const phoneInfo = (r: Pick<VRegistration, 'phone' | 'codeSentAt' | 'codeExpiresAt'>) => ({
   masked: maskPhone(r.phone),
   codeLength: OTP_LENGTH,
   expiresAt: iso(r.codeExpiresAt),
   resendAvailableAt: iso(addSeconds(r.codeSentAt, OTP_RESEND_SEC)),
 });
+const PHONE_INFO = { id: true, phone: true, codeSentAt: true, codeExpiresAt: true } as const;
 
 const codeFields = (registrationId: string, code: string, now: Date) => ({
   codeHash: hashOtp(registrationId, PURPOSE, code),
@@ -84,30 +104,31 @@ const codeFields = (registrationId: string, code: string, now: Date) => ({
 });
 
 export async function createRegistration(input: NewRegistration) {
-  await assertAvailable(input.email, input.phone);
+  const { acceptedRiskWarning, password, ...data } = input;
+  // Check (1 RTT) ar scrypt (CPU) ek-shathe: valid request-e jeta choto shetar time bache
+  const [, passwordHash] = await Promise.all([assertAvailable(input.email, input.phone), hashPassword(password)]);
   const id = newId('reg');
   const code = generateOtp();
-  const { acceptedRiskWarning, ...data } = input;
 
   const registration = await prisma.$transaction(async (tx) => {
     await lockPhone(tx, input.phone);
     const now = new Date();
-    const wait = await hourlyWaitSec(tx, input.phone, now);
-    if (wait > 0) throw rateLimited(wait, 'Too many codes were sent to this number. Please try again later.');
+    await recordSend(tx, input.phone, now);
     // Ek invite-er ager adha-shesh registration batil
     if (input.invitationId) {
       await tx.vRegistration.deleteMany({ where: { invitationId: input.invitationId, completedAt: null } });
     }
-    await tx.vOtpSend.create({ data: { phone: input.phone, sentAt: now } });
     return tx.vRegistration.create({
       data: {
         id,
         ...data,
+        passwordHash,
         riskAcceptedAt: acceptedRiskWarning ? now : null,
         termsAcceptedAt: now,
         termsVersion: env.TERMS_VERSION,
         ...codeFields(id, code, now),
       },
+      select: PHONE_INFO,
     });
   });
 
@@ -122,12 +143,13 @@ async function pendingRegistration(db: Tx | typeof prisma, id: string): Promise<
 }
 
 export async function resendCode(id: string) {
-  const { phone } = await pendingRegistration(prisma, id);
   const code = generateOtp();
 
   const registration = await prisma.$transaction(async (tx) => {
-    await lockPhone(tx, phone);
-    const r = await pendingRegistration(tx, id);
+    // Lock key = 'vs:otp:' + phone (lockPhone-er ek-i text): phone janar jonno alada read lage na
+    await tx.$executeRaw`
+      SELECT pg_advisory_xact_lock(hashtext('vs:otp:' || "phone")) FROM "vestora_registrations" WHERE "id" = ${id}`;
+    const r = await pendingRegistration(tx, id); // lock-er porer fresh row; na thakle 404
     const now = new Date();
     const cooldown = Math.ceil((addSeconds(r.codeSentAt, OTP_RESEND_SEC).getTime() - now.getTime()) / 1000);
     if (cooldown > 0) {
@@ -135,76 +157,98 @@ export async function resendCode(id: string) {
         retryAfterSeconds: cooldown,
       });
     }
-    const wait = await hourlyWaitSec(tx, phone, now);
-    if (wait > 0) throw rateLimited(wait, 'Too many codes were sent to this number. Please try again later.');
-    await tx.vOtpSend.create({ data: { phone, sentAt: now } });
+    await recordSend(tx, r.phone, now);
     // Notun hash boshale purono code ar kaj kore na
-    return tx.vRegistration.update({ where: { id }, data: codeFields(id, code, now) });
+    return tx.vRegistration.update({ where: { id }, data: codeFields(id, code, now), select: PHONE_INFO });
   });
 
-  await sendCodeSms(phone, code);
+  await sendCodeSms(registration.phone, code);
   return { phone: phoneInfo(registration) };
 }
 
-async function lockedError(r: VRegistration) {
+async function lockedError(r: Pick<VRegistration, 'phone' | 'codeSentAt'>) {
   const now = new Date();
   const cooldown = Math.ceil((addSeconds(r.codeSentAt, OTP_RESEND_SEC).getTime() - now.getTime()) / 1000);
   const retryAfterSeconds = Math.max(0, cooldown, await hourlyWaitSec(prisma, r.phone, now));
   return new ApiError(423, 'otp_locked', 'Too many wrong codes. Please request a new one.', { retryAfterSeconds });
 }
 
-/** Code thik hole account toiri (phone verified). Return: notun user */
-export async function verifyCode(id: string, code: string): Promise<VUser> {
+/** Claim hoy ni: keno (shudhu error path-e 1 RTT). Ager order: not found → locked → expired */
+async function claimFailure(id: string): Promise<ApiError> {
   const r = await pendingRegistration(prisma, id);
-  if (r.attempts >= OTP_MAX_ATTEMPTS) throw await lockedError(r);
-  if (r.codeExpiresAt <= new Date()) {
-    throw new ApiError(410, 'otp_expired', 'That code has expired. Please request a new one.');
-  }
+  if (r.attempts >= OTP_MAX_ATTEMPTS) return lockedError(r);
+  return new ApiError(410, 'otp_expired', 'That code has expired. Please request a new one.');
+}
 
-  // Compare korar age attempt "kine" nei: parallel request-eo 5 tar beshi try hoy na
-  const claimed = await prisma.$queryRaw<{ attempts: number }[]>`
+/** Claim-er shomoy-er row: activate-e ja lage shudhu ta (RETURNING-er column list-er shathe hubohu mil) */
+type ClaimedRegistration = Pick<
+  VRegistration,
+  | 'id'
+  | 'accountType'
+  | 'fullName'
+  | 'entityName'
+  | 'country'
+  | 'email'
+  | 'phone'
+  | 'passwordHash'
+  | 'riskAcceptedAt'
+  | 'termsAcceptedAt'
+  | 'termsVersion'
+  | 'invitationId'
+  | 'codeHash'
+  | 'codeSentAt'
+  | 'attempts'
+>;
+
+/**
+ * Code thik hole account + session ek transaction-e (phone verified). Return: notun user.
+ * Compare-er AGE attempt "kine" nei, shob shorto WHERE-e: parallel request-eo 5 tar beshi try hoy na,
+ * ar row-ta claim-er muhurter (resend-er shathe race nai). Bhul code = 1 RTT.
+ */
+export async function verifyCode(id: string, code: string, draft: SessionDraft): Promise<VUser> {
+  const now = new Date();
+  const [r] = await prisma.$queryRaw<ClaimedRegistration[]>`
     UPDATE "vestora_registrations" SET "attempts" = "attempts" + 1
-    WHERE "id" = ${id} AND "attempts" < ${OTP_MAX_ATTEMPTS} AND "codeHash" = ${r.codeHash} AND "completedAt" IS NULL
-    RETURNING "attempts"`;
-  const attempts = claimed[0]?.attempts;
-  if (attempts === undefined) {
-    const fresh = await pendingRegistration(prisma, id);
-    if (fresh.attempts >= OTP_MAX_ATTEMPTS) throw await lockedError(fresh);
-    throw new ApiError(400, 'otp_invalid', 'That code is no longer valid. Use the newest one.', {
-      attemptsLeft: OTP_MAX_ATTEMPTS - fresh.attempts,
-    });
-  }
+    WHERE "id" = ${id} AND "completedAt" IS NULL AND "attempts" < ${OTP_MAX_ATTEMPTS}
+      AND "codeExpiresAt" > ${sqlUtc(now)}
+      AND "createdAt" > ${sqlUtc(addSeconds(now, -REGISTRATION_TTL_SEC))}
+    RETURNING "id", "accountType", "fullName", "entityName", "country", "email", "phone", "passwordHash",
+      "riskAcceptedAt", "termsAcceptedAt", "termsVersion", "invitationId", "codeHash", "codeSentAt", "attempts"`;
+  if (!r) throw await claimFailure(id);
 
   if (!otpMatches(r.codeHash, id, PURPOSE, code)) {
-    if (attempts >= OTP_MAX_ATTEMPTS) throw await lockedError(r);
+    if (r.attempts >= OTP_MAX_ATTEMPTS) throw await lockedError(r);
     throw new ApiError(400, 'otp_invalid', 'That code is not right.', {
-      attemptsLeft: OTP_MAX_ATTEMPTS - attempts,
+      attemptsLeft: OTP_MAX_ATTEMPTS - r.attempts,
       fields: { code: 'That code is not right.' },
     });
   }
 
-  return activate(r);
+  return activate(r, draft);
 }
 
-async function activate(r: VRegistration): Promise<VUser> {
+/** Invite "used" kora + tar application-er company id: update ar read ek statement (1 RTT) */
+async function useInvitation(tx: Tx, invitationId: string, now: Date): Promise<string | null> {
+  const [used] = await tx.$queryRaw<{ companyId: string | null }[]>`
+    UPDATE "vestora_invitations" AS i SET "usedAt" = ${sqlUtc(now)}
+    FROM "vestora_company_applications" AS a
+    WHERE i."id" = ${invitationId} AND i."usedAt" IS NULL AND a."id" = i."applicationId"
+    RETURNING a."companyId"`;
+  if (!used) throw new ApiError(409, 'invite_used', 'This invitation has already been used.');
+  return used.companyId;
+}
+
+async function activate(r: ClaimedRegistration, draft: SessionDraft): Promise<VUser> {
   try {
+    // BEGIN, registration complete, (invite), user, session, COMMIT: user ar session ek-shathe commit
     return await prisma.$transaction(async (tx) => {
       const now = new Date();
       const done = await tx.vRegistration.updateMany({ where: { id: r.id, completedAt: null }, data: { completedAt: now } });
       if (done.count !== 1) throw registrationNotFound();
 
-      let companyId: string | null = null;
-      if (r.invitationId) {
-        const used = await tx.vInvitation.updateMany({ where: { id: r.invitationId, usedAt: null }, data: { usedAt: now } });
-        if (used.count !== 1) throw new ApiError(409, 'invite_used', 'This invitation has already been used.');
-        const invite = await tx.vInvitation.findUniqueOrThrow({
-          where: { id: r.invitationId },
-          include: { application: { select: { companyId: true } } },
-        });
-        companyId = invite.application.companyId;
-      }
+      const companyId = r.invitationId ? await useInvitation(tx, r.invitationId, now) : null;
 
-      return tx.vUser.create({
+      const user = await tx.vUser.create({
         data: {
           id: newId('usr'),
           accountType: r.accountType,
@@ -222,6 +266,8 @@ async function activate(r: VRegistration): Promise<VUser> {
           lastLoginAt: now,
         },
       });
+      await saveSession(tx, draft, user.id);
+      return user;
     });
   } catch (e) {
     if (e instanceof PrismaNs.PrismaClientKnownRequestError && e.code === 'P2002') {

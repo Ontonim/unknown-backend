@@ -82,9 +82,32 @@ async function blockTime(n: bigint): Promise<Date> {
   return at;
 }
 
+/** Ek shathe eto block-er shomoy chawa (public RPC-r rate limit-er moddhe) */
+const BLOCK_TIME_BATCH = 10;
+const logTime = (stamp: string) => new Date(Number(hexToBig(stamp)) * 1000);
+
+/**
+ * Loop-er age: jei block-er shomoy log-e nai ar cache-eo nai, segulo 10-ta kore parallel-e cache-e. Tai loop-er
+ * bhitore RPC N+1 thake na. B ta notun block: ⌈B/10⌉ round (age B ta ek-er por ek).
+ */
+async function warmBlockTimes(logs: RawLog[], contract: string): Promise<void> {
+  const need = [
+    ...new Set(
+      logs
+        .filter((l) => !l.removed && !l.blockTimestamp && l.address.toLowerCase() === contract)
+        .map((l) => hexToBig(l.blockNumber))
+        .filter((n) => !blockTimes.has(n)),
+    ),
+  ];
+  for (let i = 0; i < need.length; i += BLOCK_TIME_BATCH) {
+    await Promise.all(need.slice(i, i + BLOCK_TIME_BATCH).map(blockTime));
+  }
+}
+
 /** Log theke amader USDT-er Transfer (onno contract-er nokol "USDT" gona hoy na) */
 export async function transfersFromLogs(logs: RawLog[]): Promise<ChainTransfer[]> {
   const contract = bscUsdt();
+  await warmBlockTimes(logs, contract);
   const out: ChainTransfer[] = [];
   for (const log of logs) {
     if (log.removed || log.address.toLowerCase() !== contract) continue;
@@ -96,7 +119,7 @@ export async function transfersFromLogs(logs: RawLog[]): Promise<ChainTransfer[]
       to: topicAddress(log.topics[2]!),
       units: hexToBig(log.data),
       contract,
-      blockAt: log.blockTimestamp ? new Date(Number(hexToBig(log.blockTimestamp)) * 1000) : await blockTime(n),
+      blockAt: log.blockTimestamp ? logTime(log.blockTimestamp) : await blockTime(n), // warm-er por cache hit
     });
   }
   return out;
@@ -142,15 +165,21 @@ async function confirmed(receipt: NonNullable<Receipt>) {
   return hexToBig(receipt.blockNumber) <= (await safeBlock());
 }
 
+/** Investor-er TXID (user opekkha kore): receipt ar head ek shathe, log-e shomoy thakle block chawa lage na. RPC depth 3 → 1–2 */
 export async function lookupBscTx(txHash: string): Promise<TxLookup> {
-  const receipt = await bscRpc<Receipt>('eth_getTransactionReceipt', [txHash]);
+  const [receipt, head] = await Promise.all([
+    bscRpc<Receipt>('eth_getTransactionReceipt', [txHash]),
+    bscRpc<string>('eth_blockNumber', []),
+  ]);
   if (!receipt) {
     const tx = await bscRpc<unknown>('eth_getTransactionByHash', [txHash]);
     return tx ? { state: 'pending' } : { state: 'not_found' };
   }
   if (receipt.status !== '0x1') return { state: 'failed', reason: 'The transaction was reverted on chain.' };
-  if (!(await confirmed(receipt))) return { state: 'pending' };
-  const blockAt = await blockTime(hexToBig(receipt.blockNumber));
+  const n = hexToBig(receipt.blockNumber);
+  if (n > hexToBig(head) - BigInt(env.BSC_CONFIRMATIONS)) return { state: 'pending' };
+  const stamp = receipt.logs.find((l) => l.blockTimestamp)?.blockTimestamp;
+  const blockAt = stamp ? logTime(stamp) : await blockTime(n);
   const list = await transfersFromLogs(receipt.logs.map((l) => ({ ...l, transactionHash: txHash, blockNumber: receipt.blockNumber })));
   return { state: 'ok', blockAt, transfers: list.map((t) => ({ ...t, blockAt })) };
 }

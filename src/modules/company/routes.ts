@@ -124,7 +124,7 @@ adminCompaniesRouter.get('/:id', requireRole('ADMIN', 'MODERATOR'), async (req, 
   const c = await prisma.companyProfile.findUnique({ where: { id }, include: { user: userSelect } });
   if (!c) throw new AppError(404, 'NOT_FOUND', 'Company not found');
 
-  const [wallet, productsAgg, productsByStatus, recentProducts, recentLedger] = await Promise.all([
+  const [wallet, productsAgg, productsByStatus, recentProducts, recentLedger, atRiskCount] = await Promise.all([
     getWalletSummary(c.userId),
     prisma.product.aggregate({
       where: { companyId: id },
@@ -160,11 +160,8 @@ adminCompaniesRouter.get('/:id', requireRole('ADMIN', 'MODERATOR'), async (req, 
       take: 10,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     }),
+    prisma.product.count({ where: { companyId: id, atRisk: true } }), // age Promise.all-er pore alada RTT
   ]);
-
-  const atRiskCount = await prisma.product.count({
-    where: { companyId: id, atRisk: true },
-  });
 
   res.json({
     ...toDto(c),
@@ -209,17 +206,18 @@ async function transition(
 ) {
   const adminId = req.auth!.id;
   const row = await prisma.$transaction(async (tx) => {
-    const r = await tx.companyProfile.updateMany({
+    // Claim ar notun row ek query-te (age updateMany + shesh-e findUniqueOrThrow)
+    const [r] = await tx.companyProfile.updateManyAndReturn({
       where: { id, status: { in: from } },
       data: { status: to, rejectReason: reason ?? null, reviewedById: adminId, reviewedAt: new Date() },
     });
-    if (r.count === 0) {
+    if (!r) {
       const c = await tx.companyProfile.findUnique({ where: { id }, select: { status: true } });
       if (!c) throw new AppError(404, 'NOT_FOUND', 'Company not found');
       throw new AppError(409, 'INVALID_STATE', `Company is ${c.status}, cannot ${action.toLowerCase()}`);
     }
     await audit(tx, { actorId: adminId, action: `COMPANY_${action}`, entity: 'CompanyProfile', entityId: id, meta: reason ? { reason } : undefined, ip: req.ip });
-    return tx.companyProfile.findUniqueOrThrow({ where: { id } });
+    return r;
   });
   const msg: Record<string, [string, 'success' | 'warning' | 'info']> = {
     APPROVED: [`${row.name} was approved. You can list products now.`, 'success'],
@@ -286,22 +284,23 @@ adminCompaniesRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
   });
   if (!target) throw new AppError(404, 'NOT_FOUND', 'Company not found');
 
-  if (body.registrationNo && body.registrationNo !== target.registrationNo) {
-    const clash = await prisma.companyProfile.findUnique({ where: { registrationNo: body.registrationNo } });
-    if (clash) throw new AppError(409, 'REGISTRATION_NO_TAKEN', 'Registration number already in use');
-  }
+  // Tin-ta clash check ek shathe (3 → 1 RTT); error-er kram age-r moto (registration, username, mobile)
+  const [regClash, nameClash, mobileClash] = await Promise.all([
+    body.registrationNo && body.registrationNo !== target.registrationNo
+      ? prisma.companyProfile.findUnique({ where: { registrationNo: body.registrationNo }, select: { id: true } })
+      : null,
+    body.ownerUsername && body.ownerUsername !== target.user.username
+      ? prisma.user.findUnique({ where: { username: body.ownerUsername }, select: { id: true } })
+      : null,
+    body.ownerMobile && body.ownerMobile !== target.user.mobile
+      ? prisma.user.findUnique({ where: { mobile: body.ownerMobile }, select: { id: true } })
+      : null,
+  ]);
+  if (regClash) throw new AppError(409, 'REGISTRATION_NO_TAKEN', 'Registration number already in use');
+  if (nameClash) throw new AppError(409, 'USERNAME_TAKEN', 'Username already in use');
+  if (mobileClash) throw new AppError(409, 'MOBILE_TAKEN', 'Mobile number already in use');
 
-  if (body.ownerUsername && body.ownerUsername !== target.user.username) {
-    const clash = await prisma.user.findUnique({ where: { username: body.ownerUsername } });
-    if (clash) throw new AppError(409, 'USERNAME_TAKEN', 'Username already in use');
-  }
-
-  if (body.ownerMobile && body.ownerMobile !== target.user.mobile) {
-    const clash = await prisma.user.findUnique({ where: { mobile: body.ownerMobile } });
-    if (clash) throw new AppError(409, 'MOBILE_TAKEN', 'Mobile number already in use');
-  }
-
-  await prisma.$transaction(async (tx) => {
+  const refreshed = await prisma.$transaction(async (tx) => {
     const companyData: Prisma.CompanyProfileUpdateInput = {};
     if (body.name !== undefined) companyData.name = body.name;
     if (body.registrationNo !== undefined) companyData.registrationNo = body.registrationNo || null;
@@ -316,11 +315,7 @@ adminCompaniesRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
     }
     if (body.rejectReason !== undefined) companyData.rejectReason = body.rejectReason;
 
-    await tx.companyProfile.update({
-      where: { id },
-      data: companyData,
-    });
-
+    // User age: tahole company update-er include-e notun user ashe, shesh-e alada abar porha lage na
     if (body.ownerUsername || body.ownerMobile || body.ownerStatus) {
       const userData: Prisma.UserUpdateInput = {};
       if (body.ownerUsername) userData.username = body.ownerUsername;
@@ -333,6 +328,12 @@ adminCompaniesRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
       });
     }
 
+    const updated = await tx.companyProfile.update({
+      where: { id },
+      data: companyData,
+      include: { user: userSelect },
+    });
+
     await audit(tx, {
       actorId: adminId,
       action: 'COMPANY_UPDATED',
@@ -341,6 +342,7 @@ adminCompaniesRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
       meta: body as unknown as Prisma.InputJsonValue,
       ip: req.ip,
     });
+    return updated;
   });
 
   if (body.ownerUsername || body.ownerMobile || body.ownerStatus === 'SUSPENDED') {
@@ -353,11 +355,6 @@ adminCompaniesRouter.patch('/:id', requireRole('ADMIN'), async (req, res) => {
   toUser(target.userId, 'company:updated', 'Your company details were updated by administrator.', 'info');
   toStaff('company:updated', `Admin updated company "${body.name ?? target.name}"`, 'info');
   toMarket('company:changed');
-
-  const refreshed = await prisma.companyProfile.findUniqueOrThrow({
-    where: { id },
-    include: { user: userSelect },
-  });
 
   res.json({ ...toDto(refreshed), user: refreshed.user });
 });
