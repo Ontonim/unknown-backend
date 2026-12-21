@@ -1,6 +1,7 @@
 /** Fee, rule ar emergency switch (admin docs 08, A108-A110). Rule ar emergency `app_settings`-e JSON. */
 import type { Prisma } from '@prisma/client';
 import { prisma } from './prisma';
+import { cacheDel, cacheGetOrSet } from './cache';
 import { PAYOUT_FEE_PERCENT } from './payout';
 
 type Db = Prisma.TransactionClient | typeof prisma;
@@ -27,10 +28,25 @@ export const DEFAULT_EMERGENCY = {
 };
 export type Emergency = typeof DEFAULT_EMERGENCY;
 
+/**
+ * Setting khub kom bodlay, kintu invest/deposit/withdraw/`/me`-e protibar pora hoy: SETTINGS_TTL_SEC cache.
+ * Shudhu `prisma` diye porle cache; transaction-er `tx` diye porle shobshomoy DB (save-er "before" thik thake).
+ * Admin save korle transaction commit-er POR `forgetSettings()` (modules/staff/settings).
+ */
+const SETTINGS_TTL_SEC = 30;
+const settingKey = (key: string) => `settings:${key}`;
+const FEES_KEY = 'settings:fees';
+
 async function read<T>(db: Db, key: string, fallback: T): Promise<T> {
-  const row = await db.appSetting.findUnique({ where: { key } });
-  return row ? { ...fallback, ...(JSON.parse(row.value) as Partial<T>) } : fallback;
+  const load = async () => {
+    const row = await db.appSetting.findUnique({ where: { key } });
+    return row ? { ...fallback, ...(JSON.parse(row.value) as Partial<T>) } : fallback;
+  };
+  if (db !== prisma) return load();
+  return (await cacheGetOrSet(settingKey(key), SETTINGS_TTL_SEC, load)).data;
 }
+
+export const forgetSettings = () => cacheDel(settingKey('rules'), settingKey('team_rules'), settingKey('emergency'), FEES_KEY);
 const write = (db: Db, key: string, value: unknown) => {
   const json = JSON.stringify(value);
   return db.appSetting.upsert({ where: { key }, create: { key, value: json }, update: { value: json } });
@@ -81,9 +97,26 @@ export const saveRules = (db: Db, rules: Rules) => write(db, 'rules', rules);
 export const getEmergency = (db: Db = prisma) => read<Emergency>(db, 'emergency', DEFAULT_EMERGENCY);
 export const saveEmergency = (db: Db, state: Emergency) => write(db, 'emergency', state);
 
-/** `at` shomoye je fee cholche. Kono row na thakle launch-er 2.5% */
+type FeeRow = { effectiveFrom: number; transactionFeePercent: number; withdrawalFeePercent: number };
+
+/** Shob fee row (admin-er bodol, kayekta matro), notun theke purono. Cache-e JSON, tai shomoy ms-e */
+async function feeRows(): Promise<FeeRow[]> {
+  const load = async () =>
+    (
+      await prisma.feeSetting.findMany({
+        orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
+        select: { effectiveFrom: true, transactionFeePercent: true, withdrawalFeePercent: true },
+      })
+    ).map((r) => ({ ...r, effectiveFrom: r.effectiveFrom.getTime() }));
+  return (await cacheGetOrSet(FEES_KEY, SETTINGS_TTL_SEC, load)).data;
+}
+
+/** `at` shomoye je fee cholche. Kono row na thakle launch-er 2.5%. Cache theke O(F), F = fee row (kayekta) */
 export async function feesAt(at: Date, db: Db = prisma) {
-  const row = await db.feeSetting.findFirst({ where: { effectiveFrom: { lte: at } }, orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }] });
+  const row =
+    db === prisma
+      ? (await feeRows()).find((r) => r.effectiveFrom <= at.getTime())
+      : await db.feeSetting.findFirst({ where: { effectiveFrom: { lte: at } }, orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }] });
   return {
     transactionFeePercent: row?.transactionFeePercent ?? PAYOUT_FEE_PERCENT,
     withdrawalFeePercent: row?.withdrawalFeePercent ?? PAYOUT_FEE_PERCENT,

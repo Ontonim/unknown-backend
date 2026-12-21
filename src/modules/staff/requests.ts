@@ -3,6 +3,7 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { Prisma, type ChangeRequest } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
+import { logger } from '../../lib/logger';
 import { clockNow } from '../../lib/clock';
 import { effectiveStatus } from '../browse/campaign';
 import { invalidateCatalog } from '../browse/catalog';
@@ -14,7 +15,7 @@ import { ApiError, notFoundError, parse, validationError } from '../vestora/core
 import { iso } from '../vestora/core/format';
 import { checkCorrection, previewCorrection, runCorrection, type Correction } from './corrections';
 import { actorOf, assertStepUp, isAdmin, mailAdmins, mailOwners, offsetOf, page, permit, reasonField, reasonOf, record, tableQuery, type Actor } from './core';
-import { applyTerms, findProduct, GATED, gatedValues, productDto, productOf, risksOf, type FullProduct } from './products';
+import { applyTerms, findProduct, findProducts, GATED, gatedValues, productDto, productOf, risksOf, type FullProduct } from './products';
 
 type Tx = Prisma.TransactionClient;
 export const REQUEST_TYPES = ['resume', 'change_terms', 'close', 'remove_risk', 'correction'] as const;
@@ -441,8 +442,13 @@ export async function runLifecycleTick() {
   }
 
   const pending = await prisma.changeRequest.findMany({ where: { status: 'pending' } });
+  const products = await findProducts(prisma, pending.map((r) => r.productId)); // ek query, ager moto request proti na
   for (const r of pending) {
-    const p = await findProduct(prisma, r.productId);
+    const p = products.get(r.productId);
+    if (!p) {
+      logger.error({ requestId: r.id, productId: r.productId }, 'pending request has no product');
+      continue;
+    }
     if (cannotApply(r.type, p, r.changes as Record<string, unknown>, now)) {
       const expired = await prisma.$transaction(async (tx) => {
         const claimed = await tx.changeRequest.updateMany({ where: { id: r.id, status: 'pending' }, data: { status: 'expired', decidedAt: new Date() } });

@@ -53,15 +53,16 @@ export async function payoutWallet(network: ChainNetwork) {
 }
 
 /** Wallet chharbe emon taka: approve hoyeche kintu jay ni, ar pathano kintu chain-e ekhono paka na */
+/**
+ * Chain-e safol pathano (`chainSeenAt`, watcher bosay) balance theke age-i kateche, tai bad.
+ * Ek aggregate query; ager moto withdraw proti RPC na. O(1) round trip.
+ */
 export async function leavingCents(network: ChainNetwork, except?: string) {
-  const a = adapterFor(network);
-  const rows = await prisma.cryptoWithdrawal.findMany({ where: { network, state: { in: ['approved', 'sent'] }, ...(except ? { id: { not: except } } : {}) } });
-  let total = 0n;
-  for (const w of rows) {
-    if (w.state === 'sent' && w.txHash && (await a.outcome(w.txHash).catch(() => null))) continue; // balance theke age-i kateche
-    total += receive(w);
-  }
-  return total;
+  const s = await prisma.cryptoWithdrawal.aggregate({
+    where: { network, ...(except ? { id: { not: except } } : {}), OR: [{ state: 'approved' }, { state: 'sent', chainSeenAt: null }] },
+    _sum: { amountCents: true, feeCents: true, networkFeeCents: true },
+  });
+  return (s._sum.amountCents ?? 0n) - (s._sum.feeCents ?? 0n) - (s._sum.networkFeeCents ?? 0n);
 }
 
 export type PayoutProblem = { code: 'wrong_chain' | 'payout_not_ready' | 'payout_over_limit' | 'payout_short' | 'payout_low_gas' | 'chain_unavailable'; message: string };
@@ -161,7 +162,7 @@ export async function autoSend(id: string, by: string): Promise<AutoSendResult> 
       }
       const marked = await prisma.cryptoWithdrawal.updateMany({
         where: { id, state: 'approved', txHash: null, signingById: by },
-        data: { state: 'sent', txHash: signed.txHash, fromAddress: wallet.address, broadcastAt: new Date(), providerRef: `auto:${signed.txHash}` },
+        data: { state: 'sent', txHash: signed.txHash, fromAddress: wallet.address, broadcastAt: new Date(), providerRef: `auto:${signed.txHash}`, chainSeenAt: null },
       });
       if (marked.count !== 1) return { sent: false, reason: 'not_approved', message: 'This withdrawal changed while it was being sent. Nothing was sent.' } as const;
       await prisma.walletTransaction.updateMany({
@@ -176,7 +177,7 @@ export async function autoSend(id: string, by: string): Promise<AutoSendResult> 
           const message = `The ${network} network refused the transfer (${err.message}). No USDT left the wallet. Check the ${a.gasSymbol} balance, then send again.`;
           await prisma.cryptoWithdrawal.updateMany({
             where: { id, state: 'sent', txHash: signed.txHash },
-            data: { state: 'approved', txHash: null, broadcastAt: null, fromAddress: null, providerRef: null, signingAt: null, signingById: null, chainNote: message },
+            data: { state: 'approved', txHash: null, broadcastAt: null, fromAddress: null, providerRef: null, signingAt: null, signingById: null, chainNote: message, chainSeenAt: null },
           });
           await prisma.walletTransaction.updateMany({ where: { withdrawalId: id, txHash: signed.txHash }, data: { txHash: null, explorerUrl: null } });
           publish([audience.staff], 'wallet');

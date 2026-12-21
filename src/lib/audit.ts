@@ -23,12 +23,21 @@ export type AuditInput = {
   requestId?: string;
 };
 
+/** Act-as-e investor-er kaj admin-er naame */
+function asActor(e: AuditInput) {
+  const admin = acting();
+  return admin && e.actorId === admin.userId
+    ? { ...e, actorId: admin.staffId, actorKind: 'admin' as const, actorName: admin.adminName, onBehalfOf: { kind: 'investor', id: admin.userId } }
+    : e;
+}
+
 /** Admin/Moderator-er important action record kore. Transaction-er `tx` dile oi transaction-er sathe commit hoy. */
 export async function audit(db: Db, e: AuditInput) {
-  const admin = acting();
-  const asInvestor =
-    admin && e.actorId === admin.userId
-      ? { actorId: admin.staffId, actorKind: 'admin' as const, actorName: admin.adminName, onBehalfOf: { kind: 'investor', id: admin.userId } }
-      : {};
-  await db.auditLog.create({ data: { ...e, ...asInvestor } });
+  await db.auditLog.create({ data: asActor(e) });
+}
+
+/** Onek record ek query-te (batch kaj-e), `audit`-er ek-i niyom */
+export async function auditMany(db: Db, entries: AuditInput[]) {
+  if (!entries.length) return;
+  await db.auditLog.createMany({ data: entries.map(asActor) });
 }

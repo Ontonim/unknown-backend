@@ -102,9 +102,10 @@ export async function sendDailyInvestmentSummaries(): Promise<number> {
     _count: true,
   });
   const products = await prisma.listedProduct.findMany({ where: { id: { in: rows.map((r) => r.productId) } }, select: { id: true, name: true, companyId: true } });
+  const byId = new Map(products.map((p) => [p.id, p]));
   let sent = 0;
   for (const r of rows) {
-    const p = products.find((x) => x.id === r.productId);
+    const p = byId.get(r.productId);
     if (!p) continue;
     const people = r._count === 1 ? '1 investment' : `${r._count} investments`;
     await notifyCompany(

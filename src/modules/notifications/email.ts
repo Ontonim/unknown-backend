@@ -82,10 +82,17 @@ export async function sendPendingEmails(): Promise<number> {
     orderBy: { createdAt: 'asc' },
     take: 200,
   });
+  if (!rows.length) return 0;
+  // Ek query-te claim: shudhu je gulo ei server pelo shegula ferot ashe (onno server age nile bad)
+  const claimed = await prisma.notification.updateManyAndReturn({
+    where: { id: { in: rows.map((n) => n.id) }, emailedAt: null },
+    data: { emailedAt: new Date() },
+    select: { id: true },
+  });
+  const mine = new Set(claimed.map((c) => c.id));
   let sent = 0;
   for (const n of rows) {
-    const claimed = await prisma.notification.updateMany({ where: { id: n.id, emailedAt: null }, data: { emailedAt: new Date() } });
-    if (claimed.count !== 1) continue;
+    if (!mine.has(n.id)) continue;
     const rule = EMAIL_RULE[n.type as NotificationType];
     if (!rule || (rule !== 'always' && n.user.notificationSettings?.[rule] === false)) continue;
     sendEmailSafely({ to: addressOf(n.user.username), subject: n.title, text: n.body });

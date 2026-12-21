@@ -1,5 +1,5 @@
 /** Meyad shesh session, pending registration, token muche (ghonta-y ekbar) */
-import { prisma } from '../../lib/prisma';
+import { asJob, prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { addSeconds } from './core/format';
 import { REGISTRATION_TTL_SEC } from './config';
@@ -18,7 +18,7 @@ export async function cleanupExpired(now = new Date()) {
 let timer: NodeJS.Timeout | null = null;
 
 export function startVestoraCleanup() {
-  const run = () => void cleanupExpired().catch((err) => logger.warn({ err: err.message }, 'vestora cleanup failed'));
+  const run = () => void asJob(() => cleanupExpired()).catch((err) => logger.warn({ err: err.message }, 'vestora cleanup failed'));
   timer = setInterval(run, 3_600_000);
   timer.unref();
 }

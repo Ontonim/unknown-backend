@@ -8,7 +8,7 @@ import { CURRENCY } from '../../lib/cents';
 import { valueAt, type Series } from '../../lib/unitValue';
 import { seriesInclude, seriesOf } from '../browse/series';
 import { RUNNING } from '../invest/dto';
-import { settleDifference, settlementOf, type SettleBy } from '../invest/settle';
+import { settleDifferences, settlementOf, type Difference, type SettleBy } from '../invest/settle';
 import { figuresOf } from '../invest/payout';
 import { iso } from '../vestora/core/format';
 
@@ -64,27 +64,39 @@ export async function applyChange(
   if (!before || !after || !candles.length) return { settlement: preview, candles };
 
   // Funding round-er investment unit value mane na (lock kora %)
-  const running = await tx.listedInvestment.findMany({ where: { productId, status: { in: [...RUNNING] }, returnPercent: null } });
-  for (const i of running) {
-    const start = valueAt(after, i.createdAt.getTime());
-    if (valueAt(before, i.createdAt.getTime()) === start) continue;
-    preview.runningInvestmentsAffected++;
-    await tx.listedInvestment.update({ where: { id: i.id }, data: { startUnitValue: start } });
+  const running = await tx.listedInvestment.findMany({ where: { productId, status: { in: [...RUNNING] }, returnPercent: null }, select: { id: true, createdAt: true } });
+  const moved = running
+    .map((i) => ({ id: i.id, before: valueAt(before, i.createdAt.getTime()), start: valueAt(after, i.createdAt.getTime()) }))
+    .filter((m) => m.before !== m.start);
+  preview.runningInvestmentsAffected = moved.length;
+  if (moved.length) {
+    // Ek query, ager moto investment proti update na
+    await tx.$executeRaw`UPDATE listed_investments i SET "startUnitValue" = d.v
+      FROM unnest(${moved.map((m) => m.id)}::text[], ${moved.map((m) => m.start)}::float8[]) AS d(id, v)
+      WHERE i.id = d.id`;
   }
 
   const paid = await tx.listedInvestment.findMany({
     where: { productId, status: 'paid_out', returnPercent: null },
     orderBy: [{ userId: 'asc' }, { paidOutAt: 'asc' }, { id: 'asc' }],
   });
-  const wallets = new Map<string, bigint>(); // ek investor-er kayekta investment thakle taka komte thake
+  const changed = paid
+    .map((i) => {
+      const [from, to] = [i.createdAt.getTime(), i.maturesAt.getTime()];
+      return { i, start: valueAt(after, from), end: valueAt(after, to), same: valueAt(before, from) === valueAt(after, from) && valueAt(before, to) === valueAt(after, to) };
+    })
+    .filter((c) => !c.same);
+  // Bodlano investment-er investor-der wallet ekbare (ager moto user proti findUnique na), Map-e O(1)
+  const userIds = [...new Set(changed.map((c) => c.i.userId))];
+  const wallets = new Map<string, bigint>( // ek investor-er kayekta investment thakle taka komte thake
+    userIds.length
+      ? (await tx.investorWallet.findMany({ where: { userId: { in: userIds } }, select: { userId: true, availableCents: true } })).map((w) => [w.userId, w.availableCents])
+      : [],
+  );
   const short = new Set<string>();
-  for (const i of paid) {
-    const [from, to] = [i.createdAt.getTime(), i.maturesAt.getTime()];
-    const start = valueAt(after, from);
-    const end = valueAt(after, to);
-    if (valueAt(before, from) === start && valueAt(before, to) === end) continue;
-    let available = wallets.get(i.userId);
-    if (available === undefined) available = (await tx.investorWallet.findUnique({ where: { userId: i.userId } }))?.availableCents ?? 0n;
+  const toSettle: Difference[] = [];
+  for (const { i, start, end } of changed) {
+    const available = wallets.get(i.userId) ?? 0n;
     const s = settlementOf(i, figuresOf(i, start, end), available);
     if (s.differenceCents === 0n) continue;
     preview.investmentsAffected++;
@@ -100,8 +112,10 @@ export async function applyChange(
       if (s.notRecoveredCents > 0n) short.add(i.userId);
       wallets.set(i.userId, available - s.takenCents);
     }
-    if (settle) await settleDifference(tx, i.id, end, start, by);
+    toSettle.push({ id: i.id, endUnitValue: end, startUnitValue: start });
   }
+  // Shob ekshathe (list-er krome, ekta ekta-r hubohu fol), ager moto investment proti ~8 query na
+  if (settle) await settleDifferences(tx, toSettle, by);
   preview.overpaid.investorsShortCount = short.size;
   return { settlement: preview, candles };
 }

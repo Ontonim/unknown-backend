@@ -16,10 +16,10 @@ import type { InvestorTeam, Prisma, TeamCommission } from '@prisma/client';
 import { env } from '../../config/env';
 import { prisma } from '../../lib/prisma';
 import { CURRENCY, centsToNumber } from '../../lib/cents';
-import { getTeamRules } from '../../lib/settings';
-import { AVAILABLE, post, RESERVE } from '../invest/ledger';
-import { adjustWallet } from '../investor-wallet/core';
-import { notify } from '../notifications/service';
+import { getTeamRules, type TeamRules } from '../../lib/settings';
+import { markInvestor } from '../../lib/live';
+import { AVAILABLE, postMany, RESERVE } from '../invest/ledger';
+import { notify, notifyMany } from '../notifications/service';
 import { offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from '../staff/core';
 import { parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
@@ -31,7 +31,7 @@ type Db = Tx | typeof prisma;
 
 const dollars = (cents: bigint) => `$${(Number(cents) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const newRef = () => `TC-${Math.floor(10_000_000 + Math.random() * 90_000_000)}`;
-const BATCH = 100;
+const BATCH = 50;
 /** rewards.ts-er moto ek-i lock: reward approve ar commission ekshathe reserve dui bar gone na */
 const lockReserve = (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('team_reward_reserve'))`;
 
@@ -40,58 +40,116 @@ const canEarn = { role: 'USER' as const, status: 'ACTIVE' as const, accountStatu
 
 /* --------------------------------- payout --------------------------------- */
 
+const earnerFields = { id: true, role: true, status: true, accountStatus: true } as const;
+const earns = (u: { role: string; status: string; accountStatus: string } | null | undefined): boolean =>
+  !!u && u.role === canEarn.role && u.status === canEarn.status && u.accountStatus === canEarn.accountStatus;
+
+type Paid = { id: string; userId: string; profitCents: bigint };
+
 /**
  * invest/payout.ts-er settleInvestment theke, ek-i transaction-e, labh > 0 hole.
  * Shudhu "due" row: kar, koto, ki karone. Ek payout-e ek dhoron ekbar-i (unique).
+ * `rules` caller age (cache theke) pore dile tx-e ar query na.
  */
-export async function recordCommissions(tx: Tx, inv: { id: string; userId: string; profitCents: bigint }) {
-  if (inv.profitCents <= 0n) return 0;
-  const r = await getTeamRules(tx);
-  if (!r.commissionEnabled) return 0;
-  const investor = await tx.user.findUnique({
-    where: { id: inv.userId },
-    select: { referredById: true, teamMember: { select: { teamId: true, team: { select: { status: true } } } } },
-  });
-  if (!investor) return 0;
-  const teamId = investor.teamMember?.team.status === 'active' ? investor.teamMember.teamId : null;
-  const leader = teamId ? await tx.teamMember.findFirst({ where: { teamId, role: 'leader' }, select: { userId: true } }) : null;
-  const ids = [investor.referredById, leader?.userId].filter((x): x is string => !!x);
-  const ok = new Set((await tx.user.findMany({ where: { id: { in: ids }, ...canEarn }, select: { id: true } })).map((u) => u.id));
-  const shares = commissionsFor({
-    investorId: inv.userId,
-    profitCents: inv.profitCents,
-    recruiterId: investor.referredById && ok.has(investor.referredById) ? investor.referredById : null,
-    leaderId: leader && ok.has(leader.userId) ? leader.userId : null,
-    recruiterPercent: r.recruiterPercent,
-    leaderPercent: r.leaderPercent,
-  });
-  if (!shares.length) return 0;
-  const made = await tx.teamCommission.createMany({
-    data: shares.map((s) => ({
-      kind: s.kind, userId: s.userId, fromUserId: inv.userId, investmentId: inv.id, percent: s.percent,
-      profitCents: inv.profitCents, amountCents: s.amountCents, teamId: s.kind === 'leader' || s.userId === leader?.userId ? teamId : null,
-    })),
-    skipDuplicates: true,
-  });
-  return made.count;
-}
-
-/** Reserve theke wallet-e (labh hishebe). Reserve-er hishab caller rakhe. */
-async function payOne(tx: Tx, c: TeamCommission, now: Date, actorId: string | null) {
-  await adjustWallet(tx, c.userId, { availableCents: c.amountCents, unwithdrawnProfitCents: c.amountCents });
-  const reference = newRef();
-  const label = c.kind === 'leader' ? 'Team commission (leader)' : 'Team commission';
-  const row = await tx.walletTransaction.create({
-    data: { userId: c.userId, type: 'team_commission', status: 'completed', amountCents: c.amountCents, reference, completedAt: now, note: `${label}: ${c.percent}% of investment ${c.investmentId}` },
-  });
-  await post(tx, { userId: c.userId, actorId: actorId ?? undefined, reference, at: now }, [
-    { type: 'team_commission', from: RESERVE, to: AVAILABLE, amountCents: c.amountCents, note: `${label}, ${c.percent}%` },
-  ]);
-  await tx.teamCommission.update({ where: { id: c.id }, data: { status: 'paid', paidAt: now, walletTransactionId: row.id, ...(actorId ? { releasedById: actorId } : {}) } });
+export function recordCommissions(tx: Tx, inv: Paid, rules?: TeamRules) {
+  return recordCommissionsMany(tx, [inv], rules);
 }
 
 /**
- * Ek transaction-e kichu commission: reserve lock, ekbar gona, tarpor protita.
+ * Onek payout ekshathe: shob investor-er je anlo, team ar leader ek query-te, shob row ek createMany-te.
+ * Query 2 ta, payout joto-i hok (rules dile). O(N).
+ */
+export async function recordCommissionsMany(tx: Tx, invs: Paid[], rules?: TeamRules): Promise<number> {
+  const withProfit = invs.filter((i) => i.profitCents > 0n);
+  if (!withProfit.length) return 0;
+  const r = rules ?? (await getTeamRules(tx));
+  if (!r.commissionEnabled) return 0;
+  const investors = await tx.user.findMany({
+    where: { id: { in: [...new Set(withProfit.map((i) => i.userId))] } },
+    select: {
+      id: true,
+      referredById: true,
+      referredBy: { select: earnerFields },
+      teamMember: { select: { teamId: true, team: { select: { status: true, members: { where: { role: 'leader' }, take: 1, select: { user: { select: earnerFields } } } } } } },
+    },
+  });
+  const byId = new Map(investors.map((u) => [u.id, u]));
+  const data: Prisma.TeamCommissionCreateManyInput[] = [];
+  for (const inv of withProfit) {
+    const investor = byId.get(inv.userId);
+    if (!investor) continue;
+    const teamId = investor.teamMember?.team.status === 'active' ? investor.teamMember.teamId : null;
+    const leaderUser = teamId ? investor.teamMember?.team.members[0]?.user ?? null : null;
+    const shares = commissionsFor({
+      investorId: inv.userId,
+      profitCents: inv.profitCents,
+      recruiterId: investor.referredById && earns(investor.referredBy) ? investor.referredById : null,
+      leaderId: leaderUser && earns(leaderUser) ? leaderUser.id : null,
+      recruiterPercent: r.recruiterPercent,
+      leaderPercent: r.leaderPercent,
+    });
+    for (const s of shares) {
+      data.push({
+        kind: s.kind, userId: s.userId, fromUserId: inv.userId, investmentId: inv.id, percent: s.percent,
+        profitCents: inv.profitCents, amountCents: s.amountCents, teamId: s.kind === 'leader' || s.userId === leaderUser?.id ? teamId : null,
+      });
+    }
+  }
+  if (!data.length) return 0;
+  return (await tx.teamCommission.createMany({ data, skipDuplicates: true })).count;
+}
+
+/** Ek batch-e protita reference alada, jate wallet transaction-er id commission-e melano jay */
+function newRefs(n: number) {
+  const refs = new Set<string>();
+  while (refs.size < n) refs.add(newRef());
+  return [...refs];
+}
+
+/**
+ * Reserve theke wallet-e (labh hishebe), shob ekshathe. Reserve-er hishab caller rakhe.
+ * User proti jog kore wallet ekbar bare; wallet lock userId-er krome (ager moto).
+ * Query 7 ta, commission joto-i hok (ager payOne-e protita-y ~4). Memory-te O(N log U).
+ */
+async function payAll(tx: Tx, rows: TeamCommission[], now: Date, actorId: string | null) {
+  if (!rows.length) return;
+  const byUser = new Map<string, bigint>();
+  for (const c of rows) byUser.set(c.userId, (byUser.get(c.userId) ?? 0n) + c.amountCents);
+  const userIds = [...byUser.keys()].sort();
+  const sums = userIds.map((u) => String(byUser.get(u)));
+  for (const u of userIds) markInvestor(u); // live: oi investor-er screen bodlay
+  await tx.investorWallet.createMany({ data: userIds.map((userId) => ({ userId })), skipDuplicates: true });
+  await tx.$queryRaw`SELECT "userId" FROM investor_wallets WHERE "userId" = ANY(${userIds}::text[]) ORDER BY "userId" FOR UPDATE`;
+  await tx.$executeRaw`UPDATE investor_wallets w
+    SET "availableCents" = w."availableCents" + d.cents, "unwithdrawnProfitCents" = w."unwithdrawnProfitCents" + d.cents, "updatedAt" = (now() AT TIME ZONE 'utc')
+    FROM unnest(${userIds}::text[], ${sums}::text[]::bigint[]) AS d("userId", cents)
+    WHERE w."userId" = d."userId"`;
+
+  const refs = newRefs(rows.length);
+  const label = (c: TeamCommission) => (c.kind === 'leader' ? 'Team commission (leader)' : 'Team commission');
+  const made = await tx.walletTransaction.createManyAndReturn({
+    data: rows.map((c, i) => ({
+      userId: c.userId, type: 'team_commission', status: 'completed', amountCents: c.amountCents, reference: refs[i]!, completedAt: now,
+      note: `${label(c)}: ${c.percent}% of investment ${c.investmentId}`,
+    })),
+    select: { id: true, reference: true },
+  });
+  const txIdByRef = new Map(made.map((m) => [m.reference, m.id]));
+  await postMany(tx, rows.map((c, i) => ({
+    about: { userId: c.userId, actorId: actorId ?? undefined, reference: refs[i], at: now },
+    entries: [{ type: 'team_commission', from: RESERVE, to: AVAILABLE, amountCents: c.amountCents, note: `${label(c)}, ${c.percent}%` }],
+  })));
+
+  const ids = rows.map((c) => c.id);
+  const txIds = refs.map((r) => txIdByRef.get(r)!);
+  await tx.teamCommission.updateMany({ where: { id: { in: ids } }, data: { status: 'paid', paidAt: now, ...(actorId ? { releasedById: actorId } : {}) } });
+  await tx.$executeRaw`UPDATE team_commissions t SET "walletTransactionId" = d.wt
+    FROM unnest(${ids}::text[], ${txIds}::text[]) AS d(id, wt)
+    WHERE t.id = d.id`;
+}
+
+/**
+ * Ek transaction-e kichu commission: reserve lock, ekbar gona, memory-te kon gulo pay hobe thik kore, tarpor ekshathe.
  * Kom porle baki gulo `held` (job theke) ba jemon chhilo (admin release theke).
  */
 async function payBatch(ids: string[], now: Date, by: { staffId: string } | null) {
@@ -99,7 +157,7 @@ async function payBatch(ids: string[], now: Date, by: { staffId: string } | null
     await lockReserve(tx);
     const rows = await tx.teamCommission.findMany({
       where: { id: { in: ids }, status: by ? { in: ['due', 'held'] } : 'due' },
-      orderBy: [{ userId: 'asc' }, { createdAt: 'asc' }], // wallet lock ek-i krome (adjustWallet nije live jananay)
+      orderBy: [{ userId: 'asc' }, { createdAt: 'asc' }],
     });
     let reserve = await reserveCents(tx);
     const paid: TeamCommission[] = [];
@@ -109,10 +167,10 @@ async function payBatch(ids: string[], now: Date, by: { staffId: string } | null
         held.push(c.id);
         continue;
       }
-      await payOne(tx, c, now, by?.staffId ?? null);
       reserve -= c.amountCents;
       paid.push(c);
     }
+    await payAll(tx, paid, now, by?.staffId ?? null);
     if (held.length && !by) await tx.teamCommission.updateMany({ where: { id: { in: held }, status: 'due' }, data: { status: 'held', heldAt: now } });
     return { paid, held };
   }, { maxWait: 10_000, timeout: 30_000 });
@@ -145,19 +203,28 @@ async function notifyDaily(now: Date) {
     take: 500,
     orderBy: { userId: 'asc' },
   });
-  for (const g of groups) {
-    const total = g._sum.amountCents ?? 0n;
-    await prisma.$transaction(async (tx) => {
-      const done = await tx.teamCommission.updateMany({ where: { userId: g.userId, status: 'paid', notifiedAt: null, paidAt: { lt: before } }, data: { notifiedAt: now } });
-      if (!done.count) return;
-      await notify(tx, {
-        userId: g.userId, type: 'team_commission', title: `You earned ${dollars(total)} in team commission`,
-        body: `From ${g._count} ${g._count === 1 ? 'profit' : 'profits'} by people you brought or lead. It is in your wallet.`,
-        link: { kind: 'none' },
-      });
+  if (!groups.length) return 0;
+  // Shob user ek transaction-e: claim (RETURNING) theke jog, tai dui server-e cholleo ek-i taka dubar na. Query 3 ta.
+  return prisma.$transaction(async (tx) => {
+    const done = await tx.teamCommission.updateManyAndReturn({
+      where: { userId: { in: groups.map((g) => g.userId) }, status: 'paid', notifiedAt: null, paidAt: { lt: before } },
+      data: { notifiedAt: now },
+      select: { userId: true, amountCents: true },
     });
-  }
-  return groups.length;
+    const byUser = new Map<string, { total: bigint; count: number }>();
+    for (const c of done) {
+      const s = byUser.get(c.userId) ?? { total: 0n, count: 0 };
+      s.total += c.amountCents;
+      s.count += 1;
+      byUser.set(c.userId, s);
+    }
+    await notifyMany(tx, [...byUser].map(([userId, s]) => ({
+      userId, type: 'team_commission', title: `You earned ${dollars(s.total)} in team commission`,
+      body: `From ${s.count} ${s.count === 1 ? 'profit' : 'profits'} by people you brought or lead. It is in your wallet.`,
+      link: { kind: 'none' },
+    })));
+    return byUser.size;
+  });
 }
 
 /* ------------------------------ who brought ------------------------------- */
@@ -195,12 +262,10 @@ export async function tellReferrals(tx: Tx, team: Pick<InvestorTeam, 'id' | 'nam
       take: 500,
     }),
   ]);
-  for (const p of people) {
-    await notify(tx, {
-      userId: p.id, type: 'team_referrer_moved', title: `@${me?.username} is now in ${team.name}`,
-      body: 'You can ask to join their team if you like. Nothing changes unless you do.', link: { kind: 'team', id: team.slug },
-    });
-  }
+  await notifyMany(tx, people.map((p) => ({
+    userId: p.id, type: 'team_referrer_moved' as const, title: `@${me?.username} is now in ${team.name}`,
+    body: 'You can ask to join their team if you like. Nothing changes unless you do.', link: { kind: 'team' as const, id: team.slug },
+  })));
 }
 
 /**

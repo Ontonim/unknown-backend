@@ -1,6 +1,6 @@
 /**
- * Published opportunity + real commitment theke hisab kora raised/investor count.
- * 5 second cache (+ single-flight), tai traffic boro holeo DB-te chap kom.
+ * Published opportunity + tar raised/investor counter (0027: vestora_commitments-er trigger rakhe).
+ * 5 second cache (+ single-flight); load O(opportunity), commitment barle-o bare na.
  */
 import type { VOpportunityStatus } from '@prisma/client';
 import { prisma } from '../../../lib/prisma';
@@ -36,18 +36,17 @@ export type CatalogItem = {
 };
 
 async function load(): Promise<CatalogItem[]> {
-  const [rows, totals] = await Promise.all([
-    prisma.vOpportunity.findMany({
-      where: { publishedAt: { lte: new Date() }, opensAt: { lte: new Date() } },
-    }),
-    // raisedCents = escrow-te thaka + invest hoye jawa committed taka
-    prisma.$queryRaw<{ id: string; raised: bigint; investors: number }[]>`
-      SELECT "opportunityId" AS id, SUM("amountCents")::bigint AS raised, COUNT(DISTINCT "userId")::int AS investors
-      FROM "vestora_commitments"
-      WHERE "status" IN ('in_escrow', 'invested')
-      GROUP BY "opportunityId"`,
-  ]);
-  const byId = new Map(totals.map((t) => [t.id, t]));
+  const now = new Date();
+  // raisedCents = escrow-te thaka + invest hoye jawa committed taka. Card-e lage na emon boro column (overview, financials) pora hoy na
+  const rows = await prisma.vOpportunity.findMany({
+    where: { publishedAt: { lte: now }, opensAt: { lte: now } },
+    select: {
+      id: true, status: true, fundsArriveAs: true, firstReportDue: true, slug: true, name: true, initials: true,
+      logoUrl: true, sector: true, city: true, country: true, summary: true, instrument: true,
+      minReturnPercent: true, maxReturnPercent: true, termMonths: true, minInvestmentCents: true,
+      targetRaiseCents: true, raisedCents: true, investorCount: true, risk: true, opensAt: true, closesAt: true,
+    },
+  });
 
   return rows.map((o) => ({
     id: o.id,
@@ -68,8 +67,8 @@ async function load(): Promise<CatalogItem[]> {
       termMonths: o.termMonths,
       minInvestmentCents: Number(o.minInvestmentCents),
       targetRaiseCents: Number(o.targetRaiseCents),
-      raisedCents: Number(byId.get(o.id)?.raised ?? 0),
-      investorCount: byId.get(o.id)?.investors ?? 0,
+      raisedCents: Number(o.raisedCents),
+      investorCount: o.investorCount,
       risk: o.risk,
       status: o.status,
       opensAt: iso(o.opensAt),

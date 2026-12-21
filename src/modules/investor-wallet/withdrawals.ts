@@ -18,7 +18,8 @@ import { logger } from '../../lib/logger';
 import { clockNow } from '../../lib/clock';
 import { feesAt, getEmergency } from '../../lib/settings';
 import { acting } from '../../lib/actAs';
-import { AVAILABLE, OUTSIDE, PENDING, post, REVENUE } from '../invest/ledger';
+import { markInvestor } from '../../lib/live';
+import { AVAILABLE, OUTSIDE, PENDING, post, postMany, REVENUE } from '../invest/ledger';
 import { notify } from '../notifications/service';
 import { usd } from './chain';
 import type { CryptoProvider, SendResult } from './provider';
@@ -51,24 +52,38 @@ export const REVIEW_HOURS = 6;
 
 const quoteExpired = () => new ApiError(409, 'quote_expired', 'The fees changed. Check the new amount.');
 
-/** 38 ar 39-er ek-i check; fee ar profit ongsho ekhaner. Transaction-er bhitore `db` = oi `tx` (pool atke na jay) */
-async function price(db: Tx, userId: string, amountCents: bigint, addressId: string) {
-  await assertNotFrozen(userId, db);
-  if ((await getEmergency(db)).pauseWithdrawals) throw withdrawalsPaused();
-  const address = await db.withdrawalAddress.findFirst({
-    where: { id: addressId, userId, deletedAt: null, confirmedAt: { not: null } },
-  });
+type PriceSettings = { pauseWithdrawals: boolean; withdrawalFeePercent: number };
+
+/** Withdraw-er emergency switch ar fee: cache theke (`lib/settings`), transaction-er AGE pora */
+async function priceSettings(): Promise<PriceSettings> {
+  const [emergency, fees] = await Promise.all([getEmergency(), clockNow().then((now) => feesAt(now))]);
+  return { pauseWithdrawals: emergency.pauseWithdrawals, withdrawalFeePercent: fees.withdrawalFeePercent };
+}
+
+/**
+ * 38 ar 39-er ek-i check; fee ar profit ongsho ekhaner. Duto-tei transaction-er AGE (`prisma`), tai pool connection atke na.
+ * Ek-ek kore na: nijer moddhe nirbhor na kora read ek shathe (2 round trip).
+ */
+async function price(db: Tx, userId: string, amountCents: bigint, addressId: string, s: PriceSettings) {
+  const [, address, wallet] = await Promise.all([
+    assertNotFrozen(userId, db),
+    db.withdrawalAddress.findFirst({ where: { id: addressId, userId, deletedAt: null, confirmedAt: { not: null } } }),
+    db.investorWallet.findUnique({ where: { userId } }),
+  ]);
+  if (s.pauseWithdrawals) throw withdrawalsPaused();
   if (!address) throw notMine();
-  const setting = await networkSetting(address.asset, address.network, db);
+  const profitPart = wallet && wallet.unwithdrawnProfitCents < amountCents ? wallet.unwithdrawnProfitCents : wallet ? amountCents : 0n;
+  const fullFeeCents = percentOfCents(profitPart, s.withdrawalFeePercent);
+  const [setting, waived] = await Promise.all([
+    networkSetting(address.asset, address.network, db),
+    // Team benefit (dhap 3): 10+ active member-er team-e profit ongsher fee maaf; network fee thake
+    fullFeeCents > 0n ? feeWaiverFor(db, userId) : false,
+  ]);
   if (!setting || !openState(setting).withdrawalsOpen) throw withdrawalsPaused();
   if (address.readyAt! > new Date()) {
     throw new ApiError(409, 'address_cooling_off', "You can't withdraw to this address yet. It isn't ready.");
   }
-  const wallet = await db.investorWallet.findUnique({ where: { userId } });
-  const profitPart = wallet && wallet.unwithdrawnProfitCents < amountCents ? wallet.unwithdrawnProfitCents : wallet ? amountCents : 0n;
-  const fullFeeCents = percentOfCents(profitPart, (await feesAt(await clockNow(), db)).withdrawalFeePercent);
-  // Team benefit (dhap 3): 10+ active member-er team-e profit ongsher fee maaf; network fee thake
-  const feeWaivedCents = fullFeeCents > 0n && (await feeWaiverFor(db, userId)) ? fullFeeCents : 0n;
+  const feeWaivedCents = waived ? fullFeeCents : 0n;
   const feeCents = fullFeeCents - feeWaivedCents;
   const networkFeeCents = setting.networkFeeCents;
   const minimum = (cents: bigint) => {
@@ -82,8 +97,8 @@ async function price(db: Tx, userId: string, amountCents: bigint, addressId: str
 }
 
 export async function quoteWithdrawal(userId: string, amountCents: bigint, addressId: string) {
-  await releaseExpired({ userId });
-  const p = await price(prisma, userId, amountCents, addressId);
+  const [settings] = await Promise.all([priceSettings(), releaseExpired({ userId })]);
+  const p = await price(prisma, userId, amountCents, addressId, settings);
   const quote = await prisma.withdrawalQuote.create({
     data: {
       userId,
@@ -114,26 +129,44 @@ export async function quoteWithdrawal(userId: string, amountCents: bigint, addre
   };
 }
 
-/** 39: taka atkay, SMS code pathay. `Idempotency-Key`: ek key = ek withdraw, ek code */
+type Attempt<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/** Error-o ferot (throw na): transaction-er age check, kintu error transaction-er BHITORE throw, jate replay age chole */
+const attempt = <T>(p: Promise<T>): Promise<Attempt<T>> =>
+  p.then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+
+/**
+ * 39: taka atkay, SMS code pathay. `Idempotency-Key`: ek key = ek withdraw, ek code.
+ * Validation read (`price`: frozen, address, wallet, network, fee waiver; code-er limit) transaction-er AGE, parallel:
+ * tx-e shudhu quote claim, wallet hold (`WHERE >=` atomic), withdraw row, ledger (~7 round trip, ~14-r bodole).
+ * Ager-o lock chhara pora hoto, tai taka-r niyom ek-i: hold-er UPDATE-i asol check.
+ */
 export async function requestWithdrawal(req: Request, input: { amountCents: bigint; addressId: string; quoteId: string }) {
   const userId = req.auth!.id;
   let sendCode: string | null = null;
+  const settings = await priceSettings();
+  const [priced, allowed] = await Promise.all([
+    attempt(price(prisma, userId, input.amountCents, input.addressId, settings)),
+    attempt(assertCodeAllowance(prisma, userId)),
+  ]);
   const result = await runIdempotent(req, async (tx) => {
-    await assertNotFrozen(userId, tx);
-    const quote = await tx.withdrawalQuote.findFirst({ where: { id: input.quoteId, userId } });
-    if (!quote || quote.addressId !== input.addressId || quote.amountCents !== input.amountCents) throw quoteExpired();
-    const used = await tx.withdrawalQuote.updateMany({
-      where: { id: quote.id, usedAt: null, expiresAt: { gt: new Date() } },
+    // Quote "use" ar pora EK query-te; mile na gele throw, tai transaction rollback-e quote abar khola thake
+    const [quote] = await tx.withdrawalQuote.updateManyAndReturn({
+      where: { id: input.quoteId, userId, usedAt: null, expiresAt: { gt: new Date() } },
       data: { usedAt: new Date() },
     });
-    if (used.count !== 1) throw quoteExpired();
-    // Quote-er por kichu bodlale (balance, fee, profit, address, pause) notun quote
-    const now = await price(tx, userId, input.amountCents, input.addressId);
+    if (!quote || quote.addressId !== input.addressId || quote.amountCents !== input.amountCents) throw quoteExpired();
+    // Quote-er por kichu bodlale (balance, fee, profit, address, pause) notun quote. Frozen check-o `price`-e
+    if (!priced.ok) throw priced.error;
+    const now = priced.value;
     if (now.feeCents !== quote.feeCents || now.feeWaivedCents !== quote.feeWaivedCents || now.networkFeeCents !== quote.networkFeeCents || now.profitPartCents !== quote.profitPartCents) {
       throw quoteExpired();
     }
+    if (!allowed.ok) throw allowed.error;
 
-    await assertCodeAllowance(tx, userId);
     const id = crypto.randomUUID();
     const { code, codeHash, codeExpiresAt } = newCode(id);
     const held = await adjustWallet(tx, userId, {
@@ -168,7 +201,7 @@ export async function requestWithdrawal(req: Request, input: { amountCents: bigi
     sendCode = code;
     return { status: 201, body: { id, ...(acting() ? { codeChannel: 'admin_authenticator' } : {}) } };
   });
-  if (sendCode && !result.replayed) await textCode(userId, sendCode);
+  if (sendCode && !result.replayed) textCode(userId, sendCode);
   return result;
 }
 
@@ -183,28 +216,72 @@ async function refund(tx: Tx, w: CryptoWithdrawal) {
   await post(tx, { userId: w.userId, reference: w.reference }, [{ type: 'withdrawal_release', from: PENDING, to: AVAILABLE, amountCents: w.amountCents }]);
 }
 
-/** Code kokhono confirm na hole hold chere dey (scheduler ar balance porar age) */
+/**
+ * Onek withdraw-er hold ek shathe ferot: user proti jog kore wallet ekbar (ek UPDATE, `unnest`), ledger EK insert.
+ * Ekadhik user hole wallet lock userId-er krome (deadlock na). Query O(1), row-er sonkha joto-i hok.
+ */
+async function refundMany(tx: Tx, rows: CryptoWithdrawal[]) {
+  if (!rows.length) return;
+  const byUser = new Map<string, { amount: bigint; profit: bigint }>();
+  for (const w of rows) {
+    const sum = byUser.get(w.userId) ?? { amount: 0n, profit: 0n };
+    byUser.set(w.userId, { amount: sum.amount + w.amountCents, profit: sum.profit + w.profitPartCents });
+  }
+  const userIds = [...byUser.keys()].sort();
+  const amounts = userIds.map((u) => String(byUser.get(u)!.amount));
+  const profits = userIds.map((u) => String(byUser.get(u)!.profit));
+  for (const u of userIds) markInvestor(u); // live: oi investor-er screen bodlay
+  if (userIds.length > 1) {
+    await tx.$queryRaw`SELECT "userId" FROM investor_wallets WHERE "userId" = ANY(${userIds}::text[]) ORDER BY "userId" FOR UPDATE`;
+  }
+  const updated = await tx.$executeRaw`UPDATE investor_wallets w
+    SET "availableCents" = w."availableCents" + d.amount, "pendingCents" = w."pendingCents" - d.amount,
+        "unwithdrawnProfitCents" = w."unwithdrawnProfitCents" + d.profit, "updatedAt" = (now() AT TIME ZONE 'utc')
+    FROM unnest(${userIds}::text[], ${amounts}::text[]::bigint[], ${profits}::text[]::bigint[]) AS d("userId", amount, profit)
+    WHERE w."userId" = d."userId" AND w."pendingCents" >= d.amount`;
+  if (updated !== userIds.length) throw new Error(`withdrawal release: pending balance is smaller than the held amount (${userIds.join(', ')})`);
+  await postMany(
+    tx,
+    rows.map((w) => ({
+      about: { userId: w.userId, reference: w.reference },
+      entries: [{ type: 'withdrawal_release' as const, from: PENDING, to: AVAILABLE, amountCents: w.amountCents }],
+    })),
+  );
+}
+
+/**
+ * Code kokhono confirm na hole hold chere dey (scheduler ar balance porar age).
+ * Ek transaction-e: claim EK query (`updateManyAndReturn`), tarpor `refundMany`. Mot ~4 query, K ta row-e K ta tx-er bodole.
+ */
 export async function releaseExpired(where: Prisma.CryptoWithdrawalWhereInput = {}) {
   const due = await prisma.cryptoWithdrawal.findMany({
     where: { ...where, state: 'awaiting_code', codeExpiresAt: { lte: new Date() } },
+    select: { id: true },
     take: 100,
   });
-  for (const w of due) await expire(w);
-  return due.length;
+  return due.length ? expireMany(due.map((w) => w.id)) : 0;
 }
 
-async function expire(w: CryptoWithdrawal) {
-  await prisma.$transaction(async (tx) => {
-    const claimed = await tx.cryptoWithdrawal.updateMany({ where: { id: w.id, state: 'awaiting_code' }, data: { state: 'expired' } });
-    if (claimed.count === 1) await refund(tx, w);
+/** `ids`-er moddhe ekhono code-er opekkhay thaka gulo expired + ferot. Koyta holo ferot */
+function expireMany(ids: string[]): Promise<number> {
+  return prisma.$transaction(async (tx) => {
+    const claimed = await tx.cryptoWithdrawal.updateManyAndReturn({ where: { id: { in: ids }, state: 'awaiting_code' }, data: { state: 'expired' } });
+    await refundMany(tx, claimed);
+    return claimed.length;
   });
 }
+
+const expire = (w: CryptoWithdrawal) => expireMany([w.id]);
 
 /** 40: code thik hole admin-er review-e jay ar history-te ashe */
 export async function confirmWithdrawal(userId: string, id: string, code: string) {
-  await assertNotFrozen(userId);
-  if ((await getEmergency()).pauseWithdrawals) throw withdrawalsPaused();
-  const w = await prisma.cryptoWithdrawal.findFirst({ where: { id, userId } });
+  // Tin-ta read ek shathe (ek round trip); error-er kram ager moto: frozen, pause, tarpor khuje na paoa
+  const [, emergency, w] = await Promise.all([
+    assertNotFrozen(userId),
+    getEmergency(),
+    prisma.cryptoWithdrawal.findFirst({ where: { id, userId } }),
+  ]);
+  if (emergency.pauseWithdrawals) throw withdrawalsPaused();
   if (!w) throw notMine();
   const transaction = () =>
     prisma.walletTransaction.findFirstOrThrow({ where: { withdrawalId: id, type: 'withdrawal' } }).then(toTransaction);
@@ -233,24 +310,26 @@ export async function confirmWithdrawal(userId: string, id: string, code: string
     throw wrongCode(codeAttempts);
   }
 
-  await prisma.$transaction(async (tx) => {
+  const made = await prisma.$transaction(async (tx) => {
     const claimed = await tx.cryptoWithdrawal.updateMany({
       where: { id, state: 'awaiting_code' },
       data: { state: 'awaiting_review', confirmedAt: new Date() },
     });
-    if (claimed.count !== 1) return; // parallel confirm: onno-ta likhche/likheche
+    if (claimed.count !== 1) return null; // parallel confirm: onno-ta likhche/likheche
     const base = { userId, status: 'pending' as const, reference: w.reference, withdrawalId: id, createdAt: new Date() };
     const chain = { asset: w.asset, network: w.network, address: w.address };
-    // Tin-ta row, jog korle investor-er chaowa amount (doc 05). Fee 0 hole oi row nai
-    await tx.walletTransaction.create({
-      data: { ...base, ...chain, type: 'withdrawal', amountCents: -(w.amountCents - w.feeCents - w.networkFeeCents) },
+    // Tin-ta row (ek INSERT-e), jog korle investor-er chaowa amount (doc 05). Fee 0 hole oi row nai.
+    // Row ferot (`createManyAndReturn`): answer-er jonno commit-er por abar porte hoy na
+    const rows = await tx.walletTransaction.createManyAndReturn({
+      data: [
+        { ...base, ...chain, type: 'withdrawal', amountCents: -(w.amountCents - w.feeCents - w.networkFeeCents) },
+        ...(w.feeCents > 0n ? [{ ...base, type: 'withdrawal_fee' as const, amountCents: -w.feeCents }] : []),
+        ...(w.networkFeeCents > 0n ? [{ ...base, ...chain, type: 'network_fee' as const, amountCents: -w.networkFeeCents }] : []),
+      ],
     });
-    if (w.feeCents > 0n) await tx.walletTransaction.create({ data: { ...base, type: 'withdrawal_fee', amountCents: -w.feeCents } });
-    if (w.networkFeeCents > 0n) {
-      await tx.walletTransaction.create({ data: { ...base, ...chain, type: 'network_fee', amountCents: -w.networkFeeCents } });
-    }
+    return rows.find((r) => r.type === 'withdrawal') ?? null;
   });
-  return transaction();
+  return made ? toTransaction(made) : transaction();
 }
 
 /* ---------------------------- admin ar provider ---------------------------- */

@@ -638,7 +638,7 @@ adminTreasuryWalletsRouter.post('/withdrawals/:id/broadcast', async (req, res) =
     await prisma.$transaction(async (tx) => {
       const done = await tx.cryptoWithdrawal.updateMany({
         where: { id, state: 'approved', txHash: null },
-        data: { state: 'sent', txHash: hash, fromAddress, broadcastAt: new Date(), chainNote: null },
+        data: { state: 'sent', txHash: hash, fromAddress, broadcastAt: new Date(), chainNote: null, chainSeenAt: null },
       });
       if (done.count !== 1) throw notApproved();
       await tx.walletTransaction.updateMany({

@@ -108,6 +108,18 @@ export const notify = async (db: Prisma.TransactionClient | typeof prisma, n: Ne
   return db.notification.create({ data: notificationRow(n) });
 };
 
+/**
+ * Onek notification ek query-te, `notify`-er ek-i niyom (act-as bad, chup kora team khobor bad).
+ * Query 2 ta (muted + createMany), joto jon-i hok. O(N).
+ */
+export async function notifyMany(db: Prisma.TransactionClient | typeof prisma, items: NewNotification[]): Promise<number> {
+  const open = items.filter((n) => !actingFor(n.userId));
+  const muted = await teamsMuted(db, [...new Set(open.filter((n) => TEAM_QUIET.has(n.type)).map((n) => n.userId))]);
+  const data = open.filter((n) => !(TEAM_QUIET.has(n.type) && muted.has(n.userId))).map(notificationRow);
+  if (!data.length) return 0;
+  return (await db.notification.createMany({ data })).count;
+}
+
 /** 51-er shape */
 export const toNotification = (n: Notification) => ({
   id: n.id,

@@ -12,8 +12,9 @@
  * Protita transfer `treasury_transfers`-e unique: ek-i jinish dubar kaj kore na, tai dui server ek shathe chalaleo thik.
  */
 import { Prisma, type CryptoWithdrawal, type TreasuryWallet } from '@prisma/client';
-import { prisma } from '../../lib/prisma';
+import { asJob, prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
+import { mapLimit } from '../../lib/concurrency';
 import { audience, withLive } from '../../lib/live';
 import { env } from '../../config/env';
 import { mailAdmins } from '../staff/core';
@@ -30,6 +31,8 @@ const BALANCE_EVERY_MS = 60_000;
 const MISSING_AFTER_MS = 30 * 60_000;
 /** Prothom scan: wallet toiri-r eto age theke */
 const FIRST_SCAN_BACK_MS = 3_600_000;
+/** Ek shathe koyta wallet/withdraw-er RPC (job pool-e 3 connection) */
+const CHAIN_CONCURRENCY = 3;
 
 const lastInScan = new Map<string, number>();
 const lastOutScan = new Map<string, number>();
@@ -162,33 +165,48 @@ async function scan(wallet: TreasuryWallet, direction: 'in' | 'out', ours: Set<s
   if (next !== null) await prisma.treasuryWallet.update({ where: { id: wallet.id }, data: { [field]: next } });
 }
 
-/** "sent" withdraw chain-e fail holo kina (gas shesh hole USDT jay na) */
+/**
+ * "sent" withdraw chain-e ki holo. Safol hole `chainSeenAt` (leavingCents ar RPC kore na, ar eta abar dekhte hoy na);
+ * fail hole (gas shesh hole USDT jay na) 2 minute por abar "approved".
+ */
 async function checkSent() {
   const sent = await prisma.cryptoWithdrawal.findMany({
-    where: { state: 'sent', txHash: { not: null }, broadcastAt: { lt: new Date(Date.now() - 2 * 60_000) } },
+    where: { state: 'sent', txHash: { not: null }, chainSeenAt: null },
+    orderBy: { broadcastAt: 'asc' },
     take: 20,
   });
-  for (const w of sent) {
-    const a = adapterFor(w.network);
-    const result = await a.outcome(w.txHash!).catch(() => undefined);
-    if (result === undefined) continue;
-    if (result && !result.success) {
-      const note = `The last send failed on chain (${result.reason ?? 'failed'}). No USDT left the wallet. Check the ${a.gasSymbol} balance, then send again.`;
-      const back = await withLive('wallet', [audience.staff], () =>
-        prisma.cryptoWithdrawal.updateMany({
-          where: { id: w.id, state: 'sent', txHash: w.txHash },
-          data: { state: 'approved', txHash: null, broadcastAt: null, signingAt: null, signingById: null, providerRef: null, chainNote: note },
-        }),
-        (r) => r.count > 0,
-      );
-      if (back.count) await mailAdmins(`Withdrawal ${w.reference} failed on chain`, `${note}\n\nIt is back in "approved". Open the Wallet page to send it again.`);
-      logger.warn({ withdrawalId: w.id, txHash: w.txHash, reason: result.reason }, 'withdrawal failed on chain: back to approved');
-    } else if (!result && Date.now() - w.broadcastAt!.getTime() > MISSING_AFTER_MS && !w.chainNote) {
-      await prisma.cryptoWithdrawal.update({
-        where: { id: w.id },
-        data: { chainNote: 'Not found on chain 30 minutes after it was sent. Look it up on the explorer before sending again.' },
-      });
-    }
+  await mapLimit(sent, CHAIN_CONCURRENCY, checkOne);
+}
+
+async function checkOne(w: CryptoWithdrawal) {
+  const a = adapterFor(w.network);
+  const result = await a.outcome(w.txHash!).catch((err: unknown) => {
+    logger.warn({ err: err instanceof Error ? err.message : 'failed', withdrawalId: w.id }, 'send outcome read failed: next tick tries again');
+    return undefined;
+  });
+  if (result === undefined) return;
+  const settled = !!w.broadcastAt && Date.now() - w.broadcastAt.getTime() >= 2 * 60_000;
+  if (result?.success) {
+    await prisma.cryptoWithdrawal.updateMany({ where: { id: w.id, state: 'sent', txHash: w.txHash }, data: { chainSeenAt: new Date() } });
+    return;
+  }
+  if (!settled) return;
+  if (result) {
+    const note = `The last send failed on chain (${result.reason ?? 'failed'}). No USDT left the wallet. Check the ${a.gasSymbol} balance, then send again.`;
+    const back = await withLive('wallet', [audience.staff], () =>
+      prisma.cryptoWithdrawal.updateMany({
+        where: { id: w.id, state: 'sent', txHash: w.txHash },
+        data: { state: 'approved', txHash: null, broadcastAt: null, signingAt: null, signingById: null, providerRef: null, chainNote: note, chainSeenAt: null },
+      }),
+      (r) => r.count > 0,
+    );
+    if (back.count) await mailAdmins(`Withdrawal ${w.reference} failed on chain`, `${note}\n\nIt is back in "approved". Open the Wallet page to send it again.`);
+    logger.warn({ withdrawalId: w.id, txHash: w.txHash, reason: result.reason }, 'withdrawal failed on chain: back to approved');
+  } else if (Date.now() - w.broadcastAt!.getTime() > MISSING_AFTER_MS && !w.chainNote) {
+    await prisma.cryptoWithdrawal.update({
+      where: { id: w.id },
+      data: { chainNote: 'Not found on chain 30 minutes after it was sent. Look it up on the explorer before sending again.' },
+    });
   }
 }
 
@@ -206,7 +224,7 @@ async function activateDue() {
 }
 
 async function refreshBalances(wallets: TreasuryWallet[]) {
-  for (const w of wallets) {
+  await mapLimit(wallets, CHAIN_CONCURRENCY, async (w) => {
     try {
       const b = await adapterFor(w.network).balances(w.address);
       await prisma.treasuryWallet.update({
@@ -216,7 +234,7 @@ async function refreshBalances(wallets: TreasuryWallet[]) {
     } catch (err) {
       logger.warn({ err, wallet: w.label }, 'balance read failed');
     }
-  }
+  });
 }
 
 export async function chainTick(now = Date.now()) {
@@ -235,7 +253,9 @@ export async function chainTick(now = Date.now()) {
   );
   const sendingOn = new Set((await prisma.cryptoWithdrawal.findMany({ where: { state: { in: ['approved', 'sent'] } }, select: { network: true }, distinct: ['network'] })).map((r) => r.network));
 
-  for (const w of wallets.filter((x) => x.status !== 'disabled' || (x.disabledAt && now - x.disabledAt.getTime() < 7 * 86_400_000))) {
+  // Wallet gula ek shathe CHAIN_CONCURRENCY ta (RPC-r opekkha-i beshi): tick O(W × RPC) theke O(W / 3 × RPC)
+  const live = wallets.filter((x) => x.status !== 'disabled' || (x.disabledAt && now - x.disabledAt.getTime() < 7 * 86_400_000));
+  await mapLimit(live, CHAIN_CONCURRENCY, async (w) => {
     try {
       if (busy.has(w.id) || now - (lastInScan.get(w.id) ?? 0) >= IDLE_SCAN_MS) {
         await scan(w, 'in', ours);
@@ -248,7 +268,7 @@ export async function chainTick(now = Date.now()) {
     } catch (err) {
       logger.warn({ err, wallet: w.label, network: w.network }, 'chain scan failed: next tick tries again');
     }
-  }
+  });
   await checkSent().catch((err) => logger.warn({ err }, 'sent check failed'));
   if (now - lastBalances >= BALANCE_EVERY_MS) {
     lastBalances = now;
@@ -265,7 +285,7 @@ export function startChainWatcher() {
     if (running) return;
     running = true;
     try {
-      await chainTick();
+      await asJob(() => chainTick());
     } catch (err) {
       logger.error({ err }, 'chain watcher tick failed');
     } finally {

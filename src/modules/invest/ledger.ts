@@ -56,9 +56,16 @@ type About = { userId?: string; investmentId?: string; productId?: string; at?: 
 
 /** 0 poriman-er entry bad, jodi na memo thake */
 export async function post(tx: Prisma.TransactionClient, about: About, entries: Entry[]) {
-  const rows = entries.filter((e) => e.amountCents > 0n || (e.memoCents ?? 0n) > 0n);
-  if (!rows.length) return;
-  await tx.platformLedgerEntry.createMany({
-    data: rows.map(({ from, to, ...e }) => ({ ...about, ...e, fromAccount: from, toAccount: to })),
-  });
+  await postMany(tx, [{ about, entries }]);
+}
+
+/** Onek kaj-er entry (protita-r nijer user/reference) ek query-te. O(E). */
+export async function postMany(tx: Prisma.TransactionClient, items: { about: About; entries: Entry[] }[]) {
+  const data = items.flatMap(({ about, entries }) =>
+    entries
+      .filter((e) => e.amountCents > 0n || (e.memoCents ?? 0n) > 0n)
+      .map(({ from, to, ...e }) => ({ ...about, ...e, fromAccount: from, toAccount: to })),
+  );
+  if (!data.length) return;
+  await tx.platformLedgerEntry.createMany({ data });
 }

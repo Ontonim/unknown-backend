@@ -13,7 +13,7 @@ import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
 import { clockNow } from '../../lib/clock';
 import { getTeamRules, type TeamRules } from '../../lib/settings';
-import { notificationRow, notify, teamsMuted } from '../notifications/service';
+import { notificationRow, notifyMany, teamsMuted } from '../notifications/service';
 import { isRoundProduct } from '../invest/round';
 import { benefitLevel, benefitsFor, inEarlyWindow } from './rules';
 import { checkMilestones } from './recruit';
@@ -69,7 +69,7 @@ export async function refreshBenefits(tx: Tx, teamId: string): Promise<boolean> 
   if (level === team.benefitLevel) return active !== team.activeMembers;
   const n = benefitNotice(team, team.benefitLevel, level, active, r);
   const members = await tx.teamMember.findMany({ where: { teamId }, select: { userId: true } });
-  for (const m of members) await notify(tx, { userId: m.userId, ...n, link: { kind: 'team', id: team.slug } });
+  await notifyMany(tx, members.map((m) => ({ userId: m.userId, ...n, link: { kind: 'team' as const, id: team.slug } })));
   await tx.teamEvent.create({ data: { teamId, type: level > team.benefitLevel ? 'benefit_unlocked' : 'benefit_lost', meta: { level, activeMembers: active } } });
   return true;
 }
@@ -83,7 +83,7 @@ const teamOf = (db: Db, userId: string) =>
 export async function earlyAccessFor(db: Db, userId: string, startsAt: Date, now: Date): Promise<boolean> {
   const m = await teamOf(db, userId);
   if (!m || m.team.status !== 'active') return false;
-  const r = await getTeamRules(db);
+  const r = await getTeamRules(); // cache theke: tx diye porle cache bypass, tx-e +1 query
   return benefitsFor(m.team.activeMembers, r).earlyAccess && inEarlyWindow(startsAt, now, r.earlyAccessHours);
 }
 
@@ -91,7 +91,7 @@ export async function earlyAccessFor(db: Db, userId: string, startsAt: Date, now
 export async function feeWaiverFor(db: Db, userId: string): Promise<boolean> {
   const m = await teamOf(db, userId);
   if (!m || m.team.status !== 'active') return false;
-  return benefitsFor(m.team.activeMembers, await getTeamRules(db)).feeWaiver;
+  return benefitsFor(m.team.activeMembers, await getTeamRules()).feeWaiver;
 }
 
 /** Team page ar /me-r progress bar. Team page-e kono taka-r shongkha nai, tai "active" howar $ niyom /benefits-e */

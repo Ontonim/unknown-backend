@@ -38,6 +38,13 @@ export async function findProduct(db: Tx | typeof prisma, key: string, companyId
   return normalize(product);
 }
 
+/** Onek product ek query-te (id diye): id -> product. Job-e loop-e findProduct-er bodole. */
+export async function findProducts(db: Tx | typeof prisma, ids: string[]): Promise<Map<string, FullProduct>> {
+  if (!ids.length) return new Map();
+  const rows = await db.listedProduct.findMany({ where: { id: { in: [...new Set(ids)] } }, include: productInclude });
+  return new Map(rows.map((p) => [p.id, normalize(p)]));
+}
+
 /** Admin app-er age publish howa (seed) product: `publishedAt` ache mane approved */
 const normalize = <P extends { publishedAt: Date | null; reviewStatus: string }>(p: P): P =>
   p.publishedAt && p.reviewStatus === 'draft' ? { ...p, reviewStatus: 'approved' } : p;
