@@ -59,9 +59,6 @@ async function assertAvailable(email: string, phone: string) {
   if (clash.length) throw phoneTaken();
 }
 
-/** Ek number-er jonno parallel request line-e dhokano (sob server instance jure) */
-const lockPhone = (tx: Tx, phone: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`vs:otp:${phone}`}))`;
-
 /** Ghonta-y 5 SMS: limit shesh hole koto second pore abar para jabe (0 = ekhon-i) */
 async function hourlyWaitSec(db: Tx | typeof prisma, phone: string, now: Date): Promise<number> {
   const sends = await db.vOtpSend.findMany({
@@ -109,31 +106,22 @@ export async function createRegistration(input: NewRegistration) {
   const [, passwordHash] = await Promise.all([assertAvailable(input.email, input.phone), hashPassword(password)]);
   const id = newId('reg');
   const code = generateOtp();
+  const now = new Date();
+  const { codeHash, codeExpiresAt } = codeFields(id, code, now);
 
-  const registration = await prisma.$transaction(async (tx) => {
-    await lockPhone(tx, input.phone);
-    const now = new Date();
-    await recordSend(tx, input.phone, now);
-    // Ek invite-er ager adha-shesh registration batil
-    if (input.invitationId) {
-      await tx.vRegistration.deleteMany({ where: { invitationId: input.invitationId, completedAt: null } });
-    }
-    return tx.vRegistration.create({
-      data: {
-        id,
-        ...data,
-        passwordHash,
-        riskAcceptedAt: acceptedRiskWarning ? now : null,
-        termsAcceptedAt: now,
-        termsVersion: env.TERMS_VERSION,
-        ...codeFields(id, code, now),
-      },
-      select: PHONE_INFO,
-    });
-  });
+  // Lock + SMS limit + send + registration ek DB function-e (migration 0031): 1 RTT
+  const [started] = await prisma.$queryRaw<{ wait: number }[]>`
+    SELECT "vestora_registration_start"(
+      ${id}::text, ${data.accountType}::text, ${data.fullName}::text, ${data.entityName}::text, ${data.country}::text,
+      ${data.email}::text, ${data.phone}::text, ${passwordHash}::text, ${acceptedRiskWarning}::boolean,
+      ${env.TERMS_VERSION}::text, ${data.invitationId ?? null}::text, ${codeHash}::text, ${randomUUID()}::text,
+      ${sqlUtc(now)}, ${sqlUtc(codeExpiresAt)}, ${OTP_MAX_SENDS_PER_HOUR}::int
+    ) AS "wait"`;
+  if (!started) throw new Error('vestora_registration_start returned no row');
+  if (started.wait > 0) throw tooManySends(started.wait);
 
-  await sendCodeSms(registration.phone, code);
-  return { registrationId: registration.id, phone: phoneInfo(registration) };
+  await sendCodeSms(data.phone, code);
+  return { registrationId: id, phone: phoneInfo({ phone: data.phone, codeSentAt: now, codeExpiresAt }) };
 }
 
 async function pendingRegistration(db: Tx | typeof prisma, id: string): Promise<VRegistration> {
