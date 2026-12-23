@@ -349,12 +349,24 @@ let loadingBoard: Promise<Board> | null = null;
  */
 export function rankedBoard(fresh = false): Promise<Board> {
   if (!fresh && board && Date.now() - board.at < BOARD_TTL_MS) return Promise.resolve(board);
-  loadingBoard ??= boardRows(prisma, { all: true })
-    .then((rows) => (board = { at: Date.now(), rows, byId: new Map(rows.map((r) => [r.id, r])) }))
+  if (loadingBoard) return loadingBoard;
+  const load: Promise<Board> = boardRows(prisma, { all: true })
+    .then((rows) => {
+      const loaded = { at: Date.now(), rows, byId: new Map(rows.map((r) => [r.id, r])) };
+      if (loadingBoard === load) board = loaded; // majhkhane forgetBoard hole purono data rakhe na
+      return loaded;
+    })
     .finally(() => {
-      loadingBoard = null;
+      if (loadingBoard === load) loadingBoard = null;
     });
-  return loadingBoard;
+  loadingBoard = load;
+  return load;
+}
+
+/** Team-er naam ba "hide" bodlale: porer request database theke notun kore pore */
+export function forgetBoard(): void {
+  board = null;
+  loadingBoard = null;
 }
 
 export const boardProgress = (r: Pick<BoardRow, 'totalCents' | 'targetCents'>) => (r.targetCents ? percentOf(r.totalCents ?? 0n, r.targetCents) : null);

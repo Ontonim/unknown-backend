@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { TeamRole } from '@prisma/client';
 import {
-  benefitLevel, benefitsFor, canRemove, rewardAmount, rewardRate, splitReward, cycleState, inEarlyWindow, cycleTerms, isReservedSlug, moderatorLimit, moderatorsToDemote, needPercent, percentOf, pickSuccessor, SLUG, teamCredit, tierValue, topChanges, commissionsFor, commissionAmount,
+  benefitLevel, benefitsFor, canRemove, rewardAmount, rewardRate, splitReward, cycleState, stayedInTeam, cycleTerms, isReservedSlug, moderatorLimit, moderatorsToDemote, needPercent, percentOf, pickSuccessor, SLUG, teamCredit, tierValue, topChanges, commissionsFor, commissionAmount,
   visibleMembers, type RankedMember,
 } from './rules';
 
@@ -69,6 +69,8 @@ test('teams: counted contribution is weighted by lock time, full at 720 hours (p
   assert.equal(teamCredit(100_000n, 90 * 24 * H, 720), 100_000n, 'never more than the amount');
   assert.equal(teamCredit(100_000n, 0, 720), 0n);
   assert.equal(teamCredit(0n, 24 * H, 720), 0n);
+  // Ekhonkar default: 14 din (336 ghonta) = puro
+  assert.deepEqual([4, 24, 7 * 24, 14 * 24, 15 * 24].map((h) => teamCredit(100_000n, h * H, 336)), [1_190n, 7_142n, 50_000n, 100_000n, 100_000n]);
 });
 
 test('teams: target is members x $1,000 and the minimum is half of an equal share (plan §6.2)', () => {
@@ -120,29 +122,19 @@ test('teams: new fixed addresses cannot be team usernames', () => {
 
 /* ---------------------------- shubidha (dhap 3) ---------------------------- */
 
-test('teams: 5 active members unlock early access, 10 also waive the withdrawal fee (plan §10)', () => {
-  const r = { earlyAccessMin: 5, feeWaiverMin: 10 };
-  assert.deepEqual([0, 4, 5, 9, 10, 40].map((n) => benefitLevel(n, r)), [0, 0, 1, 1, 2, 2]);
-  assert.deepEqual(benefitsFor(4, r), { earlyAccess: false, feeWaiver: false });
-  assert.deepEqual(benefitsFor(5, r), { earlyAccess: true, feeWaiver: false });
-  assert.deepEqual(benefitsFor(10, r), { earlyAccess: true, feeWaiver: true });
-});
-
-test('teams: early access opens 4 hours before the public and ends when the public can invest', () => {
-  const start = new Date(Date.UTC(2027, 0, 1, 12));
-  const at = (h: number) => new Date(start.getTime() + h * H);
-  assert.equal(inEarlyWindow(start, at(-5), 4), false);
-  assert.equal(inEarlyWindow(start, at(-4), 4), true);
-  assert.equal(inEarlyWindow(start, at(-0.1), 4), true);
-  assert.equal(inEarlyWindow(start, at(0), 4), false);
+test('teams: 10 active members waive the withdrawal fee, fewer get nothing', () => {
+  const r = { feeWaiverMin: 10 };
+  assert.deepEqual([0, 5, 9, 10, 40].map((n) => benefitLevel(n, r)), [0, 0, 0, 2, 2]);
+  assert.deepEqual(benefitsFor(9, r), { feeWaiver: false });
+  assert.deepEqual(benefitsFor(10, r), { feeWaiver: true });
 });
 
 /* ----------------------------- reward (dhap 4) ----------------------------- */
 
-const TIERS: [number, number][] = [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02]];
+const TIERS: [number, number][] = [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02], [51, 0.025], [100, 0.03]];
 
 test('teams: the reward rate grows with the cycle members (plan §8.2)', () => {
-  assert.deepEqual([4, 5, 9, 10, 24, 25, 49, 50, 300].map((n) => rewardRate(n, TIERS)), [0, 0.01, 0.01, 0.0125, 0.0125, 0.015, 0.015, 0.02, 0.02]);
+  assert.deepEqual([4, 5, 9, 10, 24, 25, 49, 50, 51, 99, 100, 300].map((n) => rewardRate(n, TIERS)), [0, 0.01, 0.01, 0.0125, 0.0125, 0.015, 0.015, 0.02, 0.025, 0.025, 0.03, 0.03]);
   assert.equal(rewardAmount(500_000n, 0.01), 5_000n, '5 members: $5,000 target, $50');
   assert.equal(rewardAmount(1_000_000n, 0.0125), 12_500n, '10 members: $125');
   assert.equal(rewardAmount(2_500_000n, 0.015), 37_500n, '25 members: $375');
@@ -171,6 +163,23 @@ test('teams: Team rules tiers can change; unsorted tiers still read in order (dh
   assert.deepEqual(moderatorsToDemote(team, [[1, 1], [5, 2]]), [], '6 members, 2 allowed');
   assert.deepEqual(moderatorsToDemote(team, [[1, 1], [10, 2]]).map((x) => x.userId), ['b'], 'the newest moderator goes first');
   assert.equal(rewardRate(7, [[5, 0.02]]), 0.02);
+});
+
+test('teams: the leader earns only while the member stays in the team they invested from', () => {
+  const inv = { teamId: 'a', investedAt: day(10) };
+  assert.equal(stayedInTeam({ teamId: 'a', joinedAt: day(1) }, inv), true);
+  assert.equal(stayedInTeam({ teamId: 'a', joinedAt: day(10) }, inv), true, 'joined and invested at the same moment');
+  assert.equal(stayedInTeam(null, inv), false, 'left');
+  assert.equal(stayedInTeam({ teamId: 'b', joinedAt: day(11) }, inv), false, 'moved to another team');
+  assert.equal(stayedInTeam({ teamId: 'a', joinedAt: day(12) }, inv), false, 'left and came back');
+  assert.equal(stayedInTeam({ teamId: 'a', joinedAt: day(12) }, { teamId: null, investedAt: day(10) }), false, 'invested before any team');
+});
+
+test('teams: with recruiter commission off the leader gets 5%, also for someone they brought', () => {
+  const off = { investorId: 'i', profitCents: 10_000n, recruiterPercent: 0, leaderPercent: 5, leaderId: 'l' };
+  for (const recruiterId of [null, 'm', 'l']) {
+    assert.deepEqual(commissionsFor({ ...off, recruiterId }).map((c) => [c.kind, c.userId, c.amountCents]), [['leader', 'l', 500n]]);
+  }
 });
 
 test('teams: commission is 5% to whoever brought them and 2% to the leader, of the profit (commission plan)', () => {

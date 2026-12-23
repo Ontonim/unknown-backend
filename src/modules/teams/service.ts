@@ -4,6 +4,7 @@
  */
 import { Prisma, type InvestorTeam, type TeamJoinKind, type TeamRole, type TeamVisibility } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
+import { clockNow } from '../../lib/clock';
 import { audience, publish } from '../../lib/live';
 import { ApiError, forbidden, notFoundError, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
@@ -12,7 +13,7 @@ import { normalizeMobile } from '../auth/schema';
 import { notify, type NotificationType } from '../notifications/service';
 import { canManage, canRemove, moderatorLimit, moderatorsToDemote, pickSuccessor, visibleMembers } from './rules';
 import { getTeamRules } from '../../lib/settings';
-import { closeCycles, memberJoined, memberLeft, rankedBoard } from './cycles';
+import { closeCycles, forgetBoard, memberJoined, memberLeft, rankedBoard } from './cycles';
 import { benefitsOf } from './benefits';
 import { teamFeatures } from './recruit';
 import { noteReferrer, tellReferrals } from './commission';
@@ -95,7 +96,7 @@ export async function refreshTeam(teamId: string, extra: string[] = []) {
 async function addMember(tx: Tx, team: InvestorTeam, userId: string, actorId: string, recruiterId: string | null) {
   await mustBeReady(tx, userId);
   try {
-    await tx.teamMember.create({ data: { userId, teamId: team.id } });
+    await tx.teamMember.create({ data: { userId, teamId: team.id, joinedAt: await clockNow() } }); // investment.createdAt-er ek-i ghori (commission)
   } catch (e) {
     if (isUnique(e)) throw new ApiError(409, 'already_in_team', 'This investor is already in a team.');
     throw e;
@@ -264,7 +265,7 @@ export async function createTeam(userId: string, input: { name: string; slug: st
       await mustBeReady(tx, userId);
       if (await tx.teamMember.findUnique({ where: { userId } })) throw alreadyInTeam();
       const team = await tx.investorTeam.create({ data: input });
-      await tx.teamMember.create({ data: { userId, teamId: team.id, role: 'leader' } });
+      await tx.teamMember.create({ data: { userId, teamId: team.id, role: 'leader', joinedAt: await clockNow() } });
       await cancelOpen(tx, userId);
       await event(tx, team.id, 'created', userId, userId);
       await tellReferrals(tx, team, userId); // notun team khulle-o tar ana manush-ra jane
@@ -286,6 +287,7 @@ export async function updateTeam(slug: string, userId: string, patch: TeamPatch)
       await event(tx, team.id, 'updated', null, userId, { fields: Object.keys(patch) });
       return tx.investorTeam.update({ where: { id: team.id }, data: patch });
     }, TX);
+    forgetBoard();
     await refreshTeam(team.id);
     return await teamView(team.slug, userId);
   } catch (e) {

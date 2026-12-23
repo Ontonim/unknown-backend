@@ -1,5 +1,7 @@
 # ইনভেস্টর টিম (গ্রুপ) ফিচার: প্ল্যান
 
+> **বদলেছে (২০২৬-১২-২৪):** ৪ ঘণ্টা আগে ইনভেস্ট (early access) বাদ, আর পুরো গোনা এখন ১৪ দিন লকে। দেখো `TEAM_LEADER_COMMISSION_PLAN.md`।
+
 > **স্ট্যাটাস:** প্ল্যান, ভার্সন ৪, **চূড়ান্ত** (২০২৬-১২-১১)। সব সিদ্ধান্ত হয়ে গেছে, কোনো প্রশ্ন বাকি নেই।
 > **কোড (২০২৬-১২-১৮):** ধাপ ১ (মূল টিম), ধাপ ২ (সাইকেল, অবদান, Remind, অ্যালার্ট, লিডারবোর্ড), ধাপ ৩ (সক্রিয় মেম্বার, ৪ ঘণ্টা আগে ইনভেস্ট, উইথড্র ফি মাফ) ধাপ ৪ (রিওয়ার্ড, অ্যাডমিনের রিওয়ার্ড কিউ), ধাপ ৫ (মাইলস্টোন, ডিফল্টে বন্ধ; মেম্বার আনার এককালীন রিওয়ার্ডের বদলে এখন সারাজীবনের কমিশন, দেখুন `TEAM_COMMISSION_PLAN.md`), ধাপ ৬ (Team rules, Overview কার্ড) আর ধাপ ৭ (টেস্ট, ডকুমেন্টেশন, ডেমো টিম) হয়েছে। ব্যাকএন্ডে কোনো ধাপ বাকি নেই; অ্যাডমিন ড্যাশবোর্ড আর ইনভেস্টর অ্যাপের স্ক্রিন বানানো বাকি।
 > ধাপ ৫, ৬, ৭: মাইগ্রেশন `0024_team_rules_recruits`, কোড `src/modules/teams/recruit.ts`, চেক `scripts/e2e-teams-rules.ts`। অ্যাডমিন `GET/PUT /api/admin/settings/team-rules` (PUT-এ অথেন্টিকেটর কোড আর কারণ লাগে, বদল নতুন সাইকেল থেকে খাটে); Overview-এর `teams` কার্ড। ইনভেস্টর `GET /api/teams/{slug}/milestones` (আগে `/recruits`), টিমের ছোট খবর বন্ধের সুইচ `GET/PUT /api/teams/notification-settings`। ডকুমেন্টেশন `unkown-client/docs/backend-docs/12-teams.md`, OpenAPI `src/docs/openapi.teams.ts`, ডেমো টিম `npm run seed:teams`।
@@ -516,7 +518,7 @@ model TeamEvent {
   "moderatorTiers": [[1, 1], [26, 2], [50, 3]], "requestExpiryHours": 24, "inviteExpiryHours": 24,
   "activeMinCents": 5000, "activeDays": 30, "earlyAccessMin": 5, "earlyAccessHours": 4, "feeWaiverMin": 10,
   "minMembersForCycle": 5, "perMemberTargetCents": 100000, "minShareRatio": 0.5,
-  "rewardTiers": [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02]],
+  "rewardTiers": [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02], [51, 0.025], [100, 0.03]],
   "countingMode": "lock_weighted", "weightFullHours": 720,
   "recruitEnabled": false, "recruitCents": 0,
   "milestonesEnabled": false, "milestones": { "10": 0, "25": 0, "50": 0 }

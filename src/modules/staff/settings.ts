@@ -112,8 +112,6 @@ const teamRulesBody = z
     remindEveryHours: whole(1, 720),
     activeMinCents: whole(0, 100_000_000),
     activeDays: whole(1, 365),
-    earlyAccessMin: whole(1, 10_000),
-    earlyAccessHours: z.number().min(0).max(168),
     feeWaiverMin: whole(1, 10_000),
     activeRecheckMinutes: whole(1, 1_440),
     rewardTiers: tiersOf(z.number().min(0).max(0.1), 'reward'),
@@ -163,7 +161,7 @@ adminSettingsRouter.put('/team-rules', permit('settings.rules'), stepUp, async (
     await record(tx, req, { action: 'settings.team_rules', entity: 'TeamRules', reason, changes });
     // Active member-er niyom bodlale porer job-ei shob team abar gone (10 minute-er opekkha na)
     // Shubidha ba milestone bodlale shob team porer job-e abar gona (milestone: agei paar kora gulo-o)
-    const BENEFIT = ['activeMinCents', 'activeDays', 'earlyAccessMin', 'feeWaiverMin', 'milestonesEnabled', 'milestones'];
+    const BENEFIT = ['activeMinCents', 'activeDays', 'feeWaiverMin', 'milestonesEnabled', 'milestones'];
     if (changes.some((c) => BENEFIT.includes(c.field))) await tx.investorTeam.updateMany({ where: { status: 'active' }, data: { activeCheckedAt: null } });
   });
   await forgetSettings();

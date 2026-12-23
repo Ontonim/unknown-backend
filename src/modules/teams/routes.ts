@@ -82,7 +82,7 @@ teamsRouter.get('/leaderboard', async (req, res) => {
   res.json(await leaderboard(req.auth!.id, limit));
 });
 
-/** Dhap 3: product page-er "Team early access" ar withdraw-er "Team benefit" */
+/** Dhap 3: withdraw-er "Team benefit" */
 /** Dhap 4: amar team reward-er bhag, opekkhay ar paoa */
 teamsRouter.get('/rewards/mine', async (req, res) => {
   res.json(await myRewards(req.auth!.id));
@@ -97,7 +97,7 @@ teamsRouter.get('/commissions/mine', async (req, res) => {
   res.json(await myCommissions(req.auth!.id, req.query));
 });
 
-/** Team-er chhoto khobor (progress, rank, shubidha, early access) on/off. Dorkari khobor shob shomoy ashe. */
+/** Team-er chhoto khobor (progress, rank, shubidha) on/off. Dorkari khobor shob shomoy ashe. */
 teamsRouter.get('/notification-settings', async (req, res) => {
   const s = await prisma.notificationSettings.findUnique({ where: { userId: req.auth!.id }, select: { teams: true } });
   res.json({ teams: s?.teams ?? true });

@@ -1,5 +1,6 @@
 /**
- * Team commission (TEAM_COMMISSION_PLAN.md): je anlo 5%, leader 2%, member-er protita labh theke, reserve theke.
+ * Team commission (TEAM_LEADER_COMMISSION_PLAN.md): leader member-er labh-er 5%, member ektana team-e thakle; reserve theke.
+ * Je anlo (default-e bondho) chalu korle-o thik ache kina, ta 5% / 2% diye dekha hoy.
  * SHUDHU khali local database:
  *
  *   DATABASE_URL=postgresql://postgres@127.0.0.1:5599/teams_test npx tsx scripts/e2e-teams-commission.ts
@@ -90,21 +91,27 @@ async function main() {
     },
     include: { campaigns: true },
   });
-  /** $1,000 invest, tarpor shathe shathe payout: unit value 1 -> end (1.1 = $100 labh) */
-  async function earn(who: Person, end = 1.1) {
+  /** $1,000 invest */
+  async function openFor(who: Person) {
     const inv = await prisma.$transaction((tx) =>
       openInvestment(tx, {
         userId: who.id, productId: product.id, campaignId: product.campaigns[0]!.id, plan: 'low_risk', lockDays: 30,
         amountCents: 100_000n, autoRenew: false, acceptedRiskAt: new Date(), startUnitValue: 1, now: new Date(),
       }),
     );
-    const row = await prisma.listedInvestment.findUniqueOrThrow({ where: { id: inv.id } });
+    return inv.id;
+  }
+  /** Payout: unit value 1 -> end (1.1 = $100 labh) */
+  async function pay(id: string, end = 1.1) {
+    const row = await prisma.listedInvestment.findUniqueOrThrow({ where: { id } });
     const now = new Date();
     const loaded = await loadProduct(row.productId, now);
     const paid = await prisma.$transaction((tx) => settleInvestment(tx, row.id, { loaded, figures: figuresOf(row, 1, end), periods: [], now }), payoutTransaction);
     assert.ok(paid, 'paid out');
     return row.id;
   }
+  /** Invest, tarpor shathe shathe payout */
+  const earn = async (who: Person, end = 1.1) => pay(await openFor(who), end);
   const commissionsOf = (investmentId: string) =>
     prisma.teamCommission.findMany({ where: { investmentId } }).then((rows) => rows.map((c) => [c.kind, c.userId, Number(c.amountCents), c.status]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
   const topUp = (cents: bigint) => prisma.platformLedgerEntry.create({ data: { type: 'reserve_top_up', fromAccount: 'outside', toAccount: 'reserve_fund', amountCents: cents, reference: `e2e-${tag}-${Math.random()}` } });
@@ -121,7 +128,7 @@ async function main() {
   /* ---------------------------------------------------------------- off */
   console.log('\nOff by default');
   const start = await expect(200, null, 'GET', rulesUrl, admin);
-  assert.deepEqual([start.rules.commissionEnabled, start.rules.recruiterPercent, start.rules.leaderPercent], [false, 5, 2]);
+  assert.deepEqual([start.rules.commissionEnabled, start.rules.recruiterPercent, start.rules.leaderPercent], [false, 0, 5]);
   assert.equal(start.rules.recruitCents, undefined, 'the old one-time recruit reward is gone');
   await expect(201, null, 'POST', '/api/teams', lead.token, { name: `Comm ${tag}`, slug });
   await invite(slug, lead, p0);
@@ -138,7 +145,7 @@ async function main() {
 
   /* ---------------------------------------------------------- who brought */
   console.log('\nWho brought');
-  const saved = await setRules({ commissionEnabled: true });
+  const saved = await setRules({ commissionEnabled: true, recruiterPercent: 5, leaderPercent: 2 });
   assert.deepEqual([saved.rules.commissionEnabled, saved.rules.recruiterPercent, saved.rules.leaderPercent], [true, 5, 2]);
   await invite(slug, lead, mod);
   await expect(200, null, 'PATCH', `/api/teams/${slug}/members/${mod.username}`, lead.token, { role: 'moderator' });
@@ -181,8 +188,8 @@ async function main() {
   console.log('\nCommission on profit');
   const sInv = await earn(s); // $100 labh
   assert.deepEqual(await commissionsOf(sInv), [['leader', lead.id, 200, 'due'], ['recruiter', mod.id, 500, 'due']], 'brought by mod: 5% to mod, 2% to the leader');
-  assert.equal(await recordCommissions(prisma as Json, { id: sInv, userId: s.id, profitCents: 10_000n }), 0, 'once for each payout');
   const sWallet = await prisma.listedInvestment.findUniqueOrThrow({ where: { id: sInv } });
+  assert.equal(await recordCommissions(prisma as Json, { id: sInv, userId: s.id, profitCents: 10_000n, teamId: sWallet.teamId, investedAt: sWallet.createdAt }), 0, 'once for each payout');
   assert.equal(sWallet.profitCents, 10_000n, "the member's own profit is not cut");
   const [leadBefore, modBefore] = [await available(lead), await available(mod)];
   const reserveBefore = await reserveCents();
@@ -272,6 +279,41 @@ async function main() {
   const dash = await expect(200, null, 'GET', '/api/admin/dashboard', admin);
   assert.ok(dash.teams.commissions.paidThisMonthCents >= 4_000);
   log('the referral tab, my commissions, the admin list with same-name flags, and the overview card');
+
+  /* ------------------------------------------------- stays in the team */
+  console.log('\nLeader 5%, only while the member stays');
+  await setRules({ recruiterPercent: 0, leaderPercent: 5 });
+  const [u1, u2, u3, u4, u5] = [await person(), await person(), await person(), await person(), await person()];
+  const other = `lio-${tag}`;
+  const leave = (who: Person) => expect(204, null, 'POST', '/api/teams/leave', who.token);
+  const before = await openFor(u1);
+  for (const u of [u1, u2, u3, u4, u5]) await invite(slug, lead, u);
+  assert.deepEqual(await commissionsOf(await pay(before)), [], 'invested before joining: nobody');
+  assert.deepEqual(await commissionsOf(await earn(u1)), [['leader', lead.id, 500, 'due']], 'stayed: the leader gets 5%, also for someone they brought');
+  assert.deepEqual(await commissionsOf(await earn(u1, 0.9)), [], 'a loss: nobody');
+
+  const left = await openFor(u2);
+  await leave(u2);
+  assert.deepEqual(await commissionsOf(await pay(left)), [], 'left before the payout: nobody');
+
+  const back = await openFor(u3);
+  await leave(u3);
+  await invite(slug, lead, u3);
+  assert.deepEqual(await commissionsOf(await pay(back)), [], 'left and came back: still nobody');
+  assert.deepEqual(await commissionsOf(await earn(u3)), [['leader', lead.id, 500, 'due']], 'a new investment after coming back counts');
+
+  const moved = await openFor(u4);
+  await leave(u4);
+  await invite(other, mod, u4);
+  assert.deepEqual(await commissionsOf(await pay(moved)), [], 'moved: neither leader earns on the old one');
+  assert.deepEqual(await commissionsOf(await earn(u4)), [['leader', mod.id, 500, 'due']], 'a new investment is for the new leader');
+
+  const handed = await openFor(u5);
+  await leave(lead);
+  const next = await prisma.teamMember.findFirstOrThrow({ where: { teamId: team.id, role: 'leader' } });
+  assert.notEqual(next.userId, lead.id);
+  assert.deepEqual(await commissionsOf(await pay(handed)), [['leader', next.userId, 500, 'due']], 'the member stayed, the leader changed: the leader at payout');
+  log('5% of profit to the leader; leaving ends it for that investment for good; a new investment counts for the new team');
 
   /* ------------------------------------------------------------ off again */
   await setRules({ commissionEnabled: false });

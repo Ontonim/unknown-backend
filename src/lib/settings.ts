@@ -61,27 +61,25 @@ export const DEFAULT_TEAM_RULES = {
   minMembersForCycle: 5,
   perMemberTargetCents: 100_000, // $1,000
   minShareRatio: 0.5, // shoman bhager 50%
-  weightFullHours: 720, // 30 din lock = puro obodan
+  weightFullHours: 336, // 14 din lock = puro obodan
   progressAlertPercent: 80,
   remindEveryHours: 24,
   // Shubidha (§10): "active member" = KYC, account chalu, gato activeDays-e activeMinCents invest
   activeMinCents: 5_000, // $50
   activeDays: 30,
-  earlyAccessMin: 5,
-  earlyAccessHours: 4,
   feeWaiverMin: 10,
   activeRecheckMinutes: 10, // 30 diner janala shore, tai job abar gone
-  // Dhap 4 (§8.2): [cycle member, target-er bhag]. 5-9 jon 1%, 10-24 1.25%, 25-49 1.5%, 50+ 2%
-  rewardTiers: [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02]] as [number, number][],
+  // Dhap 4 (§8.2): [cycle member, target-er bhag]. 5-9 jon 1%, 10-24 1.25%, 25-49 1.5%, 50 2%, 51-99 2.5%, 100+ 3%
+  rewardTiers: [[5, 0.01], [10, 0.0125], [25, 0.015], [50, 0.02], [51, 0.025], [100, 0.03]] as [number, number][],
   // Dhap 1 (§4): [member, moderator]. 25 porjonto 1, 26+ 2, 50+ 3
   moderatorTiers: [[1, 1], [26, 2], [50, 3]] as [number, number][],
   inviteExpiryHours: 24,
   requestExpiryHours: 24,
-  // TEAM_COMMISSION_PLAN.md: default-e BONDHO. Chalu korle shudhu tarpor asha manush-er "je anlo" lekha hoy.
-  // Member-er protita labh (fee-r age) theke, reserve fund theke: je anlo recruiterPercent, leader leaderPercent
+  // TEAM_LEADER_COMMISSION_PLAN.md: default-e BONDHO. Member-er labh-er (fee-r age) %, reserve fund theke.
+  // Leader: member invest theke payout porjonto ektana team-e thakle. Je anlo: 0 = bondho
   commissionEnabled: false,
-  recruiterPercent: 5,
-  leaderPercent: 2,
+  recruiterPercent: 0,
+  leaderPercent: 5,
   milestonesEnabled: false,
   milestones: { '10': 0, '25': 0, '50': 0 } as Record<string, number>, // prothombar X active member: leader-er bonus (cent)
 };

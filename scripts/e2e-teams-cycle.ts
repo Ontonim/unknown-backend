@@ -132,14 +132,14 @@ async function main() {
   const outside = await invest(outsider, 100_000, 30);
   assert.equal(outside.teamId, null, 'not in a team: no stamp');
   const short = await invest(lead, 100_000, 1);
-  assert.equal(short.teamCreditCents, 3_333n, '24 hours of $1,000 counts as $33.33');
+  assert.equal(short.teamCreditCents, 7_142n, '24 hours of $1,000 counts as $71.42');
   await runTeamTick();
   assert.equal((await open())!.totalCents, 0n, 'not counted inside the cancel window');
   await count(short.id);
-  assert.equal((await open())!.totalCents, 3_333n);
+  assert.equal((await open())!.totalCents, 7_142n);
   await count(short.id);
-  assert.equal((await open())!.totalCents, 3_333n, 'counted once only');
-  const preview = await expect(200, null, 'GET', '/api/teams/credit-preview?amountCents=100000&lockHours=360', a.token);
+  assert.equal((await open())!.totalCents, 7_142n, 'counted once only');
+  const preview = await expect(200, null, 'GET', '/api/teams/credit-preview?amountCents=100000&lockHours=168', a.token);
   assert.equal(preview.creditCents, 50_000);
   assert.equal(preview.weightPercent, 50);
   assert.equal(preview.inTeam, true);
@@ -157,7 +157,7 @@ async function main() {
   await count(more.id);
   let cycle = (await open())!;
   assert.equal(cycle.id, c1.id);
-  assert.equal(cycle.totalCents, 553_333n);
+  assert.equal(cycle.totalCents, 557_142n);
   assert.equal((await notices(c, 'team_progress')).length, 1, '80% alert only once');
   assert.equal((await notices(d, 'team_behind_alert')).length, 1, 'the member behind is told');
   assert.equal((await notices(lead, 'team_behind_alert')).length, 1, 'the leader is told');
@@ -198,7 +198,7 @@ async function main() {
   assert.equal(eSeat.required, false, 'joined mid-cycle: no minimum');
   await prisma.$transaction((tx) => cancelInvestment(tx, bFirst.id, { adminId: 'e2e' }, new Date()));
   cycle = (await open())!;
-  assert.equal(cycle.totalCents, 503_333n, 'an admin cancel takes the credit back');
+  assert.equal(cycle.totalCents, 507_142n, 'an admin cancel takes the credit back');
   assert.equal((await cycleOf(lead)).cycle.behindCount, 2);
   const bAgain = await invest(b, 50_000, 30);
   await count(bAgain.id);
@@ -262,7 +262,7 @@ async function main() {
   assert.equal(detail.cycle.targetCents, 500_000);
   const cycles = await expect(200, null, 'GET', `/api/admin/teams/${team.id}/cycles`, admin);
   assert.deepEqual(cycles.data.map((x: Json) => x.status), ['open', 'completed']);
-  assert.equal(cycles.data[1].totalCents, 553_333);
+  assert.equal(cycles.data[1].totalCents, 557_142);
   log('admin sees the cycles with dollar amounts');
 
   console.log('\nClose');

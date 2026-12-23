@@ -1,7 +1,8 @@
 /**
- * Team commission (TEAM_COMMISSION_PLAN.md). Member-er protita labh (fee kata-r age) theke, shara jibon:
- *   - je anlo (User.referredById): recruiterPercent (default 5%), je team-ei thakuk
- *   - payout-er shomoy member-er team-er leader: leaderPercent (default 2%), team-er shob member-er labh theke
+ * Team commission (TEAM_LEADER_COMMISSION_PLAN.md). Member-er protita labh (fee kata-r age) theke:
+ *   - leader: leaderPercent (default 5%), jodi member je team theke invest korechhe payout porjonto ektana shekhane thake.
+ *     Majhe chharle oi investment-e keu pay na, fire ashleo na
+ *   - je anlo (User.referredById): recruiterPercent, default 0 (bondho). Admin chalu korle shara jibon, je team-ei thakuk
  * Taka reserve fund theke; member-er labh theke kichu kata hoy na. Leader nijei je anlo hole ekta-i (boro %).
  *
  * Payout-er transaction-e shudhu "due" row bose (onno wallet lock kore na, payout kokhono atke na).
@@ -24,7 +25,7 @@ import { offsetOf, page, permit, reasonField, record, stepUp, tableQuery } from 
 import { parse, validationError } from '../vestora/core/errors';
 import { iso } from '../vestora/core/format';
 import { reserveCents } from './rewards';
-import { commissionsFor } from './rules';
+import { commissionsFor, stayedInTeam } from './rules';
 
 type Tx = Prisma.TransactionClient;
 type Db = Tx | typeof prisma;
@@ -44,7 +45,8 @@ const earnerFields = { id: true, role: true, status: true, accountStatus: true }
 const earns = (u: { role: string; status: string; accountStatus: string } | null | undefined): boolean =>
   !!u && u.role === canEarn.role && u.status === canEarn.status && u.accountStatus === canEarn.accountStatus;
 
-type Paid = { id: string; userId: string; profitCents: bigint };
+/** `teamId`, `investedAt`: invest-er shomoyer team ar shomoy (ListedInvestment.teamId, createdAt) */
+type Paid = { id: string; userId: string; profitCents: bigint; teamId: string | null; investedAt: Date };
 
 /**
  * invest/payout.ts-er settleInvestment theke, ek-i transaction-e, labh > 0 hole.
@@ -70,7 +72,7 @@ export async function recordCommissionsMany(tx: Tx, invs: Paid[], rules?: TeamRu
       id: true,
       referredById: true,
       referredBy: { select: earnerFields },
-      teamMember: { select: { teamId: true, team: { select: { status: true, members: { where: { role: 'leader' }, take: 1, select: { user: { select: earnerFields } } } } } } },
+      teamMember: { select: { teamId: true, joinedAt: true, team: { select: { status: true, members: { where: { role: 'leader' }, take: 1, select: { user: { select: earnerFields } } } } } } },
     },
   });
   const byId = new Map(investors.map((u) => [u.id, u]));
@@ -78,8 +80,9 @@ export async function recordCommissionsMany(tx: Tx, invs: Paid[], rules?: TeamRu
   for (const inv of withProfit) {
     const investor = byId.get(inv.userId);
     if (!investor) continue;
-    const teamId = investor.teamMember?.team.status === 'active' ? investor.teamMember.teamId : null;
-    const leaderUser = teamId ? investor.teamMember?.team.members[0]?.user ?? null : null;
+    const member = investor.teamMember;
+    const teamId = member?.team.status === 'active' && stayedInTeam(member, inv) ? member.teamId : null;
+    const leaderUser = teamId ? member?.team.members[0]?.user ?? null : null;
     const shares = commissionsFor({
       investorId: inv.userId,
       profitCents: inv.profitCents,
@@ -220,7 +223,7 @@ async function notifyDaily(now: Date) {
     }
     await notifyMany(tx, [...byUser].map(([userId, s]) => ({
       userId, type: 'team_commission', title: `You earned ${dollars(s.total)} in team commission`,
-      body: `From ${s.count} ${s.count === 1 ? 'profit' : 'profits'} by people you brought or lead. It is in your wallet.`,
+      body: `From ${s.count} member ${s.count === 1 ? 'profit' : 'profits'}. It is in your wallet.`,
       link: { kind: 'none' },
     })));
     return byUser.size;

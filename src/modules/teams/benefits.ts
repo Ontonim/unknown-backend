@@ -2,7 +2,6 @@
  * Team-er shubidha (TEAM_FEATURE_PLAN.md, dhap 3: §10).
  *
  *  "Active member" = KYC approved, account chalu, ar gato activeDays-e kompokkhe activeMinCents invest (cancel bad).
- *  5+ active: notun round schedule hole shathe shathe `team_early_access`, ar public-er 4 ghonta age invest.
  *  10+ active: withdraw-er profit ongsher fee maaf (network fee na).
  *
  * Shongkha team row-e thake (`activeMembers`, `benefitLevel`): member bodol-e shei transaction-e,
@@ -11,11 +10,9 @@
 import type { InvestorTeam, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { logger } from '../../lib/logger';
-import { clockNow } from '../../lib/clock';
 import { getTeamRules, type TeamRules } from '../../lib/settings';
-import { notificationRow, notifyMany, teamsMuted } from '../notifications/service';
-import { isRoundProduct } from '../invest/round';
-import { benefitLevel, benefitsFor, inEarlyWindow } from './rules';
+import { notifyMany } from '../notifications/service';
+import { benefitLevel, benefitsFor } from './rules';
 import { checkMilestones } from './recruit';
 
 type Tx = Prisma.TransactionClient;
@@ -41,16 +38,11 @@ export async function countActive(db: Db, teamId: string, now: Date, r: TeamRule
   return Number(row?.n ?? 0);
 }
 
-function benefitNotice(team: InvestorTeam, from: number, to: number, active: number, r: TeamRules) {
+function benefitNotice(team: InvestorTeam, unlocked: boolean, active: number, r: TeamRules) {
   const people = `Your team has ${active} active member${active === 1 ? '' : 's'}.`;
-  if (to > from) {
-    return to === 2
-      ? { type: 'team_benefit_unlocked' as const, title: `${team.name}: withdrawal fees waived`, body: `${people} Fees on withdrawn profit are waived${from === 0 ? `, and you can invest ${r.earlyAccessHours} hours early` : ''}.` }
-      : { type: 'team_benefit_unlocked' as const, title: `${team.name}: early access unlocked`, body: `${people} You can invest in new rounds ${r.earlyAccessHours} hours before everyone else.` };
-  }
-  return to === 1
-    ? { type: 'team_benefit_lost' as const, title: `${team.name}: fee waiver paused`, body: `${people} Withdrawal fees come back until you have ${r.feeWaiverMin} again.` }
-    : { type: 'team_benefit_lost' as const, title: `${team.name}: team benefits paused`, body: `${people} Early access comes back at ${r.earlyAccessMin}.` };
+  return unlocked
+    ? { type: 'team_benefit_unlocked' as const, title: `${team.name}: withdrawal fees waived`, body: `${people} Fees on withdrawn profit are waived.` }
+    : { type: 'team_benefit_lost' as const, title: `${team.name}: fee waiver paused`, body: `${people} Withdrawal fees come back until you have ${r.feeWaiverMin} again.` };
 }
 
 /**
@@ -66,11 +58,13 @@ export async function refreshBenefits(tx: Tx, teamId: string): Promise<boolean> 
   const level = benefitLevel(active, r);
   await tx.investorTeam.update({ where: { id: teamId }, data: { activeMembers: active, benefitLevel: level, activeCheckedAt: now } });
   await checkMilestones(tx, team, active, r); // dhap 5: prothombar 10 / 25 / 50 active
-  if (level === team.benefitLevel) return active !== team.activeMembers;
-  const n = benefitNotice(team, team.benefitLevel, level, active, r);
+  // Purono level 1 (bad deya early access) = kichu na: 1 theke 0 hole khobor nai
+  const unlocked = level === 2;
+  if (unlocked === (team.benefitLevel === 2)) return active !== team.activeMembers;
+  const n = benefitNotice(team, unlocked, active, r);
   const members = await tx.teamMember.findMany({ where: { teamId }, select: { userId: true } });
   await notifyMany(tx, members.map((m) => ({ userId: m.userId, ...n, link: { kind: 'team' as const, id: team.slug } })));
-  await tx.teamEvent.create({ data: { teamId, type: level > team.benefitLevel ? 'benefit_unlocked' : 'benefit_lost', meta: { level, activeMembers: active } } });
+  await tx.teamEvent.create({ data: { teamId, type: unlocked ? 'benefit_unlocked' : 'benefit_lost', meta: { level, activeMembers: active } } });
   return true;
 }
 
@@ -78,14 +72,6 @@ export async function refreshBenefits(tx: Tx, teamId: string): Promise<boolean> 
 
 const teamOf = (db: Db, userId: string) =>
   db.teamMember.findUnique({ where: { userId }, select: { team: { select: { status: true, activeMembers: true } } } });
-
-/** Invest: public khola-r age, early access team-er member hole ar janala khola thakle */
-export async function earlyAccessFor(db: Db, userId: string, startsAt: Date, now: Date): Promise<boolean> {
-  const m = await teamOf(db, userId);
-  if (!m || m.team.status !== 'active') return false;
-  const r = await getTeamRules(); // cache theke: tx diye porle cache bypass, tx-e +1 query
-  return benefitsFor(m.team.activeMembers, r).earlyAccess && inEarlyWindow(startsAt, now, r.earlyAccessHours);
-}
 
 /** Withdraw: profit ongsher fee maaf kina */
 export async function feeWaiverFor(db: Db, userId: string): Promise<boolean> {
@@ -100,20 +86,18 @@ export async function benefitsOf(team: Pick<InvestorTeam, 'activeMembers' | 'act
   return {
     activeMembers: team.activeMembers,
     ...benefitsFor(team.activeMembers, r),
-    earlyAccessMin: r.earlyAccessMin,
-    earlyAccessHours: r.earlyAccessHours,
     feeWaiverMin: r.feeWaiverMin,
     checkedAt: team.activeCheckedAt?.toISOString() ?? null,
   };
 }
 
-/** GET /api/teams/benefits: product page-er "Team early access" ar withdraw-er "Team benefit" */
+/** GET /api/teams/benefits: withdraw-er "Team benefit" */
 export async function myBenefits(userId: string) {
   const m = await prisma.teamMember.findUnique({ where: { userId }, include: { team: true } });
   const r = await getTeamRules();
-  const rule = { activeMinCents: r.activeMinCents, activeDays: r.activeDays };
+  const rule = { activeMinCents: r.activeMinCents, activeDays: r.activeDays, weightFullHours: r.weightFullHours };
   if (!m || m.team.status !== 'active') {
-    return { inTeam: false, activeMembers: 0, earlyAccess: false, feeWaiver: false, earlyAccessMin: r.earlyAccessMin, earlyAccessHours: r.earlyAccessHours, feeWaiverMin: r.feeWaiverMin, ...rule, checkedAt: null };
+    return { inTeam: false, activeMembers: 0, feeWaiver: false, feeWaiverMin: r.feeWaiverMin, ...rule, checkedAt: null };
   }
   return { inTeam: true, ...(await benefitsOf(m.team, r)), ...rule };
 }
@@ -122,11 +106,10 @@ export async function myBenefits(userId: string) {
 
 const lockTeamRow = (tx: Tx, teamId: string) => tx.$queryRaw`SELECT "id" FROM "investor_teams" WHERE "id" = ${teamId} FOR UPDATE`;
 const SWEEP = 200;
-const BATCH = 500;
 
 /**
  * Scheduler-er protibar: `touched` team (ei tick-e invest gona hoyeche) ar jader shesh gona purono.
- * Tarpor early access notification. Ferot dey jader shongkha bodleche.
+ * Ferot dey jader shongkha bodleche.
  */
 export async function runBenefitTick(touched: Iterable<string> = []): Promise<string[]> {
   const r = await getTeamRules();
@@ -148,37 +131,5 @@ export async function runBenefitTick(touched: Iterable<string> = []): Promise<st
       logger.error({ err, teamId: id }, 'team benefit check failed');
     }
   }
-  await sendEarlyAccess(r).catch((err) => logger.error({ err }, 'team early access notice failed'));
   return changed;
-}
-
-/** Schedule kora round (ekhono public na): early access team-er protyeke ekbar (`dedupeKey`) */
-export async function sendEarlyAccess(r: TeamRules): Promise<number> {
-  const now = await clockNow();
-  const campaigns = await prisma.campaign.findMany({
-    where: { status: 'scheduled', startsAt: { gt: now }, endsAt: { gt: now }, product: { publishedAt: { lte: new Date() } } },
-    include: { product: { select: { slug: true, name: true, fundingModel: true } } },
-  });
-  const rounds = campaigns.filter((c) => isRoundProduct(c.product));
-  if (!rounds.length) return 0;
-  const all = await prisma.teamMember.findMany({ where: { team: { status: 'active', activeMembers: { gte: r.earlyAccessMin } } }, select: { userId: true } });
-  const muted = await teamsMuted(prisma, all.map((m) => m.userId));
-  const members = all.filter((m) => !muted.has(m.userId));
-  if (!members.length) return 0;
-  let sent = 0;
-  for (const c of rounds) {
-    const open = inEarlyWindow(c.startsAt, now, r.earlyAccessHours);
-    const message = {
-      type: 'team_early_access' as const,
-      title: `Early access: ${c.product.name.slice(0, 40)}`,
-      body: open ? 'Your team can invest now, before it opens to everyone.' : `Your team can invest ${r.earlyAccessHours} hours before it opens to everyone.`,
-      link: { kind: 'product' as const, id: c.product.slug },
-    };
-    const dedupeKey = `team_early_access:${c.id}`;
-    for (let i = 0; i < members.length; i += BATCH) {
-      const data = members.slice(i, i + BATCH).map((m) => ({ ...notificationRow({ ...message, userId: m.userId }), dedupeKey }));
-      sent += (await prisma.notification.createMany({ data, skipDuplicates: true })).count;
-    }
-  }
-  return sent;
 }

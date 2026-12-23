@@ -23,7 +23,6 @@ import { RUNNING, type ProductView } from './dto';
 import { AVAILABLE, poolAccount, post } from './ledger';
 import { isRoundInvestment, isRoundProduct, ROUND_CANCEL_MINUTES, roundTermsAt } from './round';
 import { stampFor, uncountInvestment } from '../teams/cycles';
-import { earlyAccessFor } from '../teams/benefits';
 
 export const LOCK_DAYS: Record<Plan, number[]> = { high_risk: [1], low_risk: [7, 15] };
 /** Plan onujayi wallet-er kon ongshe taka thake */
@@ -124,9 +123,6 @@ export type NewInvestment = {
 /** Investment ar tar bodlano campaign (pool, investor songkha): caller-ke campaign abar porte hoy na */
 export type Opened = ListedInvestment & { campaign: Campaign };
 
-/** Notun invest-er campaign shorto, pool-e jog korar UPDATE-er WHERE-e check hoy. `earlyAccess`: team-er age-khola janala */
-export type CampaignGuard = { earlyAccess: boolean };
-
 const notEnoughSpace = (space: number) =>
   new AppError(409, 'not_enough_space', `Only ${usd(BigInt(space))} of space is left.`, { spaceLeftCents: space });
 
@@ -138,17 +134,17 @@ async function whyNotOpen(tx: Tx, campaignId: string, now: Date) {
 
 /**
  * Pool-e taka jog, tarpor investor songkha. Ekhanei campaign row lock hoy (COMMIT porjonto).
- * `guard` dile UPDATE-er WHERE status/somoy check kore, ar cap chharale throw (rollback): lock age nite hoy na.
+ * `guard` true (notun invest) hole UPDATE-er WHERE status/somoy check kore, ar cap chharale throw (rollback): lock age nite hoy na.
  * Investor songkha alada query: pool UPDATE lock pawar POR shuru, tai age commit howa ek-i user-er invest/cancel dekhe.
  * `none` filter `(productId, userId)` index-e: O(log n + oi user-er oi product-e investment).
  */
-async function addToPool(tx: Tx, n: NewInvestment, investmentId: string, guard?: CampaignGuard): Promise<Campaign> {
+async function addToPool(tx: Tx, n: NewInvestment, investmentId: string, guard = false): Promise<Campaign> {
   const where: Prisma.CampaignWhereInput = guard
     ? {
         id: n.campaignId,
         status: { notIn: ['paused', 'closed', 'completed'] },
         endsAt: { gt: n.now },
-        ...(guard.earlyAccess ? {} : { OR: [{ status: { not: 'scheduled' } }, { startsAt: { lte: n.now } }] }),
+        OR: [{ status: { not: 'scheduled' } }, { startsAt: { lte: n.now } }],
       }
     : { id: n.campaignId };
   const [added] = await tx.campaign.updateManyAndReturn({ where, data: { poolCents: { increment: n.amountCents } } });
@@ -170,10 +166,10 @@ async function addToPool(tx: Tx, n: NewInvestment, investmentId: string, guard?:
 /**
  * Available theke taka niye product-er pool-e. Notun invest (44) ar auto-renew duto-i ei function.
  * Order: notun row (investment, event, history, ledger: kono lock nai) -> campaign pool (lock) -> wallet.
- * `guard` dile (notun invest) pool UPDATE-ei status ar cap check; na dile (auto-renew) caller age check kore.
+ * `guard` true (notun invest) hole pool UPDATE-ei status ar cap check; na dile (auto-renew) caller age check kore.
  * `settings` (transaction-er age pora) dile fee/rule/team rule tx-e pora hoy na; na dile (payout-er auto-renew) tx theke.
  */
-export async function openInvestment(tx: Tx, n: NewInvestment, settings?: InvestSettings, guard?: CampaignGuard): Promise<Opened> {
+export async function openInvestment(tx: Tx, n: NewInvestment, settings?: InvestSettings, guard = false): Promise<Opened> {
   const { now, round, productName, ...data } = n;
   const transactionFeePercent = settings ? settings.transactionFeePercent : (await feesAt(now, tx)).transactionFeePercent;
   const cancelWindowMinutes = settings ? settings.cancelWindowMinutes : (await getRules(tx)).cancelWindowMinutes;
@@ -258,12 +254,7 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
   const campaign = product?.campaigns[0];
   if (!product || !campaign || !view) throw productNotFound();
   const times = timesOf(campaign);
-  let status = effectiveStatus(times, now.getTime());
-  // Team early access (dhap 3): 5+ active member-er team public khola-r 4 ghonta age theke
-  const earlyAccess = status === 'scheduled' && (await earlyAccessFor(tx, userId, campaign.startsAt, now));
-  if (earlyAccess) {
-    status = campaign.poolCents >= campaign.targetCapCents ? 'fully_funded' : 'live';
-  }
+  const status = effectiveStatus(times, now.getTime());
   if (status === 'paused') throw campaignPaused();
   const round = isRoundProduct(product);
   // Classic bad (0016): shudhu funding round-e invest
@@ -299,7 +290,7 @@ export async function invest(tx: Tx, userId: string, input: InvestRequest, view:
       ...(terms ? { round: { maturesAt: terms.maturesAt, returnPercent: terms.returnPercent, slotHours: terms.slotHours, resultReason: terms.resultReason } } : {}),
     },
     pre?.settings,
-    { earlyAccess },
+    true,
   );
 }
 

@@ -17,7 +17,7 @@ import { iso } from '../vestora/core/format';
 import { deleteFile } from '../vestora/core/storage';
 import { descriptionField, nameField, slugField, who } from './routes';
 import { moderatorLimit, needPercent, percentOf } from './rules';
-import { boardRows, openCycleOf } from './cycles';
+import { boardRows, forgetBoard, openCycleOf } from './cycles';
 import { benefitsOf } from './benefits';
 import { adminTeamRewardsRouter, teamRewardsAdmin } from './rewards';
 import { adminTeamCommissionsRouter } from './commission';
@@ -146,16 +146,15 @@ adminTeamsRouter.get('/summary', read, async (_req, res) => {
   const month = new Date();
   month.setUTCDate(1);
   month.setUTCHours(0, 0, 0, 0);
-  const [waived, early, fee] = await Promise.all([
+  const [waived, fee] = await Promise.all([
     prisma.cryptoWithdrawal.aggregate({ where: { state: 'completed', feeWaivedCents: { gt: 0n }, requestedAt: { gte: month } }, _sum: { feeWaivedCents: true } }),
-    prisma.investorTeam.count({ where: { status: 'active', benefitLevel: { gte: 1 } } }),
     prisma.investorTeam.count({ where: { status: 'active', benefitLevel: { gte: 2 } } }),
   ]);
   const cycleCount = (s: 'open' | 'completed') => cycles.find((c) => c.status === s)?._count ?? 0;
   res.json({
     activeTeams: active, members, waitingRequests: waiting, currency: CURRENCY, investedNowCents: centsToNumber(sum._sum.amountCents ?? 0n),
     runningCycles: cycleCount('open'), cyclesCompleted: cycleCount('completed'),
-    earlyAccessTeams: early, feeWaiverTeams: fee, feesWaivedThisMonthCents: centsToNumber(waived._sum.feeWaivedCents ?? 0n),
+    feeWaiverTeams: fee, feesWaivedThisMonthCents: centsToNumber(waived._sum.feeWaivedCents ?? 0n),
   });
 });
 
@@ -340,6 +339,7 @@ adminTeamsRouter.patch('/:id', edit, async (req, res) => {
     if (isUnique(e)) throw slugTaken();
     throw e;
   }
+  forgetBoard();
   await refreshTeam(id);
   res.json(await teamAdmin(id));
 });

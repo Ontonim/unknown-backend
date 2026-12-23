@@ -42,14 +42,14 @@ const investor: Row[] = [
   ['get', '/api/teams/leaderboard', 'Live leaderboard (cycle puron, tarpor %). Hidden team "Hidden team"', '', { params: [['limit', 'query', '50']] }],
   ['get', '/api/teams/credit-preview', 'Invest screen: ei invest team-e koto gona hobe', '422', { params: [['amountCents', 'query', '100000'], ['lockHours', 'query', '720']] }],
   // Dhap 3
-  ['get', '/api/teams/benefits', 'Amar team shubidha: earlyAccess (5+ active), feeWaiver (10+ active), active howar niyom', ''],
-  ['get', '/api/teams/notification-settings', 'Team-er chhoto khobor (progress, rank, shubidha, early access) on/off', ''],
+  ['get', '/api/teams/benefits', 'Amar team shubidha: feeWaiver (10+ active), active howar niyom', ''],
+  ['get', '/api/teams/notification-settings', 'Team-er chhoto khobor (progress, rank, shubidha) on/off', ''],
   ['put', '/api/teams/notification-settings', 'Team-er chhoto khobor switch. Invite, role, reward-er khobor shob shomoy ashe', '422', { body: { teams: false } }],
   // Dhap 4, 5
   ['get', '/api/teams/rewards/mine', 'Amar reward-er bhag: pendingCents, paidCents, protita (kind cycle / milestone)', ''],
   ['get', '/api/teams/{slug}/milestones', 'Leader / moderator: milestone tab. Bondho thakle { enabled: false }; amount shudhu leader dekhe', '403', { params: [slug] }],
   ['get', '/api/teams/referrals', 'Amar referral link ar ke ke amar maddhome elo, koto commission pelam. Bondho thakle code ar link null', ''],
-  ['get', '/api/teams/commissions/mine', 'Amar protita commission (recruiter 5% / leader 2%), paid ba pending', ''],
+  ['get', '/api/teams/commissions/mine', 'Amar protita commission (leader: member-er labh-er 5%, member team-e thakle; recruiter default-e bondho), paid ba pending', ''],
 ];
 
 const admin: Row[] = [

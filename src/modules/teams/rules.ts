@@ -128,24 +128,12 @@ export function topChanges(before: string[], after: string[]) {
 
 /* ---------------------------- shubidha (dhap 3) ---------------------------- */
 
-type BenefitRules = { earlyAccessMin: number; feeWaiverMin: number };
+type BenefitRules = { feeWaiverMin: number };
 
-/** 0: kichu na, 1: 4 ghonta age invest (5+ active), 2: tar shathe withdraw fee maaf (10+ active) */
-export function benefitLevel(active: number, r: BenefitRules): 0 | 1 | 2 {
-  if (active >= r.feeWaiverMin) return 2;
-  return active >= r.earlyAccessMin ? 1 : 0;
-}
+/** 0: kichu na, 2: withdraw fee maaf (10+ active). 1 chhilo early access: bad (2026-12), ar lekha hoy na */
+export const benefitLevel = (active: number, r: BenefitRules): 0 | 2 => (active >= r.feeWaiverMin ? 2 : 0);
 
-export function benefitsFor(active: number, r: BenefitRules) {
-  const level = benefitLevel(active, r);
-  return { earlyAccess: level >= 1, feeWaiver: level >= 2 };
-}
-
-/** Public khola-r `hours` ghonta age theke shuru porjonto: shudhu early access team */
-export function inEarlyWindow(startsAt: Date, now: Date, hours: number): boolean {
-  const t = now.getTime();
-  return t < startsAt.getTime() && t >= startsAt.getTime() - hours * HOUR_MS;
-}
+export const benefitsFor = (active: number, r: BenefitRules) => ({ feeWaiver: active >= r.feeWaiverMin });
 
 /* ---------------------------- reward (dhap 4) ---------------------------- */
 
@@ -187,12 +175,20 @@ export function splitReward(totalCents: bigint, seats: RewardSeat[]): RewardSpli
 
 /* ------------------------- commission (TEAM_COMMISSION_PLAN.md) ------------------------- */
 
+/**
+ * Leader commission shudhu jokhon member je team theke invest korechhe, payout porjonto ektana shei team-e.
+ * Chhere abar fire ashle joinedAt notun, tai purono investment bad. Dui shomoy-i clockNow() theke.
+ */
+export function stayedInTeam(member: { teamId: string; joinedAt: Date } | null, inv: { teamId: string | null; investedAt: Date }): boolean {
+  return !!member && member.teamId === inv.teamId && member.joinedAt.getTime() <= inv.investedAt.getTime();
+}
+
 export type CommissionKind = 'recruiter' | 'leader';
 export type CommissionInput = {
   investorId: string;
   profitCents: bigint; // fee kata-r ager labh
   recruiterId: string | null; // je anlo (account chalu na hole null)
-  leaderId: string | null; // payout-er shomoy investor-er team-er leader (na thakle null)
+  leaderId: string | null; // je team theke invest, member ekhono ektana shekhane thakle tar ekhonkar leader (na hole null)
   recruiterPercent: number;
   leaderPercent: number;
 };

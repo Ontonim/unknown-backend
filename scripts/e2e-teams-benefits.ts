@@ -3,7 +3,7 @@
  *
  *   DATABASE_URL=postgresql://postgres@127.0.0.1:5599/teams_test npx tsx scripts/e2e-teams-benefits.ts
  *
- * 5+ active member: schedule kora round-e 4 ghonta age invest ar notification. 10+: withdraw fee maaf.
+ * 10+ active member: withdraw fee maaf. Schedule kora round khola-r age kono team-i invest korte pare na.
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -89,7 +89,6 @@ async function main() {
     });
   const busy = await product(`busy-${tag}`, { status: 'live', startsAt: new Date(Date.now() - DAY) });
   const soon = await product(`soon-${tag}`, { status: 'scheduled', startsAt: new Date(Date.now() + 3 * HOUR) });
-  const soonCampaign = soon.campaigns[0]!;
 
   /** Gato 30 dine invest (active howar jonno), cancel shomoy par kore job */
   async function spend(who: Person, cents: number, daysAgo = 0) {
@@ -125,27 +124,20 @@ async function main() {
   await runTeamTick();
   let t = await team();
   assert.equal(t.activeMembers, 5);
-  assert.equal(t.benefitLevel, 1);
-  assert.equal((await notices(a!, 'team_benefit_unlocked')).length, 1);
-  assert.match((await notices(a!, 'team_benefit_unlocked'))[0]!.title, /early access/);
+  assert.equal(t.benefitLevel, 0);
+  assert.equal((await notices(a!, 'team_benefit_unlocked')).length, 0, 'nothing unlocks at 5');
   const mine = await expect(200, null, 'GET', '/api/teams/benefits', a!.token);
-  assert.deepEqual([mine.inTeam, mine.activeMembers, mine.earlyAccess, mine.feeWaiver, mine.earlyAccessHours], [true, 5, true, false, 4]);
+  assert.deepEqual([mine.inTeam, mine.activeMembers, mine.feeWaiver, mine.feeWaiverMin, mine.weightFullHours, mine.earlyAccess], [true, 5, false, 10, 336, undefined]);
   assert.equal((await expect(200, null, 'GET', '/api/teams/benefits', outsider.token)).inTeam, false);
   assert.equal((await expect(200, null, 'GET', `/api/teams/${slug}`, outsider.token)).benefits.activeMembers, 5);
-  log('$50 in the last 30 days makes a member active; 5 active unlock early access');
+  log('$50 in the last 30 days makes a member active; 5 active unlock nothing');
 
-  console.log('\nEarly access');
+  console.log('\nSame start for everyone');
   await runBenefitTick();
-  await runBenefitTick();
-  const earlyNotices = async (who: Person) => (await notices(who, 'team_early_access')).filter((x) => x.linkId === soon.slug);
-  assert.equal((await earlyNotices(c!)).length, 1, 'once per round');
-  assert.equal((await earlyNotices(outsider)).length, 0);
-  const got = await early(a!);
-  assert.equal(got.campaignId, soonCampaign.id);
+  assert.equal((await notices(c!, 'team_early_access')).length, 0, 'no early notice');
+  await refused(early(a!), 'campaign_closed');
   await refused(early(outsider), 'campaign_closed');
-  await prisma.campaign.update({ where: { id: soonCampaign.id }, data: { startsAt: new Date(Date.now() + 5 * HOUR) } });
-  await refused(early(b!), 'campaign_closed');
-  log('the team hears at once and invests 4 hours before the public; others and earlier times are refused');
+  log('nobody invests before a round opens, in a team or not');
 
   console.log('\nFee waiver');
   for (const p of [g, h, i2, j, k]) {
@@ -181,17 +173,15 @@ async function main() {
   await prisma.user.update({ where: { id: k!.id }, data: { accountStatus: 'frozen' } });
   await runBenefitTick([t.id]);
   t = await team();
-  assert.deepEqual([t.activeMembers, t.benefitLevel], [9, 1]);
+  assert.deepEqual([t.activeMembers, t.benefitLevel], [9, 0]);
   assert.match((await notices(a!, 'team_benefit_lost')).at(-1)!.title, /fee waiver paused/);
   const again = await expect(200, null, 'GET', `/api/wallet/withdrawals/quote?amountCents=5000&addressId=${leadAddress.id}`, lead!.token);
   assert.equal(again.feeWaivedCents, 0);
   for (const p of [g, h, i2, j, d]) await expect(204, null, 'POST', '/api/teams/leave', p!.token);
   t = await team();
   assert.deepEqual([t.activeMembers, t.benefitLevel], [4, 0], 'leaving counts at once');
-  assert.match((await notices(a!, 'team_benefit_lost')).at(-1)!.title, /team benefits paused/);
-  await prisma.campaign.update({ where: { id: soonCampaign.id }, data: { startsAt: new Date(Date.now() + 2 * HOUR) } });
-  await refused(early(a!), 'campaign_closed');
-  log('a frozen account stops counting; under 10 the fee returns, under 5 early access ends');
+  assert.equal((await notices(a!, 'team_benefit_lost')).length, 1, 'told once');
+  log('a frozen account stops counting; under 10 the fee returns');
 
   console.log('\nAdmin');
   const admin = (await staffSession(prisma, { name: 'Benefit Admin' })).token;

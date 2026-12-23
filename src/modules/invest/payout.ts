@@ -240,8 +240,8 @@ export async function settleInvestment(
   const moved = await adjustWallet(tx, userId, { availableCents: f.payoutCents, [bucketOf(investment.plan)]: -amountCents });
   if (!moved) throw new Error(`investment ${id}: invested balance is smaller than the investment`);
   await moveUnwithdrawnProfit(tx, userId, f.payoutCents - amountCents);
-  // Team commission (TEAM_COMMISSION_PLAN.md): je anlo ar leader, reserve theke; ekhane shudhu "due", job wallet-e dey
-  await recordCommissions(tx, { id, userId, profitCents: f.profitCents }, input.teamRules);
+  // Team commission (TEAM_LEADER_COMMISSION_PLAN.md): reserve theke; ekhane shudhu "due", job wallet-e dey
+  await recordCommissions(tx, { id, userId, profitCents: f.profitCents, teamId: investment.teamId, investedAt: investment.createdAt }, input.teamRules);
 
   // History: "payout" (amount + profit) ar "transaction_fee", jog = payout (doc 07)
   const base = { userId, status: 'completed' as const, investmentId: id, reference: newReference('INV'), createdAt: now, completedAt: now };
@@ -519,7 +519,7 @@ async function settleBatch(tx: Tx, campaignId: string, items: Ready[], loaded: L
     WHERE w."userId" = d."userId"`;
 
   // Team commission (shudhu "due"), history, ledger, sales lock, event, notification: protita ek query
-  await recordCommissionsMany(tx, done.map(({ inv, f }) => ({ id: inv.id, userId: inv.userId, profitCents: f.profitCents })), teamRules);
+  await recordCommissionsMany(tx, done.map(({ inv, f }) => ({ id: inv.id, userId: inv.userId, profitCents: f.profitCents, teamId: inv.teamId, investedAt: inv.createdAt })), teamRules);
   await tx.walletTransaction.createMany({
     data: done.flatMap(({ inv, f }) => {
       const base = { userId: inv.userId, status: 'completed' as const, investmentId: inv.id, reference: newReference('INV'), createdAt: now, completedAt: now };

@@ -44,7 +44,7 @@ export const NOTIFICATION_TYPES = [
   // Investor team benefit (0022)
   'team_benefit_unlocked',
   'team_benefit_lost',
-  'team_early_access',
+  'team_early_access', // ar pathano hoy na; purono notification-er jonno
   // Investor team reward (0023)
   'team_reward_paid',
   'team_reward_rejected',
