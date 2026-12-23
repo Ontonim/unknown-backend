@@ -6,4 +6,5 @@ TEST_CREDENTIALS.local.md
 .end.example
 .unknown-backend/.env.sydney-backup
 scripts/test-accounts.local.json
+!.env.example
 config.bat
