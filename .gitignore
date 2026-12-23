@@ -5,4 +5,5 @@ TEST_CREDENTIALS.local.md
 *.log
 .end.example
 .unknown-backend/.env.sydney-backup
+!.env.example
 config.bat
