@@ -49,6 +49,13 @@ const schema = z.object({
   TURNSTILE_SECRET_KEY: optional, // dile company application-e captchaToken lagbe
   // SUDHU demo deploy: SMS/email provider chhara code/link server log-e dekhay. Real launch-e false.
   DEMO_LOG_CODES: z.enum(['true', 'false']).default('false'),
+  // ---- Email (SMTP). HOST, USER, PASS tinta dile asol email jay; na dile console (vestora/core/notify.ts) ----
+  SMTP_HOST: optional,
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(587),
+  SMTP_SECURE: z.enum(['true', 'false']).default('false'), // 465 port = true; 587 (STARTTLS) = false
+  SMTP_USER: optional,
+  SMTP_PASS: optional,
+  MAIL_FROM: z.string().default('Unisonex <no-reply@unisonex.com>'),
 
   // ---- Crypto wallet ----
   // test = nokol provider (shudhu non-production); chain = amader nijer USDT wallet, TRC20 + BEP20 (tron = purono naam, ek-i jinish)
@@ -113,6 +120,7 @@ export const cryptoNetworkWarnings = chain.warnings;
 export const env = { ...parsed.data, TRON_NETWORK: chain.tron, BSC_NETWORK: chain.bsc };
 export const demoMode = env.DEMO_MODE ? env.DEMO_MODE === 'true' : env.NODE_ENV !== 'production';
 export const dbConfigured = !!env.DATABASE_URL && !/YOUR[-_]PASSWORD|\[REGION\]/.test(env.DATABASE_URL);
+export const smtpConfigured = !!(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
 export const cloudinaryConfigured = !!(
   env.CLOUDINARY_CLOUD_NAME &&
   env.CLOUDINARY_API_KEY &&

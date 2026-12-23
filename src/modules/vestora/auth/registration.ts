@@ -1,5 +1,5 @@
 /**
- * Pending registration + SMS code. Investor register ar company invite accept, duto-i eta use kore.
+ * Pending registration + code (SMS ar email duto-tei). Investor register ar company invite accept, duto-i eta use kore.
  * Security: code 10 minute, proti code-e 5 attempt, proti phone-e ghonta-y 5 SMS,
  * DB-te shudhu code-er hash, response-e code kokhono na.
  */
@@ -9,6 +9,7 @@ import { Prisma as PrismaNs } from '@prisma/client';
 import { env } from '../../../config/env';
 import { prisma } from '../../../lib/prisma';
 import { generateOtp, hashOtp, otpMatches } from '../../../lib/otp';
+import { logger } from '../../../lib/logger';
 import { hashPassword } from '../../../lib/password';
 import {
   OTP_LENGTH,
@@ -20,7 +21,7 @@ import {
 } from '../config';
 import { ApiError, rateLimited } from '../core/errors';
 import { addSeconds, iso, newId, sqlUtc } from '../core/format';
-import { sendCodeSms } from '../core/notify';
+import { sendCodeEmail, sendCodeSms } from '../core/notify';
 import { saveSession, type SessionDraft } from '../core/session';
 import { maskPhone } from '../core/validators';
 
@@ -91,7 +92,23 @@ const phoneInfo = (r: Pick<VRegistration, 'phone' | 'codeSentAt' | 'codeExpiresA
   expiresAt: iso(r.codeExpiresAt),
   resendAvailableAt: iso(addSeconds(r.codeSentAt, OTP_RESEND_SEC)),
 });
-const PHONE_INFO = { id: true, phone: true, codeSentAt: true, codeExpiresAt: true } as const;
+const PHONE_INFO = { id: true, phone: true, email: true, codeSentAt: true, codeExpiresAt: true } as const;
+
+/**
+ * Code SMS ar email duto-tei, ek-shathe. Ekta fail korleo onnota jay (SMS provider na thakleo email kaj kore).
+ * Duto-i fail korle error, karon user code pabe na.
+ */
+async function deliverCode(phone: string, email: string, code: string): Promise<void> {
+  const [sms, mail] = await Promise.allSettled([
+    sendCodeSms(phone, code),
+    sendCodeEmail(email, code, OTP_TTL_SEC / 60),
+  ]);
+  if (sms.status === 'rejected') logger.error({ err: sms.reason }, 'registration code SMS failed');
+  if (mail.status === 'rejected') logger.error({ err: mail.reason }, 'registration code email failed');
+  if (sms.status === 'rejected' && mail.status === 'rejected') {
+    throw new Error('Registration code could not be sent by SMS or email');
+  }
+}
 
 const codeFields = (registrationId: string, code: string, now: Date) => ({
   codeHash: hashOtp(registrationId, PURPOSE, code),
@@ -120,7 +137,7 @@ export async function createRegistration(input: NewRegistration) {
   if (!started) throw new Error('vestora_registration_start returned no row');
   if (started.wait > 0) throw tooManySends(started.wait);
 
-  await sendCodeSms(data.phone, code);
+  await deliverCode(data.phone, data.email, code);
   return { registrationId: id, phone: phoneInfo({ phone: data.phone, codeSentAt: now, codeExpiresAt }) };
 }
 
@@ -150,7 +167,7 @@ export async function resendCode(id: string) {
     return tx.vRegistration.update({ where: { id }, data: codeFields(id, code, now), select: PHONE_INFO });
   });
 
-  await sendCodeSms(registration.phone, code);
+  await deliverCode(registration.phone, registration.email, code);
   return { phone: phoneInfo(registration) };
 }
 
